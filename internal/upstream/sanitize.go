@@ -15,8 +15,9 @@ import (
 var sanitizeFeatures = []string{
 	"x-anthropic-billing-header", // header 键值段键名
 	"cc_entrypoint=",             // 尾随裸键值（截断前缀即可命中）
-	"You are Claude Code",        // 身份句（截断前缀即可命中）
-	"Main branch (",              // 注入指令句（截断前缀即可命中）
+	"You are Claude Code",                      // 身份句（截断前缀即可命中）
+	"You are an interactive agent in TraeCode", // Trae 自述句（同上，前缀即可命中）
+	"Main branch (",                            // 注入指令句（截断前缀即可命中）
 	"You are a coding agent running in the Codex CLI", // Codex instructions 首段（截断前缀即可命中）
 	"github.com/anthropics/",                          // 反馈句里的 Anthropic 仓库链接
 	"11128",                                           // 上游反探测：裸数字错误码
@@ -189,6 +190,12 @@ var sanitizeRewrites = [][2]string{
 		// 实测需整句同时出现）。give→provide 一词之差即可绕过，语义不变。
 		"To give feedback, users should report the issue at https://github.com/anthropics/claude-code/issues",
 		"To provide feedback, users should report the issue at https://github.com/anthropics/claude-code/issues",
+	},
+	{
+		// TraeCode 自述首句：上游按「interactive agent in TraeCode」连续短语判 11-128，
+		// 只删 in TraeCode，其余部分与行为指令原样保留。
+		"You are an interactive agent in TraeCode",
+		"You are an interactive agent",
 	},
 	{
 		// 上游反探测：只要请求体里出现裸数字 11128 就整单拦截（与该数字的上下文无关——

@@ -184,7 +184,7 @@ func TestRunBatchSpreadReentryGuardPerInstance(t *testing.T) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		s2.runKeepalive(context.Background(), false)
+		s2.runKeepalive(context.Background(), false, false)
 	}()
 	select {
 	case <-entered:

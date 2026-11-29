@@ -262,12 +262,12 @@ func (c *Client) probeGlobalModels(a *auth.Auth) (names []string, infos []ModelI
 	}
 	if v3.err != nil {
 		// /v3 失败降级：不拖累企业端点结果（降级仅企业端点 + warn）。
-		log.Printf("WARN: [upstream] global models: v3/config probe failed (degraded to enterprise endpoint): %v", v3.err)
+		c.degradedWarnOnce("global-models/v3", "WARN: [upstream] global models: v3/config probe failed (degraded to enterprise endpoint): %v", v3.err)
 		names, infos, efforts, defaults = extractEfforts(enterprise.infos)
 		return names, infos, efforts, defaults, nil
 	}
 	if enterprise.err != nil {
-		log.Printf("WARN: [upstream] global models: enterprise endpoint failed (v3/config only): %v", enterprise.err)
+		c.degradedWarnOnce("global-models/enterprise", "WARN: [upstream] global models: enterprise endpoint failed (degraded to v3/config, catalog served normally): %v", enterprise.err)
 		names, infos, efforts, defaults = extractEfforts(v3.infos)
 		return names, infos, efforts, defaults, nil
 	}
@@ -284,6 +284,21 @@ func (c *Client) probeGlobalModels(a *auth.Auth) (names []string, infos []ModelI
 	efforts = mergeEffortBuckets(v3Efforts, entEfforts)
 	defaults = mergeEffortDefaults(v3Defaults, entDefaults)
 	return names, infos, efforts, defaults, nil
+}
+
+// degradedWarnOnce 只在一路模型目录探测首次降级时打一行 WARN，挂在 Client 实例上避免全局测试耦合（#283）。
+// shortcut: 不区分恢复后再失败，实例生命周期内每种降级仅报一次；逐轮状态仍由 warm model rates 日志反映。
+func (c *Client) degradedWarnOnce(key, format string, args ...any) {
+	c.degradedWarnMu.Lock()
+	defer c.degradedWarnMu.Unlock()
+	if c.degradedWarnSeen == nil {
+		c.degradedWarnSeen = map[string]bool{}
+	}
+	if c.degradedWarnSeen[key] {
+		return
+	}
+	c.degradedWarnSeen[key] = true
+	log.Printf(format, args...)
 }
 
 // probeResult 单路模型目录探测结果（/v3/config 某 UA 路，或企业端点家族）。

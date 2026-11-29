@@ -95,11 +95,20 @@ type Status struct {
 	RateLimitedModels []RateLimitedModel `json:"rate_limited_models,omitempty"`
 	// Realm 账号域（cn/global，auth.Realm() 计算值；含 global.enabled 开关闸）。
 	// 供面板/状态接口按域分组展示。
-	Realm           string     `json:"realm,omitempty"`
+	Realm string `json:"realm,omitempty"`
+	// Domain 凭证签发主机（auth.Domain 原值，如 www.codebuddy.cn / www.workbuddy.cn / www.workbuddy.ai），
+	// 用于按签发方分组排查批量清退（#296）。
+	Domain string `json:"domain,omitempty"`
 	// Enterprise 企业版账号（auth.EnterpriseID 非空，计算值不落盘）。
 	// 企业版无个人成长体系（签到/成长任务/连登/旅行/夜猫子 上游均拒），
 	// 面板据此隐藏对应按钮；选号、保活、额度展示不受影响。
-	Enterprise      bool       `json:"enterprise,omitempty"`
+	Enterprise bool `json:"enterprise,omitempty"`
+	// SessionDeadFails 连续 12153 / 401+refresh 失败计数（#296 用于判定 AT 是否已确认失效）。
+	SessionDeadFails int `json:"session_dead_fails"`
+	// RenewDead 上游已判死 refresh token 但 access token 仍有效（chat 还能用，到期即断服，#296）。
+	RenewDead bool `json:"renew_dead,omitempty"`
+	// AccessExpires access token 到期时刻（零值 = 未知），供面板展示不可续期倒计时。
+	AccessExpires time.Time `json:"access_expires,omitzero"`
 	Disabled        bool       `json:"disabled"`
 	DisabledReason  string     `json:"disabled_reason,omitempty"` // 仅 disabled 账号：禁用原因（运维可见）
 	// Paused 暂停选号：退出选号候选（与 disabled 一样不参与选号），但**照常参与**
@@ -250,6 +259,8 @@ type entry struct {
 	// 重学（再吃 2 次失败才禁用，期间每次都白打一轮上游）；清零点（refresh/chat 成功、
 	// 手工复活）同样落盘，重启后不残留旧计数。
 	sessionDeadFails int
+	// renewDead 上游已判死 refresh token 但 access token 仍未过期（运行态不落盘，#296）。
+	renewDead bool
 	// consecutiveFails 连续失败计数（连败降权，issue #114）——「不知道原因的兜底」：
 	// 覆盖 ErrClient（未知 4xx）与传输层失败（连不上上游）这类 applyErrorPolicy
 	// default 分支不罚号的形态。与 sessionDeadFails 同构但独立计数：12153 的终态

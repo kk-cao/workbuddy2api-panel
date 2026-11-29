@@ -2,6 +2,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -118,9 +119,9 @@ const ServiceName = "workbuddy2api"
 
 // Handler 主路由。
 type Handler struct {
-	cfg     Config
-	mux     *http.ServeMux
-	degrade degradeGate
+	cfg    Config
+	mux    *http.ServeMux
+	rescue rescueMemory
 	// wafIP WAF IP 级拦截状态机（fail-fast，wafip.go）：短窗多号 WAF 403 →
 	// 激活期轮转遇 WAF 403 直接终止（不放大请求量）。进程内状态、重启清零。
 	wafIP    wafIPGate
@@ -582,6 +583,13 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "read body: "+err.Error())
 		return
 	}
+	// 入站必须是合法 JSON（剥 BOM 与首尾空白并写回 body），避免下游解析失败或送上游报模糊 11101（#295）。
+	body = bytes.TrimSpace(bytes.TrimPrefix(body, []byte("\xef\xbb\xbf")))
+	if !json.Valid(body) {
+		writeOpenAIError(w, http.StatusBadRequest, "invalid_request",
+			fmt.Sprintf("request body is not valid JSON; it starts with %q", logfmt.Truncate(string(body), 48)))
+		return
+	}
 	var peek struct {
 		Stream bool   `json:"stream"`
 		Model  string `json:"model"`
@@ -768,20 +776,67 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	//   - passthrough / append 非降级期：透传客户端原始 system（append 则再插一条网关 system）。
 	// 降级裁决：append 在降级期退化为 replace（Rewrite(Degraded)）——append 带
 	// 指纹原文重试是确定性再撞墙，replace 是一次性最小抢救（issue #129 设计 §4）。
-	degradedApplied := false
+	// 记忆 key 需整段解码 body，只在表非空或触发抢救时按需计算（#301 + b8c466db），
+	// 落在改写前原文与目标裸模型上，按 (realm, model, mode, promptText, system, tools) 严格隔离。
+	origBody := body
+	rescueKeyValue := ""
+	rescueKeyOf := func() string {
+		if rescueKeyValue == "" {
+			rescueKeyValue = rescueKey(origBody, realm, bareModel, h.cfg.PromptMode, h.cfg.PromptText)
+		}
+		return rescueKeyValue
+	}
 	if h.cfg.PromptMode == "custom" && h.cfg.PromptText != "" {
 		body = prompt.Rewrite(body, h.cfg.PromptText)
-	} else if h.cfg.PromptMode == "append" && h.cfg.PromptText != "" && !h.degrade.Active() {
+	} else if h.cfg.PromptMode == "append" && h.cfg.PromptText != "" {
 		body = prompt.Append(body, h.cfg.PromptText)
-	} else if (h.cfg.PromptMode == "passthrough" || h.cfg.PromptMode == "append") && h.degrade.Active() {
-		body = prompt.Rewrite(body, prompt.Degraded)
-		degradedApplied = true
 	}
 
 	// outbound model 名重写为 bareModel（D6）：realm 前缀是网关侧路由协议，
 	// 上游不认前缀（global 账号也请求裸模型名）。裸名时 bareModel==peek.Model 恒等。
 	if bareModel != peek.Model {
 		body = rewriteModel(body, bareModel)
+	}
+
+	// baseBody 固定为 PromptMode + bareModel 改写后的不可变基线：每层抢救均独立基于 baseBody 计算，
+	// 避免 Stage 1 拆句后 Stage 2 漏搬后句，或 Stage 2 搬入 user 后 Stage 3 无法清除 user 内指纹。
+	baseBody := body
+	rescueStage, rescueAttempts := 0, 0
+	rescueRemembered, rescueInvalidated := false, false
+	if !h.rescue.empty() {
+		if step := h.rescue.lookup(rescueKeyOf(), time.Now()); step > 0 {
+			if transformed, ok := applyRescueStep(baseBody, step); ok {
+				body = transformed
+				rescueStage = step
+				rescueAttempts = 1
+				rescueRemembered = true
+				log.Printf("content rescue: replaying confirmed stage=%d", rescueStage)
+			}
+		}
+	}
+	learnRescue := func(servedRealm string) {
+		if !rescueInvalidated && servedRealm == realm && rescueStage > 0 {
+			h.rescue.remember(rescueKeyOf(), rescueStage, time.Now())
+		}
+	}
+	rescueBlocked := func() bool {
+		if rescueRemembered {
+			h.rescue.forget(rescueKeyOf())
+			rescueInvalidated = true
+		}
+		if rescueKeyOf() == "" || rescueAttempts >= 3 {
+			return false
+		}
+		for rescueStage < 3 {
+			rescueStage++
+			if transformed, ok := applyRescueStep(baseBody, rescueStage); ok {
+				body = transformed
+				rescueAttempts++
+				log.Printf("content rescue: retry stage=%d attempt=%d", rescueStage, rescueAttempts)
+				return true
+			}
+		}
+		return false
 	}
 
 	// 会话头族（issue #35）：后台按 X-Conversation-Request-ID（对话轮级）聚合请求，
@@ -931,25 +986,37 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 		heldUID = acct.UID
 
-		// token 临近过期 → 先 refresh（失败冷却换号）
+		// token 临近过期 → 先 refresh（失败冷却换号；RT 判死但 AT 仍有效且未确认 401 时标不可续期继续本次请求）
 		if acct.NeedsRefresh(h.cfg.RefreshSkew) {
 			if err := h.cfg.Upstream.RefreshToken(acct); err != nil {
-				lastErr = err
 				var ue *upstream.Error
-				if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead {
-					h.cfg.Pool.Disable(acct.UID, "refresh session dead")
+				usable := upstream.SessionDeadButUsable(acct)
+				if st, ok := h.cfg.Pool.Status(acct.UID); ok && st.SessionDeadFails > 0 {
+					usable = false
+				}
+				if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead && usable {
+					h.cfg.Pool.MarkRenewDead(acct.UID)
+					log.Printf("INFO: [server] 账号 %s refresh token 已失效但 access token 仍有效，用现有 token 继续",
+						logfmt.Label(acct.UID, acct.Nickname))
 				} else {
-					h.cfg.Pool.NoteError(acct.UID)
+					lastErr = err
+					if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead {
+						h.cfg.Pool.Disable(acct.UID, "refresh session dead")
+					} else {
+						h.cfg.Pool.NoteError(acct.UID)
+					}
+					fail(acct.UID)
+					if !rotateBackoff(i, r.Context()) {
+						break // ctx 取消：终止轮转（refresh 失败换号退避）
+					}
+					continue
 				}
-				fail(acct.UID)
-				if !rotateBackoff(i, r.Context()) {
-					break // ctx 取消：终止轮转（refresh 失败换号退避）
+			} else {
+				h.cfg.Pool.ClearSessionDead(acct.UID)
+				if err := acct.SaveAtomic(); err != nil {
+					// 刷新成功但落盘失败：下次启动会用旧 token，必须暴露
+					log.Printf("ERR: [server] chat refresh acct=%s: save auth failed: %v", logfmt.Label(acct.UID, acct.Nickname), err)
 				}
-				continue
-			}
-			if err := acct.SaveAtomic(); err != nil {
-				// 刷新成功但落盘失败：下次启动会用旧 token，必须暴露
-				log.Printf("ERR: [server] chat refresh acct=%s: save auth failed: %v", logfmt.Label(acct.UID, acct.Nickname), err)
 			}
 		}
 
@@ -1013,18 +1080,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				kind = upstream.Classify(status, string(respBody))
 				uerr = &upstream.Error{Kind: kind, Status: status, Msg: string(respBody)}
 			}
-			// 内容拦截误报（passthrough/append 模式首遇）：判定为 system 指纹误报，
-			// 触发降级到次日 00:00 CST，换 Degraded 中性提示词同请求内重试（append
-			// 降级重试同样退化为 replace——原文在场只会确定性再撞 400）。
-			// 第二次仍被拦（用户内容本身触发审核）→ 回内容防火墙错误（见下分支）。
-			// 内容问题非账号问题：applyErrorPolicy 不罚账号（见 ErrContentBlocked 分支）。
-			if kind == upstream.ErrContentBlocked && (h.cfg.PromptMode == "passthrough" || h.cfg.PromptMode == "append") && !degradedApplied {
-				h.degrade.Trigger()
-				body = prompt.Rewrite(body, prompt.Degraded)
-				degradedApplied = true
-				delete(tried, acct.UID) // 单账号池也能拿到重试机会（降级重试占一次名额）
+			// 三层作用域化抢救有独立 3 次预算（Split → Move → Degraded）；账号/模型失败仍走 MaxRotate。
+			if kind == upstream.ErrContentBlocked && rescueBlocked() {
+				delete(tried, acct.UID)
 				releaseHeld()
-				log.Printf("content-blocked (likely fingerprint false positive) -> degraded prompt retry")
+				i--
 				continue
 			}
 			if kind == upstream.ErrContentBlocked {
@@ -1230,6 +1290,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				// 上游以 error 帧报错（6004 限流 / 11140 账号限制 / 内容拦截 / 审核）：按帧内容分类并
 				// 处置账号——**不记成功、不清 11102 负缓存、不绑粘性**。
 				kind := upstream.FrameKind(errFrame)
+				if kind == upstream.ErrContentBlocked {
+					h.rescue.forget(rescueKeyOf())
+					rescueInvalidated = true
+				}
 				h.applyErrorPolicy(acct.UID, kind, errFrame, bareModel, nil)
 				if upstream.IsAccountRestriction(errFrame) {
 					h.noteAccountRestriction(acct.Realm(), acct.UID)
@@ -1249,6 +1313,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				}
 			default:
 				// 真成功：这一跳读完且上游没有报错，才记成功并让粘性跟上。
+				learnRescue(acct.Realm())
 				st.outcome = reqlog.OutcomeSuccess
 				h.cfg.Pool.NoteSuccess(acct.UID)
 				// 11102 负缓存清命：该账号该模型实测成功，立即解除避让（不必等 TTL 到期）。
@@ -1302,6 +1367,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		resp, err := upstream.Aggregate(rc)
 		rc.Close()
 		if err != nil {
+			h.rescue.forget(rescueKeyOf())
 			recordAttempt(acct.UID, pool.TokenUsageDelta{}, 0, false, attemptStarted, 0)
 			// 上游流解析失败：客户端还没看到任何输出，回 502 并告知原因。
 			writeOpenAIError(w, http.StatusBadGateway, "upstream_parse", err.Error())
@@ -1330,6 +1396,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		if st.hasCache {
 			cacheMissWarn.noteCacheTokens(bareModel, st.promptTokens, st.cacheHit, st.cacheMiss)
 		}
+		learnRescue(acct.Realm())
 		writeJSON(w, http.StatusOK, resp)
 		st.status = http.StatusOK
 		st.outcome = reqlog.OutcomeSuccess

@@ -45,13 +45,38 @@ func (p *Pool) NoteSessionDead(uid string) bool {
 	return true
 }
 
+// MarkRenewDead 标记「refresh token 已被上游判死、access token 仍有效」（#296）。
+// 不改选号与罚号口径，只供面板提醒运维在 AT 到期前重登；refresh 成功或手工复活清零。
+func (p *Pool) MarkRenewDead(uid string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if e, ok := p.byUID[uid]; ok && !e.renewDead {
+		e.renewDead = true
+	}
+}
+
+func accessExpiry(e *entry) time.Time {
+	if e.a == nil {
+		return time.Time{}
+	}
+	exp := e.a.ExpiresAtValue()
+	if exp <= 0 {
+		return time.Time{}
+	}
+	return time.Unix(exp, 0)
+}
+
 // ClearSessionDead 清连续 12153 计数——账号被证明未死的任何时刻调用：
 // refresh 成功（RunKeepaliveNow）、chat 成功（NoteSuccess）、手工复活（ReviveDisabled）。
 func (p *Pool) ClearSessionDead(uid string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if e, ok := p.byUID[uid]; ok {
-		e.sessionDeadFails = 0
+		if e.sessionDeadFails != 0 {
+			e.sessionDeadFails = 0
+			p.dirty.Store(true)
+		}
+		e.renewDead = false
 	}
 }
 
@@ -66,6 +91,7 @@ func (p *Pool) ReviveDisabled(uid string) {
 		e.disabled = false
 		e.reason = ""
 		e.sessionDeadFails = 0
+		e.renewDead = false
 		p.dirty.Store(true)
 	}
 }
@@ -89,6 +115,7 @@ func (p *Pool) Revive(uid string) bool {
 	e.softStreak = 0
 	e.modelCooldowns = nil // 模型级限流豁免随冷却一并清（防泄漏到后续账号级限流）
 	e.sessionDeadFails = 0
+	e.renewDead = false
 	e.fails = 0
 	e.retryCount = 0
 	e.breakerUntil = time.Time{}
@@ -593,7 +620,11 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 		// 普通软冷却（无模型级表）/硬冷却不产生台账（零回归）。
 		RateLimitedModels:        p.rateLimitedModelsLocked(e, now),
 		Realm:                    e.a.Realm(),
+		Domain:                   e.a.DomainValue(),
 		Enterprise:               e.a.IsEnterprise(),
+		SessionDeadFails:         e.sessionDeadFails,
+		RenewDead:                e.renewDead,
+		AccessExpires:            accessExpiry(e),
 		Nickname:                 e.a.Nickname,
 		Credits:                  e.credits,
 		CreditsTotal:             e.creditsTotal,

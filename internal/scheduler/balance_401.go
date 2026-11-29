@@ -44,7 +44,14 @@ func (s *Scheduler) noteBalanceAuthFailure(a *auth.Auth, uid string, probeErr er
 	}
 	var re *upstream.Error
 	if errors.As(rerr, &re) && (re.Kind == upstream.ErrSessionDead || strings.Contains(re.Msg, "12153")) {
-		if a.AccessTokenValue() != "" && !a.NeedsRefresh(0) {
+		// SessionDeadFails>0 例外：已真打过 401 且 refresh 求证死亡，JWT exp 不代表可用（#296）。
+		usable := upstream.SessionDeadButUsable(a)
+		if st, ok := s.cfg.Pool.Status(uid); ok && st.SessionDeadFails > 0 {
+			usable = false
+		}
+		if usable {
+			s.cfg.Pool.MarkRenewDead(uid)
+			s.noteAuthHeal(uid)
 			log.Printf("balance %s: refresh token 已失效但 access token 仍有效，不计 session dead", label)
 			return
 		}

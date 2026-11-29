@@ -882,6 +882,9 @@ type Client struct {
 	// TLSFingerprint 出站 TLS ClientHello 指纹档位（"" / "node" 复刻官方 / "go" 原生）。
 	TLSFingerprint string
 	dialer         *net.Dialer
+
+	degradedWarnMu   sync.Mutex
+	degradedWarnSeen map[string]bool
 }
 
 // CreditObserver 余额查询观察者：每次**真实查到**余额后回调（uid + 余额绝对值）。
@@ -1122,6 +1125,13 @@ const refreshTokenExpiresInMax = 10 * 365 * 24 * time.Hour
 //     写回；写回前若发现另一刷新已完成（两 token 同时变化）则直接采用。
 //   - 12153 兜底：若磁盘 auth 文件已被其他进程（server + signin 双进程部署）刷新
 //     过，则采纳磁盘 token 重试一次——进程内单飞挡不住跨进程竞态。
+// SessionDeadButUsable 判断「refresh token 已被判死但 access token 尚未过期」的态。
+// 上游可提前失效 refresh session 而现有 AT 仍可正常聊天（#83 / #296），此时不应误杀账号，
+// 仅标记不可续期并交由调用方结合 SessionDeadFails 判断是否真已 401。
+func SessionDeadButUsable(a *auth.Auth) bool {
+	return a != nil && a.AccessTokenValue() != "" && !a.NeedsRefresh(0)
+}
+
 func (c *Client) RefreshToken(a *auth.Auth) error {
 	key := a.UID
 	if key == "" {
@@ -1583,10 +1593,10 @@ func (c *Client) FetchModels(a *auth.Auth) ([]ModelInfo, error) {
 	}
 	if v3.err != nil {
 		// /v3 失败降级：不拖累企业端点结果（降级仅企业端点 + warn）。
-		log.Printf("WARN: [upstream] fetch models: v3/config probe failed (degraded to enterprise endpoint): %v", v3.err)
+		c.degradedWarnOnce("fetch-models/v3", "WARN: [upstream] fetch models: v3/config probe failed (degraded to enterprise endpoint): %v", v3.err)
 	}
 	if enterprise.err != nil {
-		log.Printf("WARN: [upstream] fetch models: enterprise endpoint failed (v3/config only): %v", enterprise.err)
+		c.degradedWarnOnce("fetch-models/enterprise", "WARN: [upstream] fetch models: enterprise endpoint failed (v3/config only): %v", enterprise.err)
 	}
 	out := mergeModelInfos(v3.infos, enterprise.infos)
 	if len(out) == 0 {

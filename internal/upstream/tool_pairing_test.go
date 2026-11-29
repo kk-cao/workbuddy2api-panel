@@ -125,14 +125,16 @@ func TestMergeAdjacentToolCalls(t *testing.T) {
 		assertSummary(t, summarize(out), []string{"assistant(c00)", "user(-)", "assistant(c01)", "tool(c00)", "tool(c01)"})
 	})
 
-	t.Run("后一条 content 非空不合并", func(t *testing.T) {
-		// content 非空无法无损拼接：不猜语义，原样交给上游。
+	t.Run("后一条字符串 content 并入前一批（hub #26）", func(t *testing.T) {
 		in := msgs(t, "["+aNil+`,{"role":"assistant","content":"text","tool_calls":[{"id":"c01"}]}`+"]")
 		out, changed := mergeAdjacentToolCalls(in)
-		if changed {
-			t.Error("changed=true，content 非空不应合并")
+		if !changed {
+			t.Fatal("changed=false，字符串正文应并入前一批以防 11148")
 		}
-		assertSummary(t, summarize(out), []string{"assistant(c00)", "assistant(c01)"})
+		assertSummary(t, summarize(out), []string{"assistant(c00,c01)"})
+		if c, _ := out[0].(map[string]any)["content"].(string); c != "text" {
+			t.Errorf("content = %q want text", c)
+		}
 	})
 
 	t.Run("前一条无 tool_calls 不合并", func(t *testing.T) {

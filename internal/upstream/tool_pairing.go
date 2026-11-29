@@ -75,7 +75,12 @@ func repackToolResultBlocks(messages []any) ([]any, bool) {
 			if role == "tool" {
 				id, _ := mm["tool_call_id"].(string)
 				if !want[id] {
-					break
+					// 孤儿结果暂存待后移，不 break：后面可能仍有本批合法结果，
+					// 孤儿本身稍后由 cleanupOrphanToolCalls 删除。
+					between = append(between, messages[i])
+					sawNonTool = true
+					i++
+					continue
 				}
 				results = append(results, messages[i])
 				if sawNonTool {
@@ -308,20 +313,30 @@ func cleanupOrphanToolCalls(messages []any) ([]any, bool) {
 		}
 		msg["tool_calls"] = keptCalls
 	}
-	// 2) role:tool 结果：只有对应 tool_call 被保留才保留；孤儿结果整条删除。
+	// 2) role:tool 结果：只有对应 tool_call 被保留才保留；孤儿结果与同轮重复结果删除。
+	// 遇新一轮 assistant 声明同 id 时重置 seenResult，确保跨轮复用 call_0 等 ID 不被误删。
 	kept := make([]any, 0, len(messages))
+	seenResult := map[string]bool{}
 	for _, m := range messages {
 		msg, ok := m.(map[string]any)
 		if !ok {
 			kept = append(kept, m)
 			continue
 		}
-		if role, _ := msg["role"].(string); role == "tool" {
+		role, _ := msg["role"].(string)
+		if role == "assistant" {
+			for _, id := range declaredToolCallIDs(msg) {
+				if keepCalls[id] {
+					seenResult[id] = false
+				}
+			}
+		} else if role == "tool" {
 			id, _ := msg["tool_call_id"].(string)
-			if !keepCalls[id] {
+			if !keepCalls[id] || seenResult[id] {
 				changed = true
 				continue
 			}
+			seenResult[id] = true
 		}
 		kept = append(kept, m)
 	}
@@ -368,52 +383,45 @@ func mergeAdjacentToolCalls(messages []any) ([]any, bool) {
 	}
 	out := make([]any, 0, len(messages))
 	changed := false
-	for _, m := range messages {
-		msg, ok := m.(map[string]any)
-		if !ok {
-			out = append(out, m)
+	for _, raw := range messages {
+		m, ok := raw.(map[string]any)
+		if !ok || m["role"] != "assistant" || len(out) == 0 {
+			out = append(out, raw)
 			continue
 		}
-		if role, _ := msg["role"].(string); role == "assistant" && len(out) > 0 {
-			// 形态一：本条是带 tool_calls 的 assistant 且没有正文 → 并入上一条
-			// 同为 assistant 且带 tool_calls 的消息（背靠背的并行调用声明）。
-			if tcs, ok := msg["tool_calls"].([]any); ok && len(tcs) > 0 && emptyContent(msg["content"]) {
-				if prev, ok := out[len(out)-1].(map[string]any); ok {
-					if prevRole, _ := prev["role"].(string); prevRole == "assistant" {
-						if prevCalls, ok := prev["tool_calls"].([]any); ok && len(prevCalls) > 0 {
-							prev["tool_calls"] = append(prevCalls, tcs...)
-							mergeReasoningContent(prev, msg)
-							changed = true
-							continue // 本条已并入上一条，不再单独出站
-						}
-					}
-				}
-			}
-			// 形态二（反向）：本条是纯正文 assistant，上一条是带 tool_calls 但没正文的
-			// assistant → 把正文折进上一条，合成 assistant(正文 + tool_calls)。这样
-			// "声明 tool_calls 的 assistant 紧跟它自己的结果"在两种拆分顺序下都成立。
-			//
-			// 谁会产出这个顺序：部分 OpenAI 兼容 agent 客户端的回放顺序（正文与
-			// 调用声明拆成两条独立 assistant）。
-			//
-			// 条件同样从严：只认**字符串正文**（数组正文可能含多模态块，拼接会丢结构，
-			// 交给 repackToolResultBlocks 原样处理）；上一条必须自身无正文。
-			if _, hasCalls := msg["tool_calls"]; !hasCalls {
-				if txt, ok := msg["content"].(string); ok && txt != "" {
-					if prev, ok := out[len(out)-1].(map[string]any); ok {
-						if prevRole, _ := prev["role"].(string); prevRole == "assistant" {
-							if prevCalls, ok := prev["tool_calls"].([]any); ok && len(prevCalls) > 0 && emptyContent(prev["content"]) {
-								prev["content"] = txt
-								mergeReasoningContent(prev, msg)
-								changed = true
-								continue // 正文已折进上一条
-							}
-						}
-					}
-				}
-			}
+		prev, ok := out[len(out)-1].(map[string]any)
+		if !ok || prev["role"] != "assistant" {
+			out = append(out, raw)
+			continue
 		}
-		out = append(out, m)
+		ptc, _ := prev["tool_calls"].([]any)
+		tc, _ := m["tool_calls"].([]any)
+		if len(ptc) == 0 {
+			out = append(out, raw)
+			continue
+		}
+		// 正文：后一条为空（nil / "" / []）时无损保留前一条 content（含结构化数组）；
+		// 否则仅当两边为字符串或空时拼接，避免破坏非空结构化 parts。
+		mEmpty := emptyContent(m["content"])
+		pc, pStr := prev["content"].(string)
+		cc, cStr := m["content"].(string)
+		if !mEmpty && ((!pStr && !emptyContent(prev["content"])) || !cStr) {
+			out = append(out, raw)
+			continue
+		}
+		merged := make(map[string]any, len(prev))
+		for k, v := range prev {
+			merged[k] = v
+		}
+		if !mEmpty {
+			merged["content"] = pc + cc
+		} else if emptyContent(prev["content"]) {
+			delete(merged, "content")
+		}
+		merged["tool_calls"] = append(append([]any{}, ptc...), tc...)
+		mergeReasoningContent(merged, m)
+		out[len(out)-1] = merged
+		changed = true
 	}
 	if !changed {
 		return messages, false

@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strings"
 )
 
 //go:embed defaultprompt.md
@@ -150,4 +151,127 @@ func Append(body []byte, systemPrompt string) []byte {
 		return body
 	}
 	return out
+}
+
+// SplitSystemMessages 把最长的 system/developer 消息按句末标点拆成多条 system，
+// 文本一字不改、仍在 system 通道，用于 11-128 首选抢救；无可拆时返回 false。
+func SplitSystemMessages(body []byte) ([]byte, bool) {
+	if len(body) == 0 {
+		return body, false
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(body, &obj); err != nil {
+		return body, false
+	}
+	msgs, ok := obj["messages"].([]any)
+	if !ok || len(msgs) == 0 {
+		return body, false
+	}
+	best, bestLen := -1, 0
+	for i, m := range msgs {
+		mm, ok := m.(map[string]any)
+		if !ok {
+			continue
+		}
+		role, _ := mm["role"].(string)
+		if role != "system" && role != "developer" {
+			continue
+		}
+		txt, ok := mm["content"].(string)
+		if !ok || len(txt) <= bestLen {
+			continue
+		}
+		best, bestLen = i, len(txt)
+	}
+	if best < 0 {
+		return body, false
+	}
+	parts := splitSentences(msgs[best].(map[string]any)["content"].(string))
+	if len(parts) < 2 {
+		return body, false
+	}
+	rebuilt := make([]any, 0, len(msgs)+len(parts)-1)
+	rebuilt = append(rebuilt, msgs[:best]...)
+	for _, p := range parts {
+		rebuilt = append(rebuilt, map[string]any{"role": "system", "content": p})
+	}
+	rebuilt = append(rebuilt, msgs[best+1:]...)
+	obj["messages"] = rebuilt
+	out, err := json.Marshal(obj)
+	if err != nil {
+		return body, false
+	}
+	return out, true
+}
+
+// shortcut: 只认 . ! ? 后跟空白的句界，不区分代码块/列表内句点，多切无害、少切会漏救。
+func splitSentences(text string) []string {
+	var out []string
+	start := 0
+	for i := 0; i < len(text); i++ {
+		switch text[i] {
+		case '.', '!', '?':
+			if i+1 < len(text) && (text[i+1] == ' ' || text[i+1] == '\n' || text[i+1] == '\t') {
+				if seg := strings.TrimSpace(text[start : i+1]); seg != "" {
+					out = append(out, seg)
+				}
+				start = i + 1
+			}
+		}
+	}
+	if seg := strings.TrimSpace(text[start:]); seg != "" {
+		out = append(out, seg)
+	}
+	return out
+}
+
+// MoveSystemToUser 把首条 system/developer 原文搬进首条纯文本 user 前部，system 换成中性提示词，
+// 用于 SplitSystemMessages 拆不动后的次级抢救；多模态 user 或结构不安全时返回 false。
+func MoveSystemToUser(body []byte, neutral string) ([]byte, bool) {
+	if len(body) == 0 || neutral == "" {
+		return body, false
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(body, &obj); err != nil {
+		return body, false
+	}
+	msgs, ok := obj["messages"].([]any)
+	if !ok || len(msgs) == 0 {
+		return body, false
+	}
+	first, ok := msgs[0].(map[string]any)
+	if !ok {
+		return body, false
+	}
+	switch role, _ := first["role"].(string); role {
+	case "system", "developer":
+	default:
+		return body, false
+	}
+	sysText, ok := first["content"].(string)
+	if !ok || strings.TrimSpace(sysText) == "" {
+		return body, false
+	}
+	for _, m := range msgs[1:] {
+		mm, ok := m.(map[string]any)
+		if !ok {
+			continue
+		}
+		if role, _ := mm["role"].(string); role != "user" {
+			continue
+		}
+		txt, ok := mm["content"].(string)
+		if !ok {
+			return body, false
+		}
+		mm["content"] = sysText + "\n\n" + txt
+		first["role"] = "system"
+		first["content"] = neutral
+		out, err := json.Marshal(obj)
+		if err != nil {
+			return body, false
+		}
+		return out, true
+	}
+	return body, false
 }

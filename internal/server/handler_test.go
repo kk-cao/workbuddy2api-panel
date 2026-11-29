@@ -1514,16 +1514,16 @@ func TestContentBlockedTriggersDegradedRetry(t *testing.T) {
 	if len(bodies) != 2 {
 		t.Fatalf("want 2 upstream calls (first 400 + retry), got %d", len(bodies))
 	}
-	// 第二次出站 body 的 messages 头部 system 内容应为 Degraded 文本。
+	// 第二次出站 body：单句无法拆句，走 MoveSystemToUser，system 换为 Degraded，原指令搬入 user 保留语义。
 	if !strings.Contains(string(bodies[1]), prompt.Degraded) {
 		t.Errorf("second body should contain Degraded prompt: %s", bodies[1])
 	}
-	if strings.Contains(string(bodies[1]), "原始指纹") {
-		t.Errorf("second body should not contain original system: %s", bodies[1])
+	if !strings.Contains(string(bodies[1]), "原始指纹") {
+		t.Errorf("second body should preserve original system text in user message: %s", bodies[1])
 	}
 }
 
-// TestContentBlockedStickyDegraded 降级后新请求直达 Degraded（不再先撞 400）。
+// TestContentBlockedStickyDegraded 抢救成功后，仅同输入键记忆成功步骤，不再重复撞 400。
 func TestContentBlockedStickyDegraded(t *testing.T) {
 	var firstCall bool
 	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
@@ -1543,11 +1543,8 @@ func TestContentBlockedStickyDegraded(t *testing.T) {
 	if rec.Code != 200 {
 		t.Fatalf("first req code=%d", rec.Code)
 	}
-	// 降级粘性：新请求 Active()=true，body 已被 Rewrite(Degraded)，上游首字节即 200。
-	// 但 fake 上游只对 firstCall 返回 400，之后都 200，无法区分"直达"与"重试"。
-	// 用 degrade.Active() 直接断言粘性生效。
-	if !h.degrade.Active() {
-		t.Fatal("degrade should be active after trigger")
+	if h.rescue.lookup(rescueKey([]byte(`{"messages":[{"role":"system","content":"x"}]}`), "cn", "glm-5.2", "passthrough", ""), time.Now()) == 0 {
+		t.Fatal("successful rescue should be remembered for this key")
 	}
 }
 
@@ -1587,8 +1584,8 @@ func TestContentBlockedCustomModeDoesNotDegrade(t *testing.T) {
 	if !strings.Contains(rec.Body.String(), "gateway_hint") {
 		t.Errorf("content_blocked should carry gateway_hint: %s", rec.Body.String())
 	}
-	if h.degrade.Active() {
-		t.Error("degrade should NOT be active in custom mode")
+	if !h.rescue.empty() {
+		t.Error("rescue memory should remain empty in custom mode")
 	}
 }
 

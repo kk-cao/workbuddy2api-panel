@@ -522,7 +522,7 @@ func (s *Scheduler) runBatch(ctx context.Context, kinds []taskKind) {
 			case taskActivity:
 				s.runActivity(ctx, spread)
 			case taskKeepalive:
-				s.runKeepalive(ctx, spread)
+				s.runKeepalive(ctx, spread, false)
 			case taskBlackcat:
 				s.runBlackcat(ctx, spread)
 			case taskGrowth:
@@ -711,14 +711,16 @@ func (s *Scheduler) checkActivityStreak(a *auth.Auth) bool {
 // 12153 禁用走 Pool.NoteSessionDead 的**连续计数**语义：一次刷新失败不再立即杀号，
 // 连续 sessionDeadThreshold 次（3 次）才禁用（P0-1：13 个 disabled 号全是历史误判）。
 // 刷新成功 → ClearSessionDead 清计数（错误判定的账号有复活路径）。
+// 手动入口覆盖禁用号（force=true）：供运维一键核验禁用号是否仍可 refresh 救活（#296）；
+// 排程路径仍尊重 schedule.include_disabled_in_tasks。
 func (s *Scheduler) RunKeepaliveNow() {
-	s.runKeepalive(context.Background(), false)
+	s.runKeepalive(context.Background(), false, true)
 }
 
-// runKeepalive 保活遍历。spread=true（排程路径）时按账号级偏移错开。
-func (s *Scheduler) runKeepalive(ctx context.Context, spread bool) {
+// runKeepalive 保活遍历。spread=true（排程路径）时按账号级偏移错开；force=true 时覆盖禁用号。
+func (s *Scheduler) runKeepalive(ctx context.Context, spread, force bool) {
 	plan := s.spreadPlan(taskKeepalive, spread, time.Now())
-	includeDisabled := s.includeDisabledInTasks()
+	includeDisabled := s.includeDisabledInTasks() || force
 	for _, st := range plan.order(s.cfg.Pool.List()) {
 		if st.Disabled && !includeDisabled {
 			continue
@@ -731,9 +733,20 @@ func (s *Scheduler) runKeepalive(ctx context.Context, spread bool) {
 			return
 		}
 		if err := s.cfg.Upstream.RefreshToken(a); err != nil {
-			log.Printf("keepalive %s: %v", logfmt.Label(st.UID, st.Nickname), err)
 			var ue *upstream.Error
-			if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead && !st.Disabled {
+			// 错峰等待期间账号状态可能已变化（如 chat 确认 401 记了 SessionDeadFails），重读最新快照。
+			curSt, ok := s.cfg.Pool.Status(st.UID)
+			if !ok {
+				curSt = st
+			}
+			// refresh token 失效 ≠ 账号不可用：AT 未过期且尚未确认 401 时只标不可续期，不计死（#296）。
+			if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead && !curSt.Disabled && upstream.SessionDeadButUsable(a) && curSt.SessionDeadFails == 0 {
+				s.cfg.Pool.MarkRenewDead(st.UID)
+				log.Printf("INFO: keepalive %s: refresh token 已失效但 access token 仍有效，本轮跳过（对话仍可用）", logfmt.Label(st.UID, st.Nickname))
+				continue
+			}
+			log.Printf("keepalive %s: %v", logfmt.Label(st.UID, st.Nickname), err)
+			if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead && !curSt.Disabled {
 				if s.cfg.Pool.NoteSessionDead(st.UID) {
 					log.Printf("keepalive %s: 连续 %d 次 12153 session dead — 禁用", logfmt.Label(st.UID, st.Nickname), pool.SessionDeadThreshold())
 				}

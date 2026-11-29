@@ -29,6 +29,20 @@ func TestIdentityRewritten(t *testing.T) {
 	}
 }
 
+func TestTraeCodeIntroRewritten(t *testing.T) {
+	in := "You are an interactive agent in TraeCode that helps the USER with coding tasks."
+	out := sanitizeText(in)
+	if strings.Contains(out, "in TraeCode") {
+		t.Errorf("TraeCode intro not rewritten: %q", out)
+	}
+	if !strings.Contains(out, "You are an interactive agent that helps the USER with coding tasks.") {
+		t.Errorf("sentence tail should survive: %q", out)
+	}
+	if out := sanitizeText("TraeCode is a code editor."); strings.Contains(out, "\u200b") || out != "TraeCode is a code editor." {
+		t.Errorf("standalone mention should be untouched: %q", out)
+	}
+}
+
 // 桌面版（claude-desktop-3p / Agent SDK）的身份句以逗号接后继内容，结尾不是句号。
 // 回归用例：匹配串曾带结尾句号，导致该形态漏网、指纹原样发上游 → 400 code=11128。
 func TestIdentityDesktopVariantRewritten(t *testing.T) {
