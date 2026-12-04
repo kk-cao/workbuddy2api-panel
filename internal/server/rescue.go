@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/prompt"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/upstream"
 )
 
 // rescueMemory 记忆经实测成功绕过 11-128 的抢救级别（1=Split / 2=Move / 3=Degraded）。
@@ -129,6 +130,19 @@ func applyRescueStep(body []byte, step int) ([]byte, bool) {
 		return prompt.MoveSystemToUser(body, prompt.Degraded)
 	case 3:
 		return prompt.Rewrite(body, prompt.Degraded), true
+	}
+	return body, false
+}
+
+// applyChannelRescueStep 未知 11128（unapproved channel）两级自愈变换：
+// 1 = 对 system/assistant 开场白插入逗号（保留 harness 名称的同时破坏整句精确匹配）；
+// 2 = 将 system 移入首条 user 的 <instructions> 标签并用官方默认 system 占位。
+func applyChannelRescueStep(body []byte, step int) ([]byte, bool) {
+	switch step {
+	case 1:
+		return upstream.CommaPauseOpeners(body)
+	case 2:
+		return upstream.MoveSystemToUserInstructions(body)
 	}
 	return body, false
 }

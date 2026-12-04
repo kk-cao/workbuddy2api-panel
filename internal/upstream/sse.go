@@ -29,6 +29,11 @@ func IsEmptyStreamError(err error) bool { return errors.Is(err, errEmptyStream) 
 // 分片/半行由 bufio.Reader.ReadString 处理；遇到 "data: [DONE]" 结束。
 // tool_calls 以流式 delta 到达（按 index 合并：首片带 id/type/name，后续只带 arguments 片段）。
 func Aggregate(r io.Reader) (map[string]any, error) {
+	return AggregateWithOptions(r, nil, nil)
+}
+
+// AggregateWithOptions 同 Aggregate，但支持旁路采集思考签名 extra_fields 与还原工具名。
+func AggregateWithOptions(r io.Reader, tap *ExtraFieldsTap, toolNames *ToolNameMap) (map[string]any, error) {
 	br := bufio.NewReaderSize(r, 64*1024)
 	var (
 		id, model     string
@@ -168,6 +173,9 @@ func Aggregate(r io.Reader) (map[string]any, error) {
 				for _, chunk := range chunks {
 					// 有效事件计数：仅 JSON 解析成功的数据帧计入（解析失败沿用静默 continue）。
 					validEvents++
+					if tap != nil {
+						tap.FeedChunk(chunk)
+					}
 					if v, ok := chunk["id"].(string); ok && id == "" {
 						id = v
 					}
@@ -275,6 +283,9 @@ func Aggregate(r io.Reader) (map[string]any, error) {
 		// schema 校验的客户端收不到 total_tokens。已有 total 或二者缺一不补
 		// （不臆造：单边有值无法合成可信的 total）。
 		resp["usage"] = normalizeUsageCacheAliases(ensureUsageTotal(usage))
+	}
+	if toolNames != nil {
+		toolNames.RestoreFrame(resp)
 	}
 	return resp, nil
 }
@@ -497,6 +508,18 @@ type StreamOption func(*streamOptions)
 type streamOptions struct {
 	onErrorFrame func(payload string)
 	markup       *MarkupRepair
+	extraTap     *ExtraFieldsTap
+	toolNames    *ToolNameMap
+}
+
+// WithExtraFieldsTap 注册流式思考签名（delta.extra_fields）旁路提取器。
+func WithExtraFieldsTap(tap *ExtraFieldsTap) StreamOption {
+	return func(o *streamOptions) { o.extraTap = tap }
+}
+
+// WithToolNameMap 注册工具名还原映射，将规范化后的安全工具名无损还原为客户端原名。
+func WithToolNameMap(m *ToolNameMap) StreamOption {
+	return func(o *streamOptions) { o.toolNames = m }
 }
 
 // WithMarkupRepair 注册「模型原生工具调用标记」修复器（见 dsml.go）。
@@ -584,8 +607,15 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 	// 已用过的最大 tool_call index（供标记修复接续编号）。
 	// fallback 是规范化失败时的兜底原文（与修复前「marshal 失败即原样透传」一致）。
 	writeChunk := func(obj map[string]any, fallback string) error {
+		// 先采集原始帧上的 extra_fields（normalizeFrame 白名单会剥离未知字段）。
+		if o.extraTap != nil {
+			o.extraTap.FeedChunk(obj)
+		}
 		// 先按 index 收敛 tool_calls name（每 index 仅首片保留，后续分片删 name 键），再规范化透传。
 		stripToolCallNames(obj, toolCallSeen)
+		if o.toolNames != nil {
+			o.toolNames.RestoreFrame(obj)
+		}
 		// id 续传：首帧非空真实 id 缓存；后续帧缺 id / 空 id 一律用缓存值，
 		// 有自己 id 的帧保持原样（不同流分裂的帧允许各自 id）。
 		if firstID == "" {

@@ -24,6 +24,7 @@ var sanitizeFeatures = []string{
 	"Tokens prefixed with @",                          // DSH @ 路径说明段
 	"DeepSeek Harness",                                // DeepSeek Harness 品牌/身份句
 	"OhMyOpenCode",                                    // OhMyOpenCode 标识
+	"Web GUI whose URL the runtime context names",     // DSH 长对话触发句
 }
 
 // sanitizeHdrRe 剥离层：header 键名即触发（与值无关），整段删除。
@@ -45,6 +46,12 @@ var sanitizeKvRe = regexp.MustCompile(`(?i)\bcc_[a-z0-9_]+=[^;\n]*;?\s*`)
 // sanitizeDshPathsRe DSH @ 开头的路径解析整段说明，不含品牌词，须整段同义改写。
 var sanitizeDshPathsRe = regexp.MustCompile(
 	`(?is)Tokens prefixed with @ are paths the user explicitly referenced\..*?path (?:containing|that contains) spaces\.`)
+
+// sanitizeDshWebGUIRe DSH 长对话易被模型复述进 assistant 消息并触发 11128 的固定句式。
+var sanitizeDshWebGUIRe = regexp.MustCompile(
+	`(?i)Web GUI whose URL the runtime context names\.\s+When the user refers`)
+
+const sanitizeDshWebGUIReplacement = "Web GUI whose URL the runtime context names. The interface, when the user refers"
 
 const sanitizeDshPathsReplacement = "Paths beginning with @ refer to files the user explicitly mentioned. " +
 	"Relative paths are resolved against the project root; absolute paths point " +
@@ -238,6 +245,9 @@ func sanitizeTextWithOpts(text string, systemRole, assistantOrReasoning bool) st
 		}
 		if strings.Contains(text, "Tokens prefixed with @") || sanitizeDshPathsRe.MatchString(text) {
 			text = sanitizeDshPathsRe.ReplaceAllString(text, sanitizeDshPathsReplacement)
+		}
+		if sanitizeDshWebGUIRe.MatchString(text) {
+			text = sanitizeDshWebGUIRe.ReplaceAllString(text, sanitizeDshWebGUIReplacement)
 		}
 		if sanitizeHdrRe.MatchString(text) {
 			text = sanitizeHdrRe.ReplaceAllString(text, "")

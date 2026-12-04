@@ -645,6 +645,7 @@ func TestNormalizeToolParameters11129(t *testing.T) {
 			"type":"object","description":null,"additionalProperties":"false",
 			"properties":{
 				"name":{"type":"str","description":null,"pattern":"^[^\\uD800-\\uDFFF]*$"},
+				"ascii":{"type":"str","pattern":"^[\\u0020-\\u007E]+$"},
 				"count":{"type":"int","minimum":"1","uniqueItems":"true"},
 				"ratio":{"type":"float"},
 				"flag":{"type":"bool"},
@@ -674,8 +675,11 @@ func TestNormalizeToolParameters11129(t *testing.T) {
 		if props["name"].(map[string]any)["type"] != "string" {
 			t.Errorf("str not normalized: %v", props["name"])
 		}
-		if gotPat := props["name"].(map[string]any)["pattern"].(string); !strings.Contains(gotPat, `\x{D800}`) {
-			t.Errorf("\\uD800 not translated to \\x{D800}: %q", gotPat)
+		if _, hasPat := props["name"].(map[string]any)["pattern"]; hasPat {
+			t.Errorf("surrogate guard pattern should be dropped for DeepSeek compat, got: %v", props["name"])
+		}
+		if gotPat := props["ascii"].(map[string]any)["pattern"].(string); !strings.Contains(gotPat, `\x{0020}`) {
+			t.Errorf("\\u0020 not translated to \\x{0020}: %q", gotPat)
 		}
 		cnt := props["count"].(map[string]any)
 		if cnt["type"] != "integer" || cnt["minimum"] != float64(1) || cnt["uniqueItems"] != true {

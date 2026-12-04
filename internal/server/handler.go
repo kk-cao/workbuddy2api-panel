@@ -119,9 +119,11 @@ const ServiceName = "workbuddy2api"
 
 // Handler 主路由。
 type Handler struct {
-	cfg    Config
-	mux    *http.ServeMux
-	rescue rescueMemory
+	cfg           Config
+	mux           *http.ServeMux
+	rescue        rescueMemory
+	channelRescue rescueMemory
+	extraFields   *upstream.ExtraFieldsStore
 	// wafIP WAF IP 级拦截状态机（fail-fast，wafip.go）：短窗多号 WAF 403 →
 	// 激活期轮转遇 WAF 403 直接终止（不放大请求量）。进程内状态、重启清零。
 	wafIP    wafIPGate
@@ -158,7 +160,11 @@ func NewHandler(cfg Config) *Handler {
 	if cfg.PromptMode == "" {
 		cfg.PromptMode = "custom" // 缺省 custom：网关自有提示词
 	}
-	h := &Handler{cfg: cfg, mux: http.NewServeMux()}
+	h := &Handler{
+		cfg:         cfg,
+		mux:         http.NewServeMux(),
+		extraFields: upstream.NewExtraFieldsStore(),
+	}
 	h.mux.HandleFunc("POST /v1/chat/completions", h.withAuth(h.chatCompletions))
 	// 联网搜索（Anthropic Messages 兼容形态，见 messages.go）。路径刻意不占用
 	// /v1/messages——那是 Anthropic 模型对话的标准路径，留给未来的 chat 转发。
@@ -798,7 +804,20 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		body = rewriteModel(body, bareModel)
 	}
 
-	// baseBody 固定为 PromptMode + bareModel 改写后的不可变基线：每层抢救均独立基于 baseBody 计算，
+	// MCP 等非法字符工具名双向映射：出站转为 ^[A-Za-z0-9_-]+$，响应流与非流式聚合中无损还原。
+	// 若有映射，把安全名同步加入 declaredTools，确保 DSML 标记修复与还原协同。
+	var toolNames *upstream.ToolNameMap
+	body, toolNames = upstream.NormalizeToolNamesBody(body)
+	if toolNames != nil {
+		if declaredTools == nil {
+			declaredTools = map[string]bool{}
+		}
+		for _, safe := range toolNames.Forward {
+			declaredTools[safe] = true
+		}
+	}
+
+	// baseBody 固定为 PromptMode + bareModel + toolNames 改写后的不可变基线：每层抢救均独立基于 baseBody 计算，
 	// 避免 Stage 1 拆句后 Stage 2 漏搬后句，或 Stage 2 搬入 user 后 Stage 3 无法清除 user 内指纹。
 	baseBody := body
 	rescueStage, rescueAttempts := 0, 0
@@ -814,15 +833,35 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	chRescueStage, chRescueAttempts := 0, 0
+	chRescueRemembered, chRescueInvalidated := false, false
+	if rescueStage == 0 && !h.channelRescue.empty() {
+		if step := h.channelRescue.lookup(rescueKeyOf(), time.Now()); step > 0 {
+			if transformed, ok := applyChannelRescueStep(baseBody, step); ok {
+				body = transformed
+				chRescueStage = step
+				chRescueAttempts = 1
+				chRescueRemembered = true
+				log.Printf("channel rescue: replaying confirmed stage=%d", chRescueStage)
+			}
+		}
+	}
 	learnRescue := func(servedRealm string) {
 		if !rescueInvalidated && servedRealm == realm && rescueStage > 0 {
 			h.rescue.remember(rescueKeyOf(), rescueStage, time.Now())
+		}
+		if !chRescueInvalidated && servedRealm == realm && chRescueStage > 0 {
+			h.channelRescue.remember(rescueKeyOf(), chRescueStage, time.Now())
 		}
 	}
 	rescueBlocked := func() bool {
 		if rescueRemembered {
 			h.rescue.forget(rescueKeyOf())
 			rescueInvalidated = true
+		}
+		if chRescueRemembered {
+			h.channelRescue.forget(rescueKeyOf())
+			chRescueInvalidated = true
 		}
 		if rescueKeyOf() == "" || rescueAttempts >= 3 {
 			return false
@@ -833,6 +872,25 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				body = transformed
 				rescueAttempts++
 				log.Printf("content rescue: retry stage=%d attempt=%d", rescueStage, rescueAttempts)
+				return true
+			}
+		}
+		return false
+	}
+	rescueChannel := func() bool {
+		if chRescueRemembered {
+			h.channelRescue.forget(rescueKeyOf())
+			chRescueInvalidated = true
+		}
+		if chRescueAttempts >= 2 {
+			return false
+		}
+		for chRescueStage < 2 {
+			chRescueStage++
+			if transformed, ok := applyChannelRescueStep(baseBody, chRescueStage); ok {
+				body = transformed
+				chRescueAttempts++
+				log.Printf("channel rescue: retry stage=%d attempt=%d", chRescueStage, chRescueAttempts)
 				return true
 			}
 		}
@@ -888,6 +946,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 
 	skipRealm := ""
 	var queueWaited bool
+	sigConvID := convID
+	if sigConvID == "" {
+		sigConvID = cacheKey
+	}
+	var sigRetried, sigStripped bool
 	for i := 0; i < h.cfg.MaxRotate; i++ {
 		// 选号：粘性号优先（PickByUIDForModel 已校验该模型可用性 + 在途未满），否则普通轮换。
 		var acct *auth.Auth
@@ -1020,9 +1083,16 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
+		// 多轮思考签名 extra_fields 回填（按会话/账号/模型严格隔离；遇 11159 剥离重试）。
+		sigScope := upstream.ExtraFieldsScope(acct.Realm(), acct.UID, bareModel, sigConvID)
+		sendBody := body
+		sigInjected := 0
+		if !sigStripped && h.extraFields != nil && sigScope != "" {
+			sendBody, sigInjected = h.extraFields.Inject(body, sigScope)
+		}
 		// 客户端 IP 按请求传递（PassthroughIP 开启时注入；消除共享字段竞态）。
 		attemptStarted := time.Now()
-		rc, status, respBody, terr := h.cfg.Upstream.ChatStreamContext(r.Context(), acct, body, clientIP, chatMeta)
+		rc, status, respBody, terr := h.cfg.Upstream.ChatStreamContext(r.Context(), acct, sendBody, clientIP, chatMeta)
 		// 分类信封一次成型：upstream 已在错误路径返回 *upstream.Error（Kind +
 		// Retry-After 头解析）。传输层错误（非 *Error）走抖动换号分支；防御分支
 		// （terr 为 nil 但 status>=400，如 ErrNone 兜底）回落本地 Classify，双保险。
@@ -1080,8 +1150,25 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				kind = upstream.Classify(status, string(respBody))
 				uerr = &upstream.Error{Kind: kind, Status: status, Msg: string(respBody)}
 			}
+			// 11128 unapproved channel：进入破坏性系统提示词拆分/降级前，先尝试最温和的开场白加逗号，
+			// 尽量保留原 system 槽位与 harness 语义；未命中开场白或逗号后仍被拒再无缝接回既有 3 级抢救。
+			if kind == upstream.ErrContentBlocked && rescueStage == 0 && chRescueStage == 0 &&
+				upstream.IsChannelPromptRefused(string(respBody)) {
+				if transformed, ok := upstream.CommaPauseOpeners(baseBody); ok {
+					body = transformed
+					chRescueStage = 1
+					chRescueAttempts = 1
+					log.Printf("channel rescue: gentle comma retry before content rescue")
+					delete(tried, acct.UID)
+					releaseHeld()
+					i--
+					continue
+				}
+			}
 			// 三层作用域化抢救有独立 3 次预算（Split → Move → Degraded）；账号/模型失败仍走 MaxRotate。
 			if kind == upstream.ErrContentBlocked && rescueBlocked() {
+				// 已升级到 content rescue，清掉前置逗号标记以免同时记两份记忆。
+				chRescueStage = 0
 				delete(tried, acct.UID)
 				releaseHeld()
 				i--
@@ -1094,7 +1181,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				// 不再改写成网关固定文案——客户端必须看到真实错误才能排查。
 				h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel, uerr)
 				fail(acct.UID)
-				msg := string(respBody)
+				msg := enrichErrMsg(string(respBody))
 				if strings.TrimSpace(msg) == "" {
 					// 空 body 兜底：无上游原文可透传，保留可读分类文案（不编造原文）。
 					msg = "content blocked by upstream content firewall"
@@ -1143,7 +1230,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			if kind == upstream.ErrBadParams {
 				h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel, uerr)
 				fail(acct.UID)
-				msg := string(respBody)
+				msg := enrichErrMsg(string(respBody))
 				if strings.TrimSpace(msg) == "" {
 					msg = "chat request body was rejected by upstream"
 				}
@@ -1186,12 +1273,39 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				st.outcome = reqlog.OutcomeHTTPError
 				return
 			}
+			// 11159 思考签名冲突（含包裹在 11133 内）：清空本会话签名缓存并剥除 extra_fields，同号立即重试一次（不罚号）。
+			if !sigRetried && upstream.IsBadSignatureError(string(respBody)) {
+				strippedBody, hadClientSig := upstream.StripExtraFields(body)
+				if sigInjected > 0 || hadClientSig {
+					if h.extraFields != nil && sigScope != "" {
+						h.extraFields.ForgetScope(sigScope)
+					}
+					sigRetried = true
+					sigStripped = true
+					if hadClientSig {
+						body = strippedBody
+					}
+					log.Printf("WARN: [server] bad reasoning signature acct=%s model=%s: stripping extra_fields and retrying once",
+						logfmt.Label(acct.UID, acct.Nickname), bareModel)
+					releaseHeld()
+					delete(tried, acct.UID)
+					i--
+					continue
+				}
+			}
+			// 11128 未知渠道提示词拒绝：先试开场白加逗号 → 再试搬移 system 至 <instructions>，同号重试（不罚号、不轮转）。
+			if kind == upstream.ErrChannelRefused && upstream.IsChannelPromptRefused(string(respBody)) && rescueChannel() {
+				releaseHeld()
+				delete(tried, acct.UID)
+				i--
+				continue
+			}
 			// 11128 / 11151 / 11148 / 11133：请求级/通道指纹级确定性错误，不罚号、不轮转，直接回 400。
 			if kind == upstream.ErrChannelRefused || kind == upstream.ErrEmptyContent ||
 				kind == upstream.ErrToolMismatch || kind == upstream.ErrModelParamInvalid {
 				h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel, uerr)
 				fail(acct.UID)
-				msg := string(respBody)
+				msg := enrichErrMsg(string(respBody))
 				if strings.TrimSpace(msg) == "" {
 					msg = kind.String() + ": request was rejected by upstream"
 				}
@@ -1271,10 +1385,16 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// 第二个参数为 true = 名单为空时启用弱判定——tools 声明在链路上丢失是
 			// 实测最常见的泄漏成因，只做严格判定等于对主场景不设防。
 			repair := upstream.NewMarkupRepair(declaredTools, true)
+			var sigTap *upstream.ExtraFieldsTap
+			if h.extraFields != nil && sigScope != "" {
+				sigTap = upstream.NewExtraFieldsTap(h.extraFields, sigScope)
+			}
 			sErr := upstream.StreamHint(w, stats, upstream.FrameHintFunc(func() upstream.HintContext {
 				return h.hintContext(bareModel, reqHasImage)
 			}), upstream.WithErrorFrameObserver(func(payload string) { errFrame = payload }),
-				upstream.WithMarkupRepair(repair))
+				upstream.WithMarkupRepair(repair),
+				upstream.WithExtraFieldsTap(sigTap),
+				upstream.WithToolNameMap(toolNames))
 			switch {
 			case upstream.IsEmptyStreamError(sErr):
 				// 上游 200 但空流（0 有效帧）：StreamHint 已写 error 帧 + [DONE]
@@ -1293,6 +1413,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				if kind == upstream.ErrContentBlocked {
 					h.rescue.forget(rescueKeyOf())
 					rescueInvalidated = true
+					h.channelRescue.forget(rescueKeyOf())
+					chRescueInvalidated = true
 				}
 				h.applyErrorPolicy(acct.UID, kind, errFrame, bareModel, nil)
 				if upstream.IsAccountRestriction(errFrame) {
@@ -1313,6 +1435,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				}
 			default:
 				// 真成功：这一跳读完且上游没有报错，才记成功并让粘性跟上。
+				if sigTap != nil {
+					sigTap.Finish()
+				}
 				learnRescue(acct.Realm())
 				st.outcome = reqlog.OutcomeSuccess
 				h.cfg.Pool.NoteSuccess(acct.UID)
@@ -1364,10 +1489,15 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			rc.Close()
 			return
 		}
-		resp, err := upstream.Aggregate(rc)
+		var sigTap *upstream.ExtraFieldsTap
+		if h.extraFields != nil && sigScope != "" {
+			sigTap = upstream.NewExtraFieldsTap(h.extraFields, sigScope)
+		}
+		resp, err := upstream.AggregateWithOptions(rc, sigTap, toolNames)
 		rc.Close()
 		if err != nil {
 			h.rescue.forget(rescueKeyOf())
+			h.channelRescue.forget(rescueKeyOf())
 			recordAttempt(acct.UID, pool.TokenUsageDelta{}, 0, false, attemptStarted, 0)
 			// 上游流解析失败：客户端还没看到任何输出，回 502 并告知原因。
 			writeOpenAIError(w, http.StatusBadGateway, "upstream_parse", err.Error())
@@ -1375,10 +1505,16 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			st.outcome = reqlog.OutcomeHTTPError
 			return
 		}
+		if sigTap != nil {
+			sigTap.Finish()
+		}
 		// 标记修复（非流式）：把正文里的原生工具调用标记还原成 message.tool_calls。
 		// 只在「没有结构化 tool_calls」且「finish_reason 为 stop」时生效（见 dsml.go）；
 		// 名单为空时走弱判定（tools 声明在中转环节丢失是常态）。
 		mrepair := upstream.RepairAggregatedResponse(resp, declaredTools, true)
+		if toolNames != nil {
+			toolNames.RestoreFrame(resp)
+		}
 		if n := mrepair.Converted(); n > 0 {
 			log.Printf("INFO: [server] non-stream model=%s: repaired %d native tool call(s) from assistant text (tool names known=%d)",
 				bareModel, n, len(declaredTools))
@@ -1467,8 +1603,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			status = http.StatusBadRequest
 		}
 		if s := strings.TrimSpace(ue.Msg); s != "" {
-			// 上游原文优先：透传 code/msg/requestId，不拼接本地前缀。
-			msg = s
+			// 上游原文优先：透传 code/msg/requestId（含 extError 有效摘要展开，不含 Request/Response）。
+			msg = enrichErrMsg(s)
 			upstreamMsgPassed = true
 		}
 	}
@@ -1772,6 +1908,15 @@ const wafCooldownBase = 60 * time.Second
 // writeOpenAIErrorHint 同 writeOpenAIError，另在 error 对象上附加
 // error.gateway_hint（hint 为空串时不带字段——未覆盖形态不编造）。
 // message 仍是上游原文透传（hint 只做并列补充，绝不替换/包装 message）。
+// enrichErrMsg 在上游报错体含有效 extError 时展开其 message/param/code（剔除 Request/Response），
+// 无额外信息时原样返回 raw，保证零破坏既有错误结构。
+func enrichErrMsg(raw string) string {
+	if enriched, ok := upstream.FormatExtErrorMessage(raw); ok {
+		return enriched
+	}
+	return raw
+}
+
 func writeOpenAIErrorHint(w http.ResponseWriter, status int, code, msg, hint string) {
 	if hint == "" {
 		writeOpenAIError(w, status, code, msg)

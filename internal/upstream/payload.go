@@ -104,6 +104,7 @@ func PrepareBodyOptWithEffortsDefaultAndCaps(src []byte, sanitize bool, efforts 
 	if msgs, ok := obj["messages"].([]any); ok {
 		guardEmptyTextParts(msgs)
 	}
+	FixKimiCallOnlyTurns(obj)
 	out, err := json.Marshal(obj)
 	if err != nil {
 		return src
@@ -698,24 +699,10 @@ func normalizeSchemaTree(node any) {
 				delete(n, k)
 			}
 		}
-		if t, ok := n["type"].(string); ok {
-			switch strings.ToLower(strings.TrimSpace(t)) {
-			case "str":
-				n["type"] = "string"
-			case "int":
-				n["type"] = "integer"
-			case "float":
-				n["type"] = "number"
-			case "bool":
-				n["type"] = "boolean"
-			case "dict":
+		FitSchemaCompatNode(n)
+		if t, ok := n["type"].(string); ok && strings.TrimSpace(t) == "" {
+			if _, hasProps := n["properties"]; hasProps {
 				n["type"] = "object"
-			case "list":
-				n["type"] = "array"
-			case "":
-				if _, hasProps := n["properties"]; hasProps {
-					n["type"] = "object"
-				}
 			}
 		}
 		if req, hasReq := n["required"]; hasReq {
