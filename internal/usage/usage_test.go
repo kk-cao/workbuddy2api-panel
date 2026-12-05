@@ -353,3 +353,86 @@ func TestCacheTokensPersistRoundtrip(t *testing.T) {
 		t.Fatalf("恢复后 cache_hit_rate=%v want 75", snap.CreditByModel[0].CacheHitRate)
 	}
 }
+
+// TestAddCrossTimezoneAlignsToLocal 验证跨时区写入与本地查询窗口/Rollup 对齐，不产生时区偏移。
+func TestAddCrossTimezoneAlignsToLocal(t *testing.T) {
+	origLocal := time.Local
+	t.Cleanup(func() { time.Local = origLocal })
+
+	cst := time.FixedZone("CST", 8*3600)
+
+	t.Run("local UTC receives +08:00 timestamp", func(t *testing.T) {
+		time.Local = time.UTC
+		r := New("")
+		// 2026-10-01 18:30:00+08:00 等价于 2026-10-01 10:30:00 UTC。
+		tsCST := time.Date(2026, 10, 1, 18, 30, 0, 0, cst)
+		r.Add(tsCST, "cn", "u1", "glm-5.2", Delta{PromptTokens: 100, HasPromptTokens: true}, true)
+
+		// 桶键必须按 time.Local (UTC) 落入 10 点桶，而非 18 点桶。
+		all := r.Snapshot(0, nil)
+		if len(all.Series) != 1 || all.Series[0].T != "2026-10-01T10" {
+			t.Fatalf("series = %+v, want single hour bucket 2026-10-01T10", all.Series)
+		}
+
+		// 真实 UTC 窗口 [10:00Z, 10:59Z] 与等价 CST 窗口 [18:00+08, 18:59+08] 均应命中。
+		utcWin := r.SnapshotWindow(Window{
+			From: time.Date(2026, 10, 1, 10, 0, 0, 0, time.UTC),
+			To:   time.Date(2026, 10, 1, 10, 59, 59, 0, time.UTC),
+		}, nil, nil)
+		if utcWin.Totals.Requests != 1 || utcWin.Totals.PromptTokens != 100 {
+			t.Fatalf("UTC 窗口 totals = %d/%d, want 1/100", utcWin.Totals.Requests, utcWin.Totals.PromptTokens)
+		}
+		cstWin := r.SnapshotWindow(Window{
+			From: time.Date(2026, 10, 1, 18, 0, 0, 0, cst),
+			To:   time.Date(2026, 10, 1, 18, 59, 59, 0, cst),
+		}, nil, nil)
+		if cstWin.Totals.Requests != 1 || cstWin.Totals.PromptTokens != 100 {
+			t.Fatalf("等价 CST 窗口 totals = %d/%d, want 1/100", cstWin.Totals.Requests, cstWin.Totals.PromptTokens)
+		}
+
+		// 偏移 8 小时后的错误窗口 [18:00Z, 18:59Z] 必须为 0。
+		shiftedWin := r.SnapshotWindow(Window{
+			From: time.Date(2026, 10, 1, 18, 0, 0, 0, time.UTC),
+			To:   time.Date(2026, 10, 1, 18, 59, 59, 0, time.UTC),
+		}, nil, nil)
+		if shiftedWin.Totals.Requests != 0 {
+			t.Fatalf("偏移 +8h 窗口不应命中: requests=%d", shiftedWin.Totals.Requests)
+		}
+
+		// Rollup 截止时刻按真实 UTC 10:00 计算：满 hourlyKeep+1h 应折叠为日桶 2026-10-01。
+		r.Rollup(time.Date(2026, 10, 1, 11, 0, 0, 0, time.UTC).Add(hourlyKeep))
+		rolled := r.Snapshot(0, nil)
+		if len(rolled.Series) != 1 || rolled.Series[0].Scope != "day" || rolled.Series[0].T != "2026-10-01" {
+			t.Fatalf("Rollup 结果 = %+v, want day bucket 2026-10-01", rolled.Series)
+		}
+	})
+
+	t.Run("local +08:00 receives UTC timestamp", func(t *testing.T) {
+		time.Local = cst
+		r := New("")
+		// 2026-10-01 10:30:00 UTC 等价于 2026-10-01 18:30:00+08:00。
+		tsUTC := time.Date(2026, 10, 1, 10, 30, 0, 0, time.UTC)
+		r.Add(tsUTC, "cn", "u1", "glm-5.2", Delta{PromptTokens: 80, HasPromptTokens: true}, true)
+
+		all := r.Snapshot(0, nil)
+		if len(all.Series) != 1 || all.Series[0].T != "2026-10-01T18" {
+			t.Fatalf("series = %+v, want single hour bucket 2026-10-01T18", all.Series)
+		}
+
+		cstWin := r.SnapshotWindow(Window{
+			From: time.Date(2026, 10, 1, 18, 0, 0, 0, cst),
+			To:   time.Date(2026, 10, 1, 18, 59, 59, 0, cst),
+		}, nil, nil)
+		if cstWin.Totals.Requests != 1 || cstWin.Totals.PromptTokens != 80 {
+			t.Fatalf("CST 窗口 totals = %d/%d, want 1/80", cstWin.Totals.Requests, cstWin.Totals.PromptTokens)
+		}
+
+		shiftedWin := r.SnapshotWindow(Window{
+			From: time.Date(2026, 10, 1, 10, 0, 0, 0, cst),
+			To:   time.Date(2026, 10, 1, 10, 59, 59, 0, cst),
+		}, nil, nil)
+		if shiftedWin.Totals.Requests != 0 {
+			t.Fatalf("偏移 -8h 窗口不应命中: requests=%d", shiftedWin.Totals.Requests)
+		}
+	})
+}

@@ -68,3 +68,64 @@ func injectConversationFieldsObj(obj map[string]any, convReqID string) bool {
 	obj["messages"] = msgs
 	return true
 }
+
+// stampHistoryTrace 为请求体中历史 assistant / tool 消息补全 traceId，并为 tool 消息补全 agent="cli"。
+// 已有非空字段不覆盖，不伪造 messageId/stepSeq/model 等动态事实；若无任何变更则原样返回原切片。
+func stampHistoryTrace(body []byte, traceID string) []byte {
+	traceID = strings.TrimSpace(traceID)
+	if len(body) == 0 || traceID == "" {
+		return body
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(body, &obj); err != nil {
+		return body
+	}
+	msgs, ok := obj["messages"].([]any)
+	if !ok || len(msgs) == 0 {
+		return body
+	}
+	changed := false
+	for i, raw := range msgs {
+		m, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		role, _ := m["role"].(string)
+		switch strings.ToLower(strings.TrimSpace(role)) {
+		case "assistant":
+			if !hasNonEmptyString(m, "traceId") {
+				m["traceId"] = traceID
+				msgs[i] = m
+				changed = true
+			}
+		case "tool":
+			msgChanged := false
+			if !hasNonEmptyString(m, "traceId") {
+				m["traceId"] = traceID
+				msgChanged = true
+			}
+			if !hasNonEmptyString(m, "agent") {
+				m["agent"] = agentCLI
+				msgChanged = true
+			}
+			if msgChanged {
+				msgs[i] = m
+				changed = true
+			}
+		}
+	}
+	if !changed {
+		return body
+	}
+	obj["messages"] = msgs
+	out, err := json.Marshal(obj)
+	if err != nil {
+		return body
+	}
+	return out
+}
+
+func hasNonEmptyString(m map[string]any, key string) bool {
+	v, ok := m[key].(string)
+	return ok && strings.TrimSpace(v) != ""
+}

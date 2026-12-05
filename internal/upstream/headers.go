@@ -241,7 +241,7 @@ type ChatMeta struct {
 	CacheKeyID            string // prompt_cache_key 与 X-Conversation-ID / acp-connection-id 兜底推导用的稳定粘性会话键
 	ConversationRequestID string // X-Conversation-Request-ID：轮级聚合主键
 	RootRequestID         string // X-Root-Request-ID：会话级根请求 ID；空回落 ConversationRequestID
-	TraceID               string // X-Trace-ID：入站透传值；空则独立生成 NewTraceID()（不等于 convReqID）
+	TraceID               string // X-Trace-ID：入站透传值；空则按 (uid, sessionKey) 稳定派生，无会话键时退回单轮随机
 	AgentType             string // X-Agent-Type：空默认 "main"，后台任务填 AgentTypeAuxiliary ("auxiliary")
 }
 
@@ -386,17 +386,14 @@ func (c *Client) injectConversationHeaders(req *http.Request, uid string, meta C
 	}
 	req.Header.Set("X-Root-Request-ID", rootReqID)
 
-	traceID := meta.TraceID
-	if traceID == "" {
-		traceID = session.NewTraceID()
-	}
+	traceID := effectiveTraceID(uid, meta)
 	req.Header.Set("X-Trace-ID", traceID)
 	b3Trace := traceID
 	if !validTraceID(b3Trace) {
 		b3Trace = messageID
 	}
 	spanID := session.NewSpanID()
-	parentSpanID := session.NewSpanID()
+	parentSpanID := sessionParentSpanID(uid, sessionKeyOf(meta))
 	req.Header.Set("X-B3-TraceId", b3Trace)
 	req.Header.Set("X-B3-SpanId", spanID)
 	req.Header.Set("X-B3-ParentSpanId", parentSpanID)
@@ -408,6 +405,55 @@ func (c *Client) injectConversationHeaders(req *http.Request, uid string, meta C
 	} else {
 		req.Header.Set("acp-connection-id", session.NewTimeOrderedID())
 	}
+}
+
+// sessionKeyOf 提取会话级链路派生键：优先 ConversationID，次选 CacheKeyID；两者皆空返回 ""。
+func sessionKeyOf(meta ChatMeta) string {
+	if v := strings.TrimSpace(meta.ConversationID); v != "" {
+		return v
+	}
+	return strings.TrimSpace(meta.CacheKeyID)
+}
+
+// deriveSessionHex 按 (purpose, uid, sessionKey) 稳定派生指定字节数的小写 hex。
+func deriveSessionHex(purpose, uid, sessionKey string, nBytes int) string {
+	h := sha256.New()
+	h.Write([]byte("wb2a:session:" + purpose))
+	h.Write([]byte{0})
+	h.Write([]byte(uid))
+	h.Write([]byte{0})
+	h.Write([]byte(sessionKey))
+	sum := h.Sum(nil)
+	return hex.EncodeToString(sum[:nBytes])
+}
+
+// sessionTraceID 按 (uid, sessionKey) 稳定派生 32 位小写 hex 会话级 TraceID；
+// sessionKey 为空时退回单轮随机 NewTraceID，避免无会话键请求错误碰撞。
+func sessionTraceID(uid, sessionKey string) string {
+	key := strings.TrimSpace(sessionKey)
+	if key == "" {
+		return session.NewTraceID()
+	}
+	return deriveSessionHex("trace", uid, key, 16)
+}
+
+// sessionParentSpanID 按 (uid, sessionKey) 稳定派生 16 位小写 hex 会话级 ParentSpanId；
+// sessionKey 为空时退回单轮随机 NewSpanID，避免无会话键请求错误碰撞。
+func sessionParentSpanID(uid, sessionKey string) string {
+	key := strings.TrimSpace(sessionKey)
+	if key == "" {
+		return session.NewSpanID()
+	}
+	return deriveSessionHex("parent-span", uid, key, 8)
+}
+
+// effectiveTraceID 解析出站 HTTP 链路头与 body 历史消息标注共用的 TraceID：
+// 优先入站显式透传 meta.TraceID，次选 (uid, sessionKey) 会话稳定派生，无会话键兜底单轮随机。
+func effectiveTraceID(uid string, meta ChatMeta) string {
+	if t := strings.TrimSpace(meta.TraceID); t != "" {
+		return t
+	}
+	return sessionTraceID(uid, sessionKeyOf(meta))
 }
 
 // injectClientSDKHeaders 注入官方 OpenAI-Node SDK 与 agent 语义指纹头。

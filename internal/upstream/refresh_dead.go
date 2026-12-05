@@ -1,0 +1,74 @@
+package upstream
+
+import (
+	"errors"
+	"net/http"
+	"regexp"
+	"strings"
+)
+
+var (
+	reRefreshCodeEq12153     = regexp.MustCompile(`(?i)\bcode\s*=\s*12153\b`)
+	reRefreshStandalone12153 = regexp.MustCompile(`(?:^|[^0-9])12153(?:[^0-9]|$)`)
+)
+
+// RefreshDeadKind 将 RefreshToken 失败错误归类为稳定的死法标签，供日志与诊断统计使用。
+//
+// 返回值集合固定：
+//   - "revoked"       ：refresh token 被吊销（revoked / 已吊销）
+//   - "expired"       ：refresh token 已过期（expired / 已过期）
+//   - "invalid_grant" ：invalid_grant 且未命中上述更细原因
+//   - "gateway401"    ：HTML 边缘拦截页，或 HTTP 401/403/WAF 而非标准 JSON 12153
+//   - "12153"         ：含业务码 12153 或等价离线会话文案但无更细原因
+//   - "unknown"       ：nil 或其他未知错误
+func RefreshDeadKind(err error) string {
+	if err == nil {
+		return "unknown"
+	}
+	var ue *Error
+	hasUE := errors.As(err, &ue)
+	msg := err.Error()
+	if hasUE {
+		msg = ue.Msg
+	}
+	lower := strings.ToLower(msg)
+
+	// HTML 边缘拦截页优先判定：避免 CDN/WAF 页面中的无关文本误撞业务关键词。
+	if isRefreshHTMLPage(lower) {
+		return "gateway401"
+	}
+	if strings.Contains(lower, "revoked") || strings.Contains(msg, "已吊销") || strings.Contains(msg, "吊销") {
+		return "revoked"
+	}
+	if strings.Contains(lower, "expired") || strings.Contains(msg, "已过期") ||
+		(strings.Contains(msg, "过期") && !strings.Contains(msg, "未过期")) {
+		return "expired"
+	}
+	if strings.Contains(lower, "invalid_grant") || strings.Contains(lower, "invalid grant") {
+		return "invalid_grant"
+	}
+	if hasRefresh12153(msg, lower) {
+		return "12153"
+	}
+	if hasUE && (ue.Status == http.StatusUnauthorized || ue.Status == http.StatusForbidden || ue.Kind == ErrWafBlock) {
+		return "gateway401"
+	}
+	return "unknown"
+}
+
+func isRefreshHTMLPage(lower string) bool {
+	return strings.Contains(lower, "<!doctype html") ||
+		strings.Contains(lower, "<html") ||
+		(strings.Contains(lower, "<body") && strings.Contains(lower, "</body>")) ||
+		(strings.Contains(lower, "<title>") && strings.Contains(lower, "</title>"))
+}
+
+func hasRefresh12153(msg, lower string) bool {
+	if hasBusinessCode(msg, "12153") ||
+		strings.Contains(lower, "offline user session not found") ||
+		reRefreshCodeEq12153.MatchString(msg) {
+		return true
+	}
+	// JSON 响应里只认结构化 code 字段，避免 requestId 等字段数字串误撞 12153。
+	return !strings.Contains(msg, "{") && reRefreshStandalone12153.MatchString(msg)
+}

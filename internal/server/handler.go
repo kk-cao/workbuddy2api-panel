@@ -112,6 +112,10 @@ func (h *Handler) softCooldown() time.Duration {
 // 故固定 60s 防雪崩即可，不随 soft_rate 配置、也不参与软退避指数。
 const notFoundCooldown = 60 * time.Second
 
+// modelRateLimitAuditReason 无重置时间的 6004 限流审计展示文案（AuditOnly=true，仅面板展示，
+// 不参与 healthyForModel 选号拦截）。与 RecordModelRateLimitAudit / isPureInFlightFull 共用单一常量。
+const modelRateLimitAuditReason = "6004 model rate limit (reset unknown)"
+
 // ServiceName 网关身份标识。经 /healthz 响应体 service 字段与 X-Service 头同时透出：
 // 宿主（如 workbuddy-switch 托管网关子进程）探测同端口的旧服务/其他服务时，对方即使
 // 返回 2xx 也不带本标识，宿主据此可识别"假成功"。
@@ -601,6 +605,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		Model  string `json:"model"`
 	}
 	_ = json.Unmarshal(body, &peek)
+	if strings.TrimSpace(peek.Model) == "" {
+		peek.Model = "auto"
+		body = setModelInBody(body, "auto")
+	}
 
 	// 工具名名单：上游在没有 tools 的请求里会把工具调用吐成原生标记文本
 	// （见 upstream/dsml.go），修复层用它做严格判定。名单来自「本请求声明的 tools」
@@ -1059,8 +1067,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				}
 				if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead && usable {
 					h.cfg.Pool.MarkRenewDead(acct.UID)
-					log.Printf("INFO: [server] 账号 %s refresh token 已失效但 access token 仍有效，用现有 token 继续",
-						logfmt.Label(acct.UID, acct.Nickname))
+					log.Printf("INFO: [server] 账号 %s refresh token 已失效但 access token 仍有效，用现有 token 继续 (reason=%s)",
+						logfmt.Label(acct.UID, acct.Nickname), upstream.RefreshDeadKind(err))
 				} else {
 					lastErr = err
 					if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead {
@@ -1425,21 +1433,42 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				log.Printf("WARN: [server] stream acct=%s model=%s: upstream error frame kind=%s payload=%s",
 					logfmt.Label(acct.UID, acct.Nickname), bareModel, kind, logfmt.Truncate(errFrame, 200))
 			case sErr != nil:
-				// 客户端写失败（断连）：上游帧无恙，账号健康——账号侧照常记成功
-				// （与 default 同语义），请求日志归为 Interrupted（人已走，未完成）。
-				st.outcome = reqlog.OutcomeInterrupted
-				h.cfg.Pool.NoteSuccess(acct.UID)
-				h.cfg.Pool.BlockModelClear(acct.UID, bareModel)
-				if sessKey != "" && h.cfg.Session != nil {
-					h.cfg.Session.Bind(sessKey, acct.UID)
+				if r.Context().Err() != nil {
+					// 客户端主动断连：上游帧无恙，账号健康——账号侧照常记成功，
+					// 请求日志归为 Interrupted（人已走，未完成）。
+					st.outcome = reqlog.OutcomeInterrupted
+					h.cfg.Pool.NoteSuccess(acct.UID)
+					h.cfg.Pool.BlockModelClear(acct.UID, bareModel)
+					if sessKey != "" && h.cfg.Session != nil {
+						h.cfg.Session.Bind(sessKey, acct.UID)
+					}
+				} else {
+					// 客户端仍在但流读取/透传中断：视为上游或出口中途断流，
+					// 记 502 + stream_error，绝不惩罚账号。
+					st.status = http.StatusBadGateway
+					st.outcome = reqlog.OutcomeStreamError
+					log.Printf("WARN: [server] stream acct=%s model=%s: upstream stream aborted mid-flight: %v (account not penalized)",
+						logfmt.Label(acct.UID, acct.Nickname), bareModel, sErr)
 				}
 			default:
-				// 真成功：这一跳读完且上游没有报错，才记成功并让粘性跟上。
+				// 读完且上游没有报错帧：
 				if sigTap != nil {
 					sigTap.Finish()
 				}
 				learnRescue(acct.Realm())
-				st.outcome = reqlog.OutcomeSuccess
+				if stats.SawToolCalls() && !stats.HasUsage() && !stats.SawErrorFrame() && usageRequested(origBody) {
+					// 工具调用流在末帧 usage 到达前结束：HTTP 200 与出站字节不变，
+					// 但归为 interrupted 并打脱敏 WARN，避免将缺 usage 的工具流记成 success。
+					st.outcome = reqlog.OutcomeInterrupted
+					fr := stats.FinishReason()
+					if fr == "" {
+						fr = "-"
+					}
+					log.Printf("WARN: [server] stream acct=%s model=%s: tool-call stream ended before final usage frame (finish_reason=%s)",
+						logfmt.Label(acct.UID, acct.Nickname), bareModel, fr)
+				} else {
+					st.outcome = reqlog.OutcomeSuccess
+				}
 				h.cfg.Pool.NoteSuccess(acct.UID)
 				// 11102 负缓存清命：该账号该模型实测成功，立即解除避让（不必等 TTL 到期）。
 				// BlockModelClear 按 "11102" reason 前缀识别，只清 11102 条目、不碰 6004 独立冷却。
@@ -1632,6 +1661,17 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 		status = http.StatusBadRequest
 	}
+	if lastErr == nil && !modelBlock.Blocked && r.Context().Err() == nil {
+		if busy, fullCount := h.isPureInFlightFull(realm, bareModel, crossRealm); busy {
+			status = http.StatusTooManyRequests
+			code = "pool_busy"
+			msg = "all accounts are currently busy (in-flight concurrency limit reached), please retry after a short wait"
+			hint = "all healthy accounts are busy handling active requests; accounts are healthy, retry shortly"
+			w.Header().Set("Retry-After", "5")
+			log.Printf("WARN: [server] chat pick failed model=%s realm=%q: 全池在途占满，账号本身没有故障 (in_flight_full=%d, retry_after=5s)",
+				bareModel, realm, fullCount)
+		}
+	}
 	writeOpenAIErrorHint(w, status, code, msg, hint)
 	st.status = status
 	st.outcome = reqlog.OutcomeHTTPError
@@ -1798,7 +1838,7 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 		if uerr != nil && uerr.RetryAfter > 0 {
 			h.cfg.Pool.CooldownSoftRate(uid, h.softCooldown(), time.Now().Add(uerr.RetryAfter), "429 rate limit (retry-after)")
 			if modelRateLimited {
-				h.cfg.Pool.RecordModelRateLimitAudit(uid, model, "6004 model rate limit (reset unknown)")
+				h.cfg.Pool.RecordModelRateLimitAudit(uid, model, modelRateLimitAuditReason)
 			}
 			return
 		}
@@ -1807,7 +1847,7 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 		// （热改优先），管理面板改 soft_rate 后立即生效。
 		h.cfg.Pool.CooldownSoftRate(uid, h.softCooldown(), time.Time{}, "429 rate limit")
 		if modelRateLimited {
-			h.cfg.Pool.RecordModelRateLimitAudit(uid, model, "6004 model rate limit (reset unknown)")
+			h.cfg.Pool.RecordModelRateLimitAudit(uid, model, modelRateLimitAuditReason)
 		}
 	case upstream.ErrWafBlock:
 		// WAF 403（无业务信封拦截形态）。软冷却复用 CooldownSoftRate 家族：基数
@@ -1997,4 +2037,100 @@ func egressKey(a *auth.Auth) string {
 		return "direct:global"
 	}
 	return "direct:cn"
+}
+
+// setModelInBody 将 JSON object 请求体的 model 字段设为 model（覆盖缺失、null 或空串）。
+// 非 JSON object 时原样返回。
+func setModelInBody(body []byte, model string) []byte {
+	if len(body) == 0 || model == "" {
+		return body
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(body, &obj); err != nil || obj == nil {
+		return body
+	}
+	obj["model"] = model
+	out, err := json.Marshal(obj)
+	if err != nil {
+		return body
+	}
+	return out
+}
+
+// usageRequested 报告流式请求是否期望末帧 usage。
+// 缺省为 true，仅客户端显式传 stream_options.include_usage=false 时返回 false。
+func usageRequested(body []byte) bool {
+	var peek struct {
+		StreamOptions *struct {
+			IncludeUsage *bool `json:"include_usage"`
+		} `json:"stream_options"`
+	}
+	if json.Unmarshal(body, &peek) != nil || peek.StreamOptions == nil || peek.StreamOptions.IncludeUsage == nil {
+		return true
+	}
+	return *peek.StreamOptions.IncludeUsage
+}
+
+// isPureInFlightFull 判断选号失败是否纯粹因全池在途并发占满（无冷却/禁用/暂停/风控波次/模型级冷却/积分保底等其他阻塞原因）。
+func (h *Handler) isPureInFlightFull(realm, bareModel string, crossRealm bool) (bool, int) {
+	checkRealm := realm
+	if crossRealm {
+		checkRealm = ""
+	}
+	if checkRealm != "" {
+		if _, paused := h.restrict.paused(checkRealm); paused {
+			return false, 0
+		}
+	} else {
+		if _, p := h.restrict.paused("cn"); p {
+			return false, 0
+		}
+		if _, p := h.restrict.paused("global"); p {
+			return false, 0
+		}
+	}
+	total, healthy, cooling, disabled, inFlightFull := h.cfg.Pool.CountsDetailedForRealm(checkRealm)
+	if total == 0 || cooling > 0 || disabled > 0 || healthy == 0 || healthy != inFlightFull {
+		return false, 0
+	}
+	now := time.Now()
+	floor := h.cfg.Pool.CreditFloor()
+	for _, acc := range h.cfg.Pool.List() {
+		if checkRealm != "" && acc.Realm != checkRealm {
+			continue
+		}
+		if acc.Disabled || acc.Paused || acc.Cooling || (!acc.DegradeUntil.IsZero() && now.Before(acc.DegradeUntil)) {
+			return false, 0
+		}
+		if bareModel != "" {
+			for _, rlm := range acc.RateLimitedModels {
+				if rlm.Model == bareModel && rlm.Reason != modelRateLimitAuditReason {
+					return false, 0
+				}
+			}
+		}
+		if floor > 0 && bareModel != "" && acc.Credits < floor && h.isPaidModelForAccount(acc, bareModel) {
+			return false, 0
+		}
+	}
+	return true, inFlightFull
+}
+
+// isPaidModelForAccount 与 pool 积分保底同口径判断该模型对账号是否收费：
+// 本地实测台账优先，缺失时回落上游目录倍率。
+func (h *Handler) isPaidModelForAccount(acc pool.Status, bareModel string) bool {
+	for _, mc := range acc.ModelCosts {
+		if mc.Model == bareModel {
+			return mc.CostPer1k > 0
+		}
+	}
+	if h.cfg.Upstream == nil {
+		return false
+	}
+	rate := h.cfg.Upstream.ModelRate(acc.Realm, bareModel)
+	if rate == "" {
+		return false
+	}
+	v, err := strconv.ParseFloat(rate, 64)
+	return err == nil && v > 0
 }

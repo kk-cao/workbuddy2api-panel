@@ -86,9 +86,11 @@ type Scheduler struct {
 	mu         sync.Mutex
 	adoptTried map[string]string
 
-	// authHealMu/authHealAt 401→refresh 求证成功后的退避记账（uid → 上次求证成功时刻）。
-	authHealMu sync.Mutex
-	authHealAt map[string]time.Time
+	// authHealMu 保护 401→refresh 退避记账（uid → 上次进入退避的时刻，涵盖降级 token
+	// 刷新成功与 RT 失效但 AT 仍有效两类无需高频重刷场景）及单窗口跳过日志去重标记。
+	authHealMu     sync.Mutex
+	authHealAt     map[string]time.Time
+	authSkipLogged map[string]bool
 
 	// schedMu 保护排程参数（时点/开关）；Reconfigure 可在运行期热改（面板保存配置时调用）。
 	// rearmSchedule/rearmBalance/rearmSweep 是「排程已变，立即重算」通知：Run 与
@@ -611,6 +613,7 @@ func (s *Scheduler) runCheckin(ctx context.Context, spread bool) {
 			log.Printf("user-resource %s: %v", logfmt.Label(st.UID, st.Nickname), err)
 			continue
 		}
+		s.clearAuthHeal(st.UID)
 		s.cfg.Pool.ReenableIfCredits(st.UID, remain, total)
 		s.cfg.Pool.SetCreditsSnapshot(st.UID, pool.CreditsSnapshot{
 			Remain:            remain,
@@ -742,7 +745,7 @@ func (s *Scheduler) runKeepalive(ctx context.Context, spread, force bool) {
 			// refresh token 失效 ≠ 账号不可用：AT 未过期且尚未确认 401 时只标不可续期，不计死（#296）。
 			if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead && !curSt.Disabled && upstream.SessionDeadButUsable(a) && curSt.SessionDeadFails == 0 {
 				s.cfg.Pool.MarkRenewDead(st.UID)
-				log.Printf("INFO: keepalive %s: refresh token 已失效但 access token 仍有效，本轮跳过（对话仍可用）", logfmt.Label(st.UID, st.Nickname))
+				log.Printf("INFO: keepalive %s: refresh token 已失效（kind=%s）但 access token 仍有效，本轮跳过（对话仍可用）", logfmt.Label(st.UID, st.Nickname), upstream.RefreshDeadKind(err))
 				continue
 			}
 			log.Printf("keepalive %s: %v", logfmt.Label(st.UID, st.Nickname), err)
@@ -754,6 +757,7 @@ func (s *Scheduler) runKeepalive(ctx context.Context, spread, force bool) {
 			continue
 		}
 		s.cfg.Pool.ClearSessionDead(st.UID) // 刷新成功清误判计数，失败不该累计
+		s.clearAuthHeal(st.UID)
 		if err := a.SaveAtomic(); err != nil {
 			log.Printf("keepalive %s save: %v", logfmt.Label(st.UID, st.Nickname), err)
 		}
@@ -809,6 +813,7 @@ func (s *Scheduler) RunBalanceRefreshNow() {
 				s.noteBalanceAuthFailure(a, uid, err)
 				return
 			}
+			s.clearAuthHeal(uid)
 			s.cfg.Pool.ReenableIfCredits(uid, remain, total)
 			s.cfg.Pool.SetCreditsSnapshot(uid, pool.CreditsSnapshot{
 				Remain:            remain,

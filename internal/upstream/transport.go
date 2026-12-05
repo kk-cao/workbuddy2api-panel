@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"time"
 
 	utls "github.com/refraction-networking/utls"
@@ -85,22 +86,71 @@ func tlsHandshake(ctx context.Context, raw net.Conn, addr string, cfg *tls.Confi
 	return newHeadOrderConn(tc), nil
 }
 
-// rebuildTLSDialer 用当前 dialer 与 TLS 指纹档位刷新 HTTP 与 ChatHTTP 的拨号器。
+// rebuildTLSDialer 用当前 dialer 与 TLS 指纹档位刷新 HTTP 与 ChatHTTP 的拨号器，
+// 并同步使所有按账号派生的连接池失效重建。
 func (c *Client) rebuildTLSDialer() {
-	d := c.dialer
-	if d == nil {
-		d = newDialer()
+	if c == nil {
+		return
 	}
-	for _, cl := range []*http.Client{c.HTTP, c.ChatHTTP} {
-		if cl == nil {
-			continue
+	var baseToClose []*http.Transport
+	c.connPool.mutateAndReset(func() {
+		d := c.dialer
+		if d == nil {
+			d = newDialer()
 		}
-		if t, ok := cl.Transport.(*http.Transport); ok {
+		fp := c.TLSFingerprint
+		seen := make(map[*http.Transport]struct{}, 2)
+		for _, cl := range []*http.Client{c.HTTP, c.ChatHTTP} {
+			if cl == nil {
+				continue
+			}
+			t, ok := cl.Transport.(*http.Transport)
+			if !ok {
+				continue
+			}
+			if _, dup := seen[t]; dup {
+				continue
+			}
+			seen[t] = struct{}{}
 			t.DialContext = d.DialContext
 			if t.DialTLSContext != nil {
-				t.DialTLSContext = newTLSDialer(d, nil, c.TLSFingerprint)
+				t.DialTLSContext = newTLSDialer(d, nil, fp)
 			}
+			baseToClose = append(baseToClose, t)
 		}
+	})
+	for _, t := range baseToClose {
+		t.CloseIdleConnections()
+	}
+}
+
+// SetProxy 更新出站 HTTP 代理策略（nil 表示直连，http.ProxyFromEnvironment 表示跟随环境变量），
+// 并同步重建所有按账号派生的连接池，避免旧代理的空闲连接继续被复用。
+func (c *Client) SetProxy(proxy func(*http.Request) (*url.URL, error)) {
+	if c == nil {
+		return
+	}
+	var baseToClose []*http.Transport
+	c.connPool.mutateAndReset(func() {
+		seen := make(map[*http.Transport]struct{}, 2)
+		for _, cl := range []*http.Client{c.HTTP, c.ChatHTTP} {
+			if cl == nil {
+				continue
+			}
+			t, ok := cl.Transport.(*http.Transport)
+			if !ok {
+				continue
+			}
+			if _, dup := seen[t]; dup {
+				continue
+			}
+			seen[t] = struct{}{}
+			t.Proxy = proxy
+			baseToClose = append(baseToClose, t)
+		}
+	})
+	for _, t := range baseToClose {
+		t.CloseIdleConnections()
 	}
 }
 
@@ -110,7 +160,9 @@ func (c *Client) SetTLSFingerprint(fp string) error {
 	if err != nil {
 		return err
 	}
-	c.TLSFingerprint = norm
+	c.connPool.mutateBase(func() {
+		c.TLSFingerprint = norm
+	})
 	c.rebuildTLSDialer()
 	return nil
 }

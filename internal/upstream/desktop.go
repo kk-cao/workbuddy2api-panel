@@ -536,7 +536,7 @@ func (c *Client) DesktopChatWithExpert(a *auth.Auth, expertID string) (conversat
 			fmt.Printf("[dbg] %s: %s\n", k, req.Header.Get(k))
 		}
 	}
-	resp, err := c.HTTP.Do(req)
+	resp, err := c.httpClientFor(authUID(a)).Do(req)
 	if err != nil {
 		return "", "", err
 	}

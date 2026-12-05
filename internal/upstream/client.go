@@ -777,8 +777,11 @@ type Client struct {
 	// 与 HTTP 共享同一个 *http.Transport 实例，连接池不重复。
 	ChatHTTP *http.Client
 
-	// HeaderTimeout 聊天 SSE 首字节前（响应头）超时；<=0 表示未设置（回落 HTTP.Timeout）。
+	// HeaderTimeout 聊天 SSE 首字节前（响应头）超时；<=0 表示未设置（回落 responseHeaderTimeout）。
 	HeaderTimeout time.Duration
+	// headerPolicyMu 保护 HeaderTimeout 与按模型首字节超时表 modelHeaderTimeout 的并发读写。
+	headerPolicyMu     sync.RWMutex
+	modelHeaderTimeout map[string]time.Duration
 	// IdleTimeout 聊天 SSE 流中空闲超时；<=0 表示禁用空闲监控。
 	IdleTimeout time.Duration
 
@@ -882,6 +885,7 @@ type Client struct {
 	// TLSFingerprint 出站 TLS ClientHello 指纹档位（"" / "node" 复刻官方 / "go" 原生）。
 	TLSFingerprint string
 	dialer         *net.Dialer
+	connPool       accountConnPool
 
 	degradedWarnMu   sync.Mutex
 	degradedWarnSeen map[string]bool
@@ -921,6 +925,125 @@ func (c *Client) chatHTTP() *http.Client {
 		return c.ChatHTTP
 	}
 	return c.HTTP
+}
+
+// authUID 安全提取账号 UID，避免 nil auth 解引用。
+func authUID(a *auth.Auth) string {
+	if a == nil {
+		return ""
+	}
+	return a.UID
+}
+
+// normalizeModelHeaderKey 规范化按模型首字节超时表的键：去空白转小写，
+// 支持 "realm:model" 与裸名；空串或残缺的 "realm:" / ":model" 返回空串。
+func normalizeModelHeaderKey(raw string) string {
+	k := strings.ToLower(strings.TrimSpace(raw))
+	if k == "" {
+		return ""
+	}
+	if idx := strings.IndexByte(k, ':'); idx >= 0 {
+		realm := strings.TrimSpace(k[:idx])
+		model := strings.TrimSpace(k[idx+1:])
+		if realm == "" || model == "" {
+			return ""
+		}
+		return realm + ":" + model
+	}
+	return k
+}
+
+// SetHeaderPolicy 设置聊天 SSE 首字节等待超时策略：默认超时 def 与按模型覆盖表 perModel。
+// def > 0 时同步更新 HeaderTimeout（及基础 ChatHTTP Transport 的 ResponseHeaderTimeout，保持向后兼容）；
+// perModel 键大小写不敏感，支持 "realm:model" 与裸名，非正值或非法键自动忽略。
+func (c *Client) SetHeaderPolicy(def time.Duration, perModel map[string]time.Duration) {
+	if c == nil {
+		return
+	}
+	var norm map[string]time.Duration
+	if len(perModel) > 0 {
+		norm = make(map[string]time.Duration, len(perModel))
+		for rawK, d := range perModel {
+			if d <= 0 {
+				continue
+			}
+			if k := normalizeModelHeaderKey(rawK); k != "" {
+				norm[k] = d
+			}
+		}
+		if len(norm) == 0 {
+			norm = nil
+		}
+	}
+	c.headerPolicyMu.Lock()
+	if def > 0 {
+		c.HeaderTimeout = def
+	}
+	c.modelHeaderTimeout = norm
+	c.headerPolicyMu.Unlock()
+
+	if def > 0 && c.ChatHTTP != nil {
+		c.connPool.mutateBase(func() {
+			if tr, ok := c.ChatHTTP.Transport.(*http.Transport); ok {
+				tr.ResponseHeaderTimeout = def
+			}
+		})
+	}
+}
+
+// HeaderTimeoutFor 解析指定 (realm, model) 生效的聊天首字节等待超时：
+// 优先级 realm:model -> 裸名 -> 默认 HeaderTimeout -> responseHeaderTimeout，恒返回正值。
+// 若 model 自带 "cn:"/"global:" 前缀会自动剥离并在 realm 为空时采用该前缀。
+func (c *Client) HeaderTimeoutFor(realm, model string) time.Duration {
+	if c == nil {
+		return responseHeaderTimeout
+	}
+	r := strings.ToLower(strings.TrimSpace(realm))
+	m := strings.ToLower(strings.TrimSpace(model))
+	if idx := strings.IndexByte(m, ':'); idx > 0 {
+		prefix := strings.TrimSpace(m[:idx])
+		rest := strings.TrimSpace(m[idx+1:])
+		if (prefix == "cn" || prefix == "global") && rest != "" {
+			if r == "" {
+				r = prefix
+			}
+			m = rest
+		}
+	}
+	r = realmKey(r)
+
+	c.headerPolicyMu.RLock()
+	if m != "" && len(c.modelHeaderTimeout) > 0 {
+		if d := c.modelHeaderTimeout[r+":"+m]; d > 0 {
+			c.headerPolicyMu.RUnlock()
+			return d
+		}
+		if d := c.modelHeaderTimeout[m]; d > 0 {
+			c.headerPolicyMu.RUnlock()
+			return d
+		}
+	}
+	def := c.HeaderTimeout
+	c.headerPolicyMu.RUnlock()
+
+	if def > 0 {
+		return def
+	}
+	return responseHeaderTimeout
+}
+
+// extractModelFromBody 从聊天请求体顶层提取 model 字段；解析失败或缺失返回空串。
+func extractModelFromBody(body []byte) string {
+	if len(body) == 0 {
+		return ""
+	}
+	var env struct {
+		Model string `json:"model"`
+	}
+	if err := json.Unmarshal(body, &env); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(env.Model)
 }
 
 // defaultGlobalBase 缺省 global base（D5：config 未覆盖时默认 workbuddy.ai）。
@@ -1075,7 +1198,7 @@ func (c *Client) webBase(a *auth.Auth) string {
 // body 读失败（连接中断/空闲掐流/截断）返回普通错误（非 *Error）——半截 body 不进
 // Classify，不参与账号惩罚（传输层故障不该喂熔断误罚号）。
 func (c *Client) doJSON(req *http.Request) (json.RawMessage, error) {
-	resp, err := c.HTTP.Do(req)
+	resp, err := c.httpClientFor(strings.TrimSpace(req.Header.Get("X-User-Id"))).Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -1340,11 +1463,27 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
 	if meta.ConversationRequestID == "" {
 		meta.ConversationRequestID = session.NewMessageID()
 	}
-	prepared := c.prepareBody(body, a.Realm(), a.UID, cacheKeySource(meta))
+	var uid, realm, nickname string
+	if a != nil {
+		uid = a.UID
+		realm = a.Realm()
+		nickname = a.Nickname
+	}
+	prepared := c.prepareBody(body, realm, uid, cacheKeySource(meta))
+	if tid := effectiveTraceID(uid, meta); tid != "" {
+		meta.TraceID = tid
+		prepared = stampHistoryTrace(prepared, tid)
+	}
 	if c.globalOn(a) {
 		prepared = ensureConsoleSystem(prepared)
 	}
 	prepared = injectConversationFields(prepared, meta.ConversationRequestID)
+	reqModel := extractModelFromBody(prepared)
+	if reqModel == "" {
+		reqModel = extractModelFromBody(body)
+	}
+	hdrTimeout := c.HeaderTimeoutFor(realm, reqModel)
+	chatCl := c.chatClientFor(uid)
 	// reqCtx 的 cancel 在每个出口显式调用（Do 失败 / ≥400 / 成功分支移交 monitorBody），
 	// 循环本身各分支必 return——无循环尾兜底代码（此前外层 var cancel 从未赋值 +
 	// 尾部不可达 cancel() 是潜伏 nil-panic，已删；chatPaths 恒非空由构造保证）。
@@ -1366,17 +1505,43 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
 			req.Header.Set("Content-Encoding", "gzip")
 		}
 		// 从调用方 ctx 派生：保留取消传播（父 ctx 取消 → 本 ctx 取消），
+		// 首字节阶段由 hdrTimer 独立约束，拿到响应头后立即停表不截断后续流式读取，
 		// 同时 monitorBody.Close 仍能独立 cancel 本分支（空闲掐流）。
 		reqCtx, cancel := context.WithCancel(ctx)
 		req = req.WithContext(reqCtx)
-		resp, err := c.chatHTTP().Do(req)
+		var (
+			hdrMu       sync.Mutex
+			hdrDone     bool
+			hdrTimedOut bool
+		)
+		hdrTimer := time.AfterFunc(hdrTimeout, func() {
+			hdrMu.Lock()
+			if !hdrDone {
+				hdrTimedOut = true
+				cancel()
+			}
+			hdrMu.Unlock()
+		})
+		resp, err := chatCl.Do(req)
+		hdrMu.Lock()
+		hdrDone = true
+		timedOut := hdrTimedOut
+		hdrMu.Unlock()
+		hdrTimer.Stop()
+		if err == nil && timedOut {
+			// 边界竞态：响应头刚到达的同时首字节定时器触发了 cancel，底流已取消，按首字节超时收口。
+			resp.Body.Close()
+			err = fmt.Errorf("upstream response header timeout (%s): %w", hdrTimeout, context.DeadlineExceeded)
+		} else if err != nil && timedOut && ctx.Err() == nil {
+			err = fmt.Errorf("upstream response header timeout (%s): %w", hdrTimeout, context.DeadlineExceeded)
+		}
 		if err != nil {
 			cancel()
-			log.Printf("ERR: [upstream] chat_stream acct=%s: transport error: %v", logfmt.Label(a.UID, a.Nickname), err)
-			// 传输层失败 → 清空共享连接池的空闲连接（连接层加固）：失败连接可能仍
+			log.Printf("ERR: [upstream] chat_stream acct=%s: transport error: %v", logfmt.Label(uid, nickname), err)
+			// 传输层失败 → 清空该账号连接池的空闲连接（连接层加固）：失败连接可能仍
 			// 留在空闲池里，下一个请求会继续捡到它——仅靠 IdleConnTimeout 等过期
-			// 不够，主动清池才断根。
-			roundTripCloseIdle(c.chatHTTP().Transport)
+			// 不够，主动清池才断根，且不误伤其他账号的健康连接。
+			roundTripCloseIdle(chatCl.Transport)
 			return nil, 0, nil, err
 		}
 		if resp.StatusCode >= 400 {
@@ -1386,12 +1551,12 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
 			// body 读失败（掐流/截断）→ 传输层错误：半截 raw 不交回调用方进 Classify，
 			// 否则 handler 侧 applyErrorPolicy 会按误判分类罚号。
 			if rerr != nil {
-				log.Printf("ERR: [upstream] chat_stream acct=%s: read body: %v", logfmt.Label(a.UID, a.Nickname), rerr)
+				log.Printf("ERR: [upstream] chat_stream acct=%s: read body: %v", logfmt.Label(uid, nickname), rerr)
 				return nil, 0, nil, fmt.Errorf("read body: %w", rerr)
 			}
 			kind := Classify(resp.StatusCode, string(raw))
 			log.Printf("WARN: [upstream] chat_stream acct=%s: upstream %d %s body=%s",
-				logfmt.Label(a.UID, a.Nickname), resp.StatusCode, kind, truncate(string(raw), 512))
+				logfmt.Label(uid, nickname), resp.StatusCode, kind, truncate(string(raw), 512))
 			// ≥400 直接返回（#119 后 global 单路径 /v2，chat 层无 fallback 链）。
 			// 分类一次、随 Kind 信封返回（含 Retry-After 头解析）：
 			// ErrNone 是防御分支（≥400 不应产生 None），返回原文让 handler 兜底。
@@ -1663,7 +1828,7 @@ func (c *Client) fetchEnterpriseModels(a *auth.Auth) ([]ModelInfo, error) {
 	c.CommonHeaders(req, a) // 复用共享请求头（Origin/Referer/UA/Accept/Content-Type）
 	// AccessToken 加锁快照（见 auth.AccessTokenValue：keepalive 刷新在 a.mu 内改写）。
 	req.Header.Set("Authorization", "Bearer "+a.AccessTokenValue())
-	resp, err := c.HTTP.Do(req)
+	resp, err := c.httpClientFor(authUID(a)).Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -2155,7 +2320,7 @@ func (c *Client) fetchV3ConfigModelMap(a *auth.Auth, ua string) (map[string]Mode
 	}
 	req.Header.Set("User-Agent", ua)
 	c.injectClientIdentityHeaders(req, a)
-	resp, err := c.HTTP.Do(req)
+	resp, err := c.httpClientFor(authUID(a)).Do(req)
 	if err != nil {
 		return nil, err
 	}

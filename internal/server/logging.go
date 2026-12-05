@@ -117,6 +117,8 @@ type chatStatsReader struct {
 	cacheHit     int
 	cacheMiss    int
 	hasCacheMiss bool
+	sawToolCalls bool
+	finishReason string
 	pend         []byte // 已读未返回的行缓存
 }
 
@@ -149,7 +151,7 @@ func (s *chatStatsReader) Usage() pool.TokenUsageDelta {
 	}
 }
 
-// parseSSELine 解析一行 "data: {...}"：首帧记 TTFB，含 usage 时采信精确 completion_tokens。
+// parseSSELine 解析一行 "data: {...}"：首帧记 TTFB，采集 tool_calls / finish_reason / error / usage。
 func (s *chatStatsReader) parseSSELine(line string) {
 	line = strings.TrimRight(line, "\r\n")
 	if !strings.HasPrefix(line, "data: ") {
@@ -163,8 +165,22 @@ func (s *chatStatsReader) parseSSELine(line string) {
 		s.seen = true
 		s.ttfb = time.Since(s.start)
 	}
+	if !s.parseSSEChunk(payload) {
+		for _, part := range upstream.SplitConcatenatedJSON(payload) {
+			s.parseSSEChunk(part)
+		}
+	}
+}
+
+func (s *chatStatsReader) parseSSEChunk(raw string) bool {
 	var chunk struct {
-		Error json.RawMessage `json:"error"`
+		Error   json.RawMessage `json:"error"`
+		Choices []struct {
+			Delta *struct {
+				ToolCalls []json.RawMessage `json:"tool_calls"`
+			} `json:"delta"`
+			FinishReason *string `json:"finish_reason"`
+		} `json:"choices"`
 		Usage *struct {
 			PromptTokens         *int     `json:"prompt_tokens"`
 			CompletionTokens     *int     `json:"completion_tokens"`
@@ -174,14 +190,22 @@ func (s *chatStatsReader) parseSSELine(line string) {
 			PromptCacheMissTok   *int     `json:"prompt_cache_miss_tokens"`
 		} `json:"usage"`
 	}
-	if json.Unmarshal([]byte(payload), &chunk) != nil || chunk.Usage == nil {
-		if json.Unmarshal([]byte(payload), &chunk) == nil && len(chunk.Error) > 0 {
-			s.errorFrame = true
-		}
-		return
+	if json.Unmarshal([]byte(raw), &chunk) != nil {
+		return false
 	}
-	if len(chunk.Error) > 0 {
+	if len(chunk.Error) > 0 && strings.TrimSpace(string(chunk.Error)) != "null" {
 		s.errorFrame = true
+	}
+	for _, ch := range chunk.Choices {
+		if ch.Delta != nil && len(ch.Delta.ToolCalls) > 0 {
+			s.sawToolCalls = true
+		}
+		if ch.FinishReason != nil && *ch.FinishReason != "" {
+			s.finishReason = *ch.FinishReason
+		}
+	}
+	if chunk.Usage == nil {
+		return true
 	}
 	if chunk.Usage.PromptTokens != nil {
 		s.hasPromptTokens = true
@@ -207,6 +231,7 @@ func (s *chatStatsReader) parseSSELine(line string) {
 		s.hasCacheMiss = true
 		s.cacheMiss = *chunk.Usage.PromptCacheMissTok
 	}
+	return true
 }
 
 // CacheTokens 返回末帧 usage 的缓存命中 / 未命中 token 数。miss 缺失时按
@@ -235,6 +260,17 @@ func (s *chatStatsReader) CacheTokens() (hit, miss int64, ok bool) {
 
 // SawErrorFrame 报告流中是否透传过 SSE error 帧。
 func (s *chatStatsReader) SawErrorFrame() bool { return s.errorFrame }
+
+// SawToolCalls 报告流中是否观测到任意非空 delta.tool_calls。
+func (s *chatStatsReader) SawToolCalls() bool { return s.sawToolCalls }
+
+// FinishReason 返回流中观测到的非空 finish_reason（缺失为空串）。
+func (s *chatStatsReader) FinishReason() string { return s.finishReason }
+
+// HasUsage 报告流中是否观测到任意 token usage 字段。
+func (s *chatStatsReader) HasUsage() bool {
+	return s.hasPromptTokens || s.hasCompletionTokens || s.hasTotalTokens
+}
 
 // Read 返回原始数据，同时解析统计 TTFB/token。
 func (s *chatStatsReader) Read(p []byte) (int, error) {

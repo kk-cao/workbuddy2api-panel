@@ -172,7 +172,7 @@ func (r *Recorder) Add(now time.Time, realm, uid, model string, d Delta, ok bool
 	if model == "" {
 		model = "(unknown)"
 	}
-	scope := "h:" + now.Format(hourLayout)
+	scope := "h:" + now.In(time.Local).Format(hourLayout)
 	key := scope + "|" + realm + "|" + uid + "|" + model + "|" + d.ModelRate
 
 	r.mu.Lock()

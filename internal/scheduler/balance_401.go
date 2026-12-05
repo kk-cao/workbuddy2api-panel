@@ -27,9 +27,10 @@ func (s *Scheduler) noteBalanceAuthFailure(a *auth.Auth, uid string, probeErr er
 		return
 	}
 	label := logfmt.Label(uid, a.Nickname)
-	// 仅在 refresh 成功时记退避时刻，真死号每轮继续试以便按阈值及时禁用。
+	// 降级 token 刷新成功与「RT 失效但 AT 仍有效」均进入退避窗口，避免每 5 分钟白刷；
+	// 真死号不进入退避，确保连续失败按原阈值及时禁用。
 	if !s.allowAuthHeal(uid) {
-		log.Printf("balance %s: 401（%s 内已求证过登录态，本轮跳过 refresh）", label, authHealBackoff)
+		s.logAuthSkipOnce(uid, label)
 		return
 	}
 	rerr := s.cfg.Upstream.RefreshToken(a)
@@ -49,17 +50,18 @@ func (s *Scheduler) noteBalanceAuthFailure(a *auth.Auth, uid string, probeErr er
 		if st, ok := s.cfg.Pool.Status(uid); ok && st.SessionDeadFails > 0 {
 			usable = false
 		}
+		kind := upstream.RefreshDeadKind(rerr)
 		if usable {
 			s.cfg.Pool.MarkRenewDead(uid)
 			s.noteAuthHeal(uid)
-			log.Printf("balance %s: refresh token 已失效但 access token 仍有效，不计 session dead", label)
+			log.Printf("balance %s: refresh token 已失效（kind=%s）但 access token 仍有效，不计 session dead", label, kind)
 			return
 		}
 		if s.cfg.Pool.NoteSessionDead(uid) {
-			log.Printf("balance %s: 连续 %d 次 401 且 refresh 判死 — 禁用（需重新登录）", label, pool.SessionDeadThreshold())
+			log.Printf("balance %s: 连续 %d 次 401 且 refresh 判死（kind=%s）— 禁用（需重新登录）", label, pool.SessionDeadThreshold(), kind)
 			return
 		}
-		log.Printf("balance %s: 401 且 refresh 判死（计入 session dead 计数，连续 %d 次将禁用）", label, pool.SessionDeadThreshold())
+		log.Printf("balance %s: 401 且 refresh 判死（kind=%s，计入 session dead 计数，连续 %d 次将禁用）", label, kind, pool.SessionDeadThreshold())
 		return
 	}
 	log.Printf("balance %s: 401 但 refresh 失败（非 session dead，不计罚）: %v", label, rerr)
@@ -68,8 +70,12 @@ func (s *Scheduler) noteBalanceAuthFailure(a *auth.Auth, uid string, probeErr er
 func (s *Scheduler) allowAuthHeal(uid string) bool {
 	s.authHealMu.Lock()
 	defer s.authHealMu.Unlock()
-	if t, ok := s.authHealAt[uid]; ok && time.Since(t) < authHealBackoff {
-		return false
+	if t, ok := s.authHealAt[uid]; ok {
+		if time.Since(t) < authHealBackoff {
+			return false
+		}
+		delete(s.authHealAt, uid)
+		delete(s.authSkipLogged, uid)
 	}
 	return true
 }
@@ -81,4 +87,26 @@ func (s *Scheduler) noteAuthHeal(uid string) {
 		s.authHealAt = make(map[string]time.Time)
 	}
 	s.authHealAt[uid] = time.Now()
+	delete(s.authSkipLogged, uid)
+}
+
+func (s *Scheduler) clearAuthHeal(uid string) {
+	s.authHealMu.Lock()
+	defer s.authHealMu.Unlock()
+	delete(s.authHealAt, uid)
+	delete(s.authSkipLogged, uid)
+}
+
+func (s *Scheduler) logAuthSkipOnce(uid, label string) {
+	s.authHealMu.Lock()
+	if s.authSkipLogged[uid] {
+		s.authHealMu.Unlock()
+		return
+	}
+	if s.authSkipLogged == nil {
+		s.authSkipLogged = make(map[string]bool)
+	}
+	s.authSkipLogged[uid] = true
+	s.authHealMu.Unlock()
+	log.Printf("balance %s: 401（%s 内已求证过登录态，本轮跳过 refresh；本窗口内后续跳过不再重复记录）", label, authHealBackoff)
 }

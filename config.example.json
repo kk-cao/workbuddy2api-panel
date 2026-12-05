@@ -48,6 +48,8 @@
   "upstream": {
     "timeout_seconds": 120,
     "header_timeout_seconds": 120,
+    "_model_header_timeout_comment": "model_header_timeout_seconds: 按模型覆盖聊天首字节（响应头）超时（秒，1..3600），键转小写，支持 \"realm:model\" 与裸名（realm:model 优先）。示例: {\"deepseek-r1\": 300, \"global:claude-opus-4-6\": 240}",
+    "model_header_timeout_seconds": {},
     "idle_timeout_seconds": 300,
     "user_agent": "",
     "client_version": "",

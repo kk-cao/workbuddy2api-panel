@@ -145,11 +145,8 @@ func main() {
 
 	// 短 RPC 总时长上限（refresh/checkin/balance/FetchModels），语义不变。
 	up.HTTP.Timeout = time.Duration(cfg.Upstream.TimeoutSeconds) * time.Second
-	// 聊天 SSE 首字节前（响应头）上限：cfg 已 normalize（缺省回落 timeout_seconds）。
-	up.HeaderTimeout = time.Duration(cfg.Upstream.HeaderTimeoutSeconds) * time.Second
-	if tr, ok := up.ChatHTTP.Transport.(*http.Transport); ok {
-		tr.ResponseHeaderTimeout = up.HeaderTimeout
-	}
+	// 聊天 SSE 首字节前（响应头）上限与按模型覆盖表：cfg 已 normalize（缺省回落 timeout_seconds）。
+	applyUpstreamHeaderPolicy(up, cfg)
 	// 聊天 SSE 流中空闲上限（S3 空闲监控读取）。
 	up.IdleTimeout = time.Duration(cfg.Upstream.IdleTimeoutSeconds) * time.Second
 	up.SanitizeFingerprints.Store(cfg.Features.SanitizeBlacklistFingerprints)
@@ -580,6 +577,21 @@ func applyCNChatBase(up *upstream.Client, cfg *Config) {
 	}
 }
 
+// applyUpstreamHeaderPolicy 把默认首字节超时与按模型首字节超时表注入上游 client。
+func applyUpstreamHeaderPolicy(up *upstream.Client, cfg *Config) {
+	def := time.Duration(cfg.Upstream.HeaderTimeoutSeconds) * time.Second
+	var perModel map[string]time.Duration
+	if len(cfg.Upstream.ModelHeaderTimeoutSeconds) > 0 {
+		perModel = make(map[string]time.Duration, len(cfg.Upstream.ModelHeaderTimeoutSeconds))
+		for k, sec := range cfg.Upstream.ModelHeaderTimeoutSeconds {
+			if sec > 0 {
+				perModel[k] = time.Duration(sec) * time.Second
+			}
+		}
+	}
+	up.SetHeaderPolicy(def, perModel)
+}
+
 // restartRequiredFields 返回本次改动中无法热生效、需要重启进程的字段名。
 // 恒返回完整清单中的"与当前进程装配期依赖相关"的项——面板据此提示用户。
 func restartRequiredFields(c *Config) []string {
@@ -594,7 +606,7 @@ func restartRequiredFields(c *Config) []string {
 	if c.StateFile != "" {
 		out = append(out, "state_file")
 	}
-	out = append(out, "upstream.timeout_seconds", "upstream.header_timeout_seconds", "upstream.idle_timeout_seconds")
+	out = append(out, "upstream.timeout_seconds", "upstream.header_timeout_seconds", "upstream.model_header_timeout_seconds", "upstream.idle_timeout_seconds")
 	// upstream.user_agent 在装配期被写进出站 client（main.go 的 up.UserAgent = ...），
 	// 之后不再读取——不在 livecfg 热快照里，也无法热改。此前漏列，导致面板改完
 	// 显示"已保存"却不提示需要重启，用户以为没生效（issue #102 附带发现 2）。

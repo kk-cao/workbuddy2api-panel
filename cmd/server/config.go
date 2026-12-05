@@ -155,6 +155,10 @@ type Config struct {
 		TimeoutSeconds int `json:"timeout_seconds"`
 		// HeaderTimeoutSeconds 聊天 SSE 首字节前（响应头）上限；<=0 回落 TimeoutSeconds。
 		HeaderTimeoutSeconds int `json:"header_timeout_seconds"`
+		// ModelHeaderTimeoutSeconds 按模型覆盖聊天 SSE 首字节前（响应头）超时（秒，1..3600）。
+		// 键大小写不敏感，normalize 时统一转小写，支持 "realm:model"（如 "global:claude-opus-4-6"）与裸名；
+		// 优先级：realm:model > 裸名 > header_timeout_seconds。
+		ModelHeaderTimeoutSeconds map[string]int `json:"model_header_timeout_seconds,omitempty"`
 		// IdleTimeoutSeconds 聊天 SSE 流中空闲上限（活跃吐数据续命不掐）；<=0 回落默认 300。
 		IdleTimeoutSeconds int `json:"idle_timeout_seconds"`
 		// UserAgent 出站 User-Agent 显式覆盖（非空时全路径生效，优先于默认三段式）。
@@ -641,6 +645,33 @@ func (c *Config) normalize() error {
 	// 任务书约定：0 一律视为"未设置"走默认，真正的"禁用"留待后续（避免歧义）。
 	if c.Upstream.HeaderTimeoutSeconds <= 0 {
 		c.Upstream.HeaderTimeoutSeconds = c.Upstream.TimeoutSeconds
+	}
+	if len(c.Upstream.ModelHeaderTimeoutSeconds) > 0 {
+		norm := make(map[string]int, len(c.Upstream.ModelHeaderTimeoutSeconds))
+		for rawKey, sec := range c.Upstream.ModelHeaderTimeoutSeconds {
+			k := strings.ToLower(strings.TrimSpace(rawKey))
+			if k == "" {
+				return fmt.Errorf("upstream.model_header_timeout_seconds: 模型键不能为空")
+			}
+			if idx := strings.IndexByte(k, ':'); idx >= 0 {
+				realm := strings.TrimSpace(k[:idx])
+				model := strings.TrimSpace(k[idx+1:])
+				if realm == "" || model == "" {
+					return fmt.Errorf("upstream.model_header_timeout_seconds[%q]: 非法 realm:model 键", rawKey)
+				}
+				k = realm + ":" + model
+			}
+			if sec < 1 || sec > 3600 {
+				return fmt.Errorf("upstream.model_header_timeout_seconds[%q]: %d 超出合法范围（1..3600）", rawKey, sec)
+			}
+			if prev, dup := norm[k]; dup && prev != sec {
+				return fmt.Errorf("upstream.model_header_timeout_seconds: 归一化键 %q 重复且取值冲突（%d vs %d）", k, prev, sec)
+			}
+			norm[k] = sec
+		}
+		c.Upstream.ModelHeaderTimeoutSeconds = norm
+	} else {
+		c.Upstream.ModelHeaderTimeoutSeconds = nil
 	}
 	if c.Upstream.IdleTimeoutSeconds <= 0 {
 		c.Upstream.IdleTimeoutSeconds = 300
