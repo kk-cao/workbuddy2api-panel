@@ -68,8 +68,8 @@ func TestReportDesktopEventFingerprint(t *testing.T) {
 	if ev["ideType"] != "WorkBuddy" || ev["ideName"] != "WorkBuddy" {
 		t.Errorf("ideType/ideName=%v/%v want WorkBuddy", ev["ideType"], ev["ideName"])
 	}
-	if ev["ideVersion"] != "5.11.3" || ev["extVersion"] != "5.11.3" {
-		t.Errorf("ideVersion/extVersion=%v/%v want 5.11.3", ev["ideVersion"], ev["extVersion"])
+	if ev["ideVersion"] != "5.12.3" || ev["extVersion"] != "5.12.3" {
+		t.Errorf("ideVersion/extVersion=%v/%v want 5.12.3", ev["ideVersion"], ev["extVersion"])
 	}
 	if ev["userId"] != "u-dt" {
 		t.Errorf("userId=%v want u-dt", ev["userId"])
