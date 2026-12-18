@@ -107,6 +107,8 @@ type Status struct {
 	SessionDeadFails int `json:"session_dead_fails"`
 	// RenewDead 上游已判死 refresh token 但 access token 仍有效（chat 还能用，到期即断服，#296）。
 	RenewDead bool `json:"renew_dead,omitempty"`
+	// RenewDeadKind refresh token 判死的具体原因标签（如 revoked/expired，#296）。
+	RenewDeadKind string `json:"renew_dead_kind,omitempty"`
 	// AccessExpires access token 到期时刻（零值 = 未知），供面板展示不可续期倒计时。
 	AccessExpires time.Time `json:"access_expires,omitzero"`
 	Disabled        bool       `json:"disabled"`
@@ -134,8 +136,9 @@ type Status struct {
 	// 误以为"没记录"，实际是零值被 omitempty 省略）。
 	ConsecutiveFails int       `json:"consecutive_fails"`
 	DegradeUntil     time.Time `json:"degrade_until,omitempty"` // 连败降权截止（非零且未过 = 降权中）
-	// 运行态（不持久化）：在途请求数 + 熔断器状态。
+	// 运行态（不持久化）：在途请求数/上限 + 熔断器状态。
 	InFlight     int       `json:"in_flight"`
+	InFlightMax  int       `json:"in_flight_max"`
 	BreakerFails int       `json:"breaker_fails"`
 	BreakerUntil time.Time `json:"breaker_until,omitempty"`
 }
@@ -193,6 +196,12 @@ type modelCooldown struct {
 // 单次会话，又不至于让昨天的价格决定今天的选择——过期的免费观测若永久有效，
 // 白天会把已开始收费的号继续当成免费。
 const modelCostTTL = 6 * time.Hour
+
+// stickyFloorLogKey 粘性保底解绑 WARN 的精确去重键（按 uid 分 entry，故只需 model + credits）。
+type stickyFloorLogKey struct {
+	model   string
+	credits int64
+}
 
 // modelCostEntry 运行时成本账本（持久化镜像 stateModelCost 与其字段一一对应）。
 type modelCostEntry struct {
@@ -259,8 +268,13 @@ type entry struct {
 	// 重学（再吃 2 次失败才禁用，期间每次都白打一轮上游）；清零点（refresh/chat 成功、
 	// 手工复活）同样落盘，重启后不残留旧计数。
 	sessionDeadFails int
+	// credGen 凭证代次：新建或 RefreshToken/AccessToken 变更时自增，防旧凭证刷新结果跨代次污染新凭证。
+	credGen uint64
 	// renewDead 上游已判死 refresh token 但 access token 仍未过期（运行态不落盘，#296）。
-	renewDead bool
+	renewDead     bool
+	renewDeadKind string
+	// stickyFloorLogs 粘性保底解绑 WARN 按 (uid, model, credits) 10 分钟去重限频（运行态，不持久化）。
+	stickyFloorLogs map[stickyFloorLogKey]time.Time
 	// consecutiveFails 连续失败计数（连败降权，issue #114）——「不知道原因的兜底」：
 	// 覆盖 ErrClient（未知 4xx）与传输层失败（连不上上游）这类 applyErrorPolicy
 	// default 分支不罚号的形态。与 sessionDeadFails 同构但独立计数：12153 的终态

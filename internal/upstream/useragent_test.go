@@ -160,9 +160,9 @@ func TestFetchModelsUsesConfiguredUA(t *testing.T) {
 // --- A 段：UA 对齐官方 WorkBuddy 三段式 ---
 
 const (
-	defaultUAString      = "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0"
+	defaultUAString      = "WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0"
 	explicitString       = "MyCustomAgent/3.1"
-	clientVerUAString    = "WorkBuddy/6.0.0 WorkBuddy/6.0.0 CLI/2.181.0"
+	clientVerUAString    = "WorkBuddy/6.0.0 WorkBuddy/6.0.0 CLI/2.185.0"
 	billingUAWorkBuddy   = "axios/1.16.1"
 	billingUACustomVer   = "axios/1.16.1"
 	billingUAAgentString = "BillingAgent/1"
@@ -335,22 +335,22 @@ func TestBillingUA_WhenClientNameEmpty(t *testing.T) {
 
 var _ = io.Discard
 
-// TestUserAgentRealmVersions CN/global 按 realm 分档：chat 首段恒 WorkBuddy，第二段按 realm 区分品牌（CN WorkBuddy 5.12.3 / global workbuddy-ai 5.12.3）。
+// TestUserAgentRealmVersions CN/global 按 realm 分档：chat 首段恒 WorkBuddy，第二段按 realm 区分品牌（CN WorkBuddy 5.13.2/2.185.0 / global workbuddy-ai 5.12.5/2.181.0）。
 func TestUserAgentRealmVersions(t *testing.T) {
 	c := &Client{}
 	cn := &auth.Auth{AccessToken: "at", UID: "u1", Domain: "www.codebuddy.cn"}
 	gl := &auth.Auth{AccessToken: "at", UID: "u2", Domain: "www.workbuddy.ai"}
 
-	if got, want := c.userAgent(cn), "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0"; got != want {
+	if got, want := c.userAgent(cn), "WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0"; got != want {
 		t.Errorf("CN UA = %q want %q", got, want)
 	}
-	if got, want := c.userAgent(gl), "WorkBuddy/5.12.3 workbuddy-ai/5.12.3 CLI/2.181.0"; got != want {
+	if got, want := c.userAgent(gl), "WorkBuddy/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0"; got != want {
 		t.Errorf("global UA = %q want %q", got, want)
 	}
-	if got, want := c.rpcUAFor(cn), "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0"; got != want {
+	if got, want := c.rpcUAFor(cn), "WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0"; got != want {
 		t.Errorf("CN RPC UA = %q want %q", got, want)
 	}
-	if got, want := c.rpcUAFor(gl), "workbuddy-ai/5.12.3 workbuddy-ai/5.12.3 CLI/2.181.0"; got != want {
+	if got, want := c.rpcUAFor(gl), "workbuddy-ai/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0"; got != want {
 		t.Errorf("global RPC UA = %q want %q", got, want)
 	}
 
@@ -364,13 +364,13 @@ func TestUserAgentRealmVersions(t *testing.T) {
 	if got, want := c3.userAgent(gl), "WorkBuddy/9.9.9 workbuddy-ai/9.9.9 CLI/3.0.0"; got != want {
 		t.Errorf("global UA with realm override = %q want %q", got, want)
 	}
-	if got, want := c3.userAgent(cn), "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0"; got != want {
+	if got, want := c3.userAgent(cn), "WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0"; got != want {
 		t.Errorf("CN UA must ignore global override, got %q want %q", got, want)
 	}
 }
 
 // TestModelsProbeUAPrecedence 目录探测 UA 的取值优先级：
-// config 覆盖（按 realm）> 内置默认（CN: IDE 身份；global: 与 chat 同身份）。
+// config 覆盖（按 realm）> 内置默认（CN: IDE 身份；global: 三段 RPC UA）。
 // 该端点按产品前缀下发不同目录，故默认值刻意与 chat 不同，但必须可被配置覆盖。
 func TestModelsProbeUAPrecedence(t *testing.T) {
 	cn := &auth.Auth{AccessToken: "at", UID: "u1", Domain: "copilot.tencent.com"}
@@ -380,15 +380,15 @@ func TestModelsProbeUAPrecedence(t *testing.T) {
 	if got := c.modelsProbeUA(cn); got != codeBuddyIDEUA {
 		t.Errorf("CN 默认探测 UA = %q want %q", got, codeBuddyIDEUA)
 	}
-	if got, want := c.modelsProbeUA(gl), c.defaultWorkBuddyUAFor(gl); got != want {
-		t.Errorf("global 默认探测 UA = %q want %q（应与 chat 同身份）", got, want)
+	if got, want := c.modelsProbeUA(gl), c.rpcUAFor(gl); got != want {
+		t.Errorf("global 默认探测 UA = %q want %q（应为三段 RPC UA）", got, want)
 	}
 
 	c.ModelsProbeUACN = "CLI/2.171.0 CodeBuddy/2.171.0"
 	if got := c.modelsProbeUA(cn); got != "CLI/2.171.0 CodeBuddy/2.171.0" {
 		t.Errorf("CN 覆盖后 = %q", got)
 	}
-	if got, want := c.modelsProbeUA(gl), c.defaultWorkBuddyUAFor(gl); got != want {
+	if got, want := c.modelsProbeUA(gl), c.rpcUAFor(gl); got != want {
 		t.Errorf("CN 覆盖不应影响 global: %q want %q", got, want)
 	}
 

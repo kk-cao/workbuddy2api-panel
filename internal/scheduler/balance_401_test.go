@@ -45,6 +45,11 @@ func (f *healFake) server(t *testing.T) *httptest.Server {
 			fmt.Fprint(w, `{"code":0,"data":{"accessToken":"at-new","refreshToken":"rt-new","expiresIn":5184000}}`)
 			return
 		}
+		if strings.HasSuffix(r.URL.Path, "/console/account") {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"code":0,"data":{"uid":"u1"}}`)
+			return
+		}
 		f.probe++
 		if f.probeOK {
 			w.Header().Set("Content-Type", "application/json")

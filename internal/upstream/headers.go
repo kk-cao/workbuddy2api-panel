@@ -17,15 +17,15 @@ import (
 
 const (
 	// defaultClientVersion 出站 WorkBuddy 客户端版本段（UA 的 `<brand>/<ver>` 与
-	// 白名单头组的 X-IDE-Version、X-Client-Version）。对齐官方 CN WorkBuddy 5.12.3 安装包。
+	// 白名单头组的 X-IDE-Version、X-Client-Version）。对齐官方 CN WorkBuddy 5.13.2 安装包。
 	// config upstream.client_version 可覆盖（空 = 内置默认）。
-	defaultClientVersion = "5.12.3"
-	// defaultCliVersion 出站 UA 中 `CLI/<ver>` 段版本。对齐 5.12.3 桌面端内置的
-	// `@genie/agent-cli`（2.181.0，见 versions/5.12.3/resources/app.asar.unpacked/cli/package.json）。
-	defaultCliVersion = "2.181.0"
+	defaultClientVersion = "5.13.2"
+	// defaultCliVersion 出站 UA 中 `CLI/<ver>` 段版本。对齐 5.13.2 桌面端内置的
+	// `@genie/agent-cli`（2.185.0）。
+	defaultCliVersion = "2.185.0"
 	// defaultClientVersionGlobal / defaultCliVersionGlobal 国际版（global realm）桌面分发包
-	// 版本段。2026-12-05 国际版 WorkBuddy AI 安装包实测为 5.12.3（内置 CLI 2.181.0）。
-	defaultClientVersionGlobal = "5.12.3"
+	// 版本段。国际版 WorkBuddy AI 实测为 5.12.5（内置 CLI 2.181.0）。
+	defaultClientVersionGlobal = "5.12.5"
 	defaultCliVersionGlobal    = "2.181.0"
 
 	// defaultClientIdentityPlatform 5.11.x 桌面端 X-Client-Platform 固定值（client-identity.js）。
@@ -55,7 +55,7 @@ func (c *Client) cliVersion() string {
 }
 
 // clientVersionFor 按账号 realm 取生效的 WorkBuddy 客户端版本段。
-// 优先级：realm 专用显式配置（仅 global）> 通用显式配置 > realm 内置默认（CN 5.12.3 / global 5.12.3）。
+// 优先级：realm 专用显式配置（仅 global）> 通用显式配置 > realm 内置默认（CN 5.13.2 / global 5.12.5）。
 func (c *Client) clientVersionFor(a *auth.Auth) string {
 	global := a != nil && a.IsGlobal()
 	if global && c != nil && c.ClientVersionGlobal != "" {
@@ -106,7 +106,7 @@ func (c *Client) modelsProbeUA(a *auth.Auth) string {
 		}
 	}
 	if global {
-		return c.defaultWorkBuddyUAFor(a)
+		return c.rpcUAFor(a)
 	}
 	return codeBuddyIDEUA
 }
@@ -155,7 +155,36 @@ func clientIdentityDisabled() bool {
 	return os.Getenv("WB2A_NO_CLIENT_IDENTITY") == "1" || os.Getenv("WB2_NO_CLIENT_IDENTITY") == "1"
 }
 
-// injectClientIdentityHeaders 注入 5.12.3（CN / global）app.asar client-identity.js
+// checkinUA 返回签到族（daily-checkin / checkin-activity-status）Electron 浏览器全串 UA；
+// 显式 client_name="SaaS" 保留不设 UA 的逃生行为。
+func (c *Client) checkinUA(a *auth.Auth) string {
+	if c == nil || c.attributionClientName() == "SaaS" {
+		return ""
+	}
+	ver := c.clientVersionFor(a)
+	if a != nil && a.IsGlobal() {
+		return "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) WorkBuddyAI/" + ver + " workbuddy-ai/" + ver + " Chrome/138.0.7204.251 Electron/37.10.3 Safari/537.36"
+	}
+	return "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) WorkBuddy/" + ver + " Chrome/138.0.7204.251 Electron/37.10.3 Safari/537.36"
+}
+
+func isCheckinPath(p string) bool {
+	switch p {
+	case dailyCheckinPath, dailyCheckinPathV2, checkinActivityPath, checkinActivityPathV2:
+		return true
+	}
+	return false
+}
+
+func isBillingResourceDetailPath(p string) bool {
+	switch p {
+	case billingSummaryPath, billingPaidPath, billingFreePath:
+		return true
+	}
+	return false
+}
+
+// injectClientIdentityHeaders 注入 5.13.2 / 5.12.5 app.asar client-identity.js
 // 对齐的 X-Client-* 三件套；设环境变量 WB2A_NO_CLIENT_IDENTITY=1（或 WB2_NO_CLIENT_IDENTITY=1）可关闭。
 func (c *Client) injectClientIdentityHeaders(req *http.Request, a *auth.Auth) {
 	if clientIdentityDisabled() {
@@ -245,7 +274,7 @@ type ChatMeta struct {
 	AgentType             string // X-Agent-Type：空默认 "main"，后台任务填 AgentTypeAuxiliary ("auxiliary")
 }
 
-// ChatHeaders 在 common 之上加 chat 专属头族（对齐 5.12.3 CN / Global 桌面端完整 46 头形态）。
+// ChatHeaders 在 common 之上加 chat 专属头族（对齐 5.13.2 CN / 5.12.5 Global 桌面端头形态）。
 func (c *Client) ChatHeaders(req *http.Request, a *auth.Auth, clientIP string, meta ChatMeta) {
 	c.CommonHeaders(req, a)
 	req.Header.Del("Origin")
@@ -296,6 +325,9 @@ func (c *Client) ChatHeaders(req *http.Request, a *auth.Auth, clientIP string, m
 	c.injectClientSDKHeaders(req, meta.AgentType)
 	c.injectCodeBuddyRequest(req)
 	req.Header.Set("X-Agent-Runtime", agentRuntimeLoc)
+	if a == nil || !a.IsGlobal() {
+		req.Header.Set("X-Agent-Core", "agent-cli")
+	}
 	c.injectBaggage(req, meta)
 }
 
@@ -585,8 +617,19 @@ func (c *Client) BillingHeaders(req *http.Request, a *auth.Auth) {
 	req.Header.Set("X-Request-ID", session.NewTraceID())
 	if c != nil && c.UserAgent != "" {
 		req.Header.Set("User-Agent", c.UserAgent)
+	} else if req.URL != nil && isCheckinPath(req.URL.Path) {
+		if ua := c.checkinUA(a); ua != "" {
+			req.Header.Set("User-Agent", ua)
+		}
 	} else if ua := c.billingUA(a); ua != "" {
 		req.Header.Set("User-Agent", ua)
+	}
+	if req.URL != nil && isBillingResourceDetailPath(req.URL.Path) {
+		if a != nil && a.IsGlobal() {
+			req.Header.Set("Accept-Language", "en")
+		} else {
+			req.Header.Set("Accept-Language", "zh")
+		}
 	}
 	if a != nil {
 		if a.UID != "" {

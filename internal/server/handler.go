@@ -958,11 +958,38 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	if sigConvID == "" {
 		sigConvID = cacheKey
 	}
-	var sigRetried, sigStripped bool
+	writeModelParamInvalid := func(rawBody []byte, uerr *upstream.Error) {
+		msg := enrichErrMsg(string(rawBody))
+		if strings.TrimSpace(msg) == "" {
+			msg = upstream.ErrModelParamInvalid.String() + ": request was rejected by upstream"
+		}
+		writeOpenAIErrorHint(w, http.StatusBadRequest, upstream.ErrModelParamInvalid.String(), msg,
+			h.hintOf(upstream.ErrModelParamInvalid, string(rawBody), bareModel, reqHasImage, uerr))
+		st.status = http.StatusBadRequest
+		st.outcome = reqlog.OutcomeHTTPError
+	}
+	var sigRetried, sigStripped, paramInvalidRetried, pinnedWasSticky bool
+	var pinnedUID string
+	var pinnedBody []byte
+	var pinnedUErr *upstream.Error
 	for i := 0; i < h.cfg.MaxRotate; i++ {
-		// 选号：粘性号优先（PickByUIDForModel 已校验该模型可用性 + 在途未满），否则普通轮换。
+		// 选号：11133 重试钉死同号优先（绝不换号），其次粘性号，否则普通轮换。
 		var acct *auth.Auth
-		if stickyUID != "" {
+		isPinnedAttempt := false
+		var savedPinnedBody []byte
+		var savedPinnedErr *upstream.Error
+		if pinnedUID != "" {
+			uid, wasSticky := pinnedUID, pinnedWasSticky
+			savedPinnedBody, savedPinnedErr = pinnedBody, pinnedUErr
+			pinnedUID, pinnedBody, pinnedUErr = "", nil, nil
+			acct = h.cfg.Pool.PickByUIDForModelMode(uid, bareModel, wasSticky)
+			if acct == nil {
+				writeModelParamInvalid(savedPinnedBody, savedPinnedErr)
+				return
+			}
+			isPinnedAttempt = true
+		}
+		if acct == nil && stickyUID != "" {
 			acct = h.cfg.Pool.PickByUIDForModel(stickyUID, bareModel)
 			stickyPaused := false
 			if acct != nil {
@@ -1016,6 +1043,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 		if acct != nil {
 			if rem, paused := h.restrict.paused(acct.Realm()); paused {
+				if isPinnedAttempt {
+					writeModelParamInvalid(savedPinnedBody, savedPinnedErr)
+					return
+				}
 				writeRestrictionHoldError(w, rem)
 				st.status = http.StatusServiceUnavailable
 				st.outcome = reqlog.OutcomeHTTPError
@@ -1044,6 +1075,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 
 		// 占用在途名额：Pick 已跳过满额账号，此处 CAS 兜底并发抢名额的竞态。
 		if !h.cfg.Pool.Acquire(acct.UID) {
+			if isPinnedAttempt {
+				// 11133 重入抢不到租约：直接透传原始 400，绝不换号、不报 503、不解绑粘性。
+				writeModelParamInvalid(savedPinnedBody, savedPinnedErr)
+				return
+			}
 			// 若被抢的正是粘性号，立即解绑并回落普通轮换，避免下一轮仍撞同一个
 			// 满载粘性号再浪费一次 PickByUID 往返（语义与 fail()/PickByUID-nil 的解绑一致）。
 			if stickyUID != "" && acct.UID == stickyUID {
@@ -1058,32 +1094,34 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		heldUID = acct.UID
 
 		// token 临近过期 → 先 refresh（失败冷却换号；RT 判死但 AT 仍有效且未确认 401 时标不可续期继续本次请求）
-		if acct.NeedsRefresh(h.cfg.RefreshSkew) {
-			if err := h.cfg.Upstream.RefreshToken(acct); err != nil {
-				var ue *upstream.Error
-				usable := upstream.SessionDeadButUsable(acct)
-				if st, ok := h.cfg.Pool.Status(acct.UID); ok && st.SessionDeadFails > 0 {
-					usable = false
-				}
-				if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead && usable {
-					h.cfg.Pool.MarkRenewDead(acct.UID)
+		credGen := h.cfg.Pool.CredGen(acct.UID)
+		if didRefresh, err := h.cfg.Upstream.RefreshTokenIfNeeded(acct, h.cfg.RefreshSkew); err != nil {
+			var ue *upstream.Error
+			usable := upstream.SessionDeadButUsable(acct)
+			if st, ok := h.cfg.Pool.Status(acct.UID); ok && st.SessionDeadFails > 0 {
+				usable = false
+			}
+			if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead && usable {
+				kind := upstream.RefreshDeadKind(err)
+				if h.cfg.Pool.MarkRenewDeadForGen(acct.UID, credGen, kind) {
 					log.Printf("INFO: [server] 账号 %s refresh token 已失效但 access token 仍有效，用现有 token 继续 (reason=%s)",
-						logfmt.Label(acct.UID, acct.Nickname), upstream.RefreshDeadKind(err))
-				} else {
-					lastErr = err
-					if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead {
-						h.cfg.Pool.Disable(acct.UID, "refresh session dead")
-					} else {
-						h.cfg.Pool.NoteError(acct.UID)
-					}
-					fail(acct.UID)
-					if !rotateBackoff(i, r.Context()) {
-						break // ctx 取消：终止轮转（refresh 失败换号退避）
-					}
-					continue
+						logfmt.Label(acct.UID, acct.Nickname), kind)
 				}
 			} else {
-				h.cfg.Pool.ClearSessionDead(acct.UID)
+				lastErr = err
+				if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead {
+					h.cfg.Pool.DisableForGen(acct.UID, credGen, "refresh session dead")
+				} else {
+					h.cfg.Pool.NoteError(acct.UID)
+				}
+				fail(acct.UID)
+				if !rotateBackoff(i, r.Context()) {
+					break // ctx 取消：终止轮转（refresh 失败换号退避）
+				}
+				continue
+			}
+		} else if didRefresh {
+			if h.cfg.Pool.ClearSessionDeadForGen(acct.UID, credGen) && !h.cfg.Upstream.HasSavedRefresh(acct) {
 				if err := acct.SaveAtomic(); err != nil {
 					// 刷新成功但落盘失败：下次启动会用旧 token，必须暴露
 					log.Printf("ERR: [server] chat refresh acct=%s: save auth failed: %v", logfmt.Label(acct.UID, acct.Nickname), err)
@@ -1100,7 +1138,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 		// 客户端 IP 按请求传递（PassthroughIP 开启时注入；消除共享字段竞态）。
 		attemptStarted := time.Now()
-		rc, status, respBody, terr := h.cfg.Upstream.ChatStreamContext(r.Context(), acct, sendBody, clientIP, chatMeta)
+		rc, status, respBody, redactScope, terr := h.cfg.Upstream.ChatStreamContextWithRedact(r.Context(), acct, sendBody, clientIP, chatMeta)
 		// 分类信封一次成型：upstream 已在错误路径返回 *upstream.Error（Kind +
 		// Retry-After 头解析）。传输层错误（非 *Error）走抖动换号分支；防御分支
 		// （terr 为 nil 但 status>=400，如 ErrNone 兜底）回落本地 Classify，双保险。
@@ -1308,6 +1346,26 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				i--
 				continue
 			}
+			// 11133 偶发抖动（在 11159 检查之后）：钉死同号等待重试一次，不占 MaxRotate、不罚号、不解绑粘性。
+			if !paramInvalidRetried && kind == upstream.ErrModelParamInvalid && upstream.IsModelParamInvalid(string(respBody)) {
+				paramInvalidRetried = true
+				wasSticky := stickyUID != "" && acct.UID == stickyUID
+				releaseHeld()
+				if !sleepCtx(r.Context(), paramInvalidRetryWait) {
+					// 客户端取消等待：保留粘性绑定，严禁调用 fail() / Unbind()。
+					w.WriteHeader(499)
+					st.status = 499
+					st.outcome = reqlog.OutcomeInterrupted
+					return
+				}
+				pinnedUID = acct.UID
+				pinnedWasSticky = wasSticky
+				pinnedBody = append([]byte(nil), respBody...)
+				pinnedUErr = uerr
+				delete(tried, acct.UID)
+				i--
+				continue
+			}
 			// 11128 / 11151 / 11148 / 11133：请求级/通道指纹级确定性错误，不罚号、不轮转，直接回 400。
 			if kind == upstream.ErrChannelRefused || kind == upstream.ErrEmptyContent ||
 				kind == upstream.ErrToolMismatch || kind == upstream.ErrModelParamInvalid {
@@ -1402,7 +1460,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			}), upstream.WithErrorFrameObserver(func(payload string) { errFrame = payload }),
 				upstream.WithMarkupRepair(repair),
 				upstream.WithExtraFieldsTap(sigTap),
-				upstream.WithToolNameMap(toolNames))
+				upstream.WithToolNameMap(toolNames),
+				upstream.WithRedactScope(redactScope))
 			switch {
 			case upstream.IsEmptyStreamError(sErr):
 				// 上游 200 但空流（0 有效帧）：StreamHint 已写 error 帧 + [DONE]
@@ -1432,6 +1491,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				st.outcome = reqlog.OutcomeStreamError
 				log.Printf("WARN: [server] stream acct=%s model=%s: upstream error frame kind=%s payload=%s",
 					logfmt.Label(acct.UID, acct.Nickname), bareModel, kind, logfmt.Truncate(errFrame, 200))
+			case upstream.IsOrphanMarkupError(sErr) || repair.OrphanOnly():
+				// 孤立 DSML 标记（无有效内容/工具调用）：记 502 + stream_error，不罚号不冷却。
+				st.status = http.StatusBadGateway
+				st.outcome = reqlog.OutcomeStreamError
+				log.Printf("WARN: [server] stream acct=%s model=%s: orphan native markup (502, account not penalized): err=%v",
+					logfmt.Label(acct.UID, acct.Nickname), bareModel, sErr)
 			case sErr != nil:
 				if r.Context().Err() != nil {
 					// 客户端主动断连：上游帧无恙，账号健康——账号侧照常记成功，
@@ -1451,6 +1516,17 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 						logfmt.Label(acct.UID, acct.Nickname), bareModel, sErr)
 				}
 			default:
+				// abort/aborted 提前判定：避免把异常中止轮次写入签名缓存或成功抢救记忆。
+				if fr := stats.FinishReason(); fr == "abort" || fr == "aborted" {
+					if r.Context().Err() != nil {
+						st.outcome = reqlog.OutcomeInterrupted
+					} else {
+						st.outcome = reqlog.OutcomeStreamError
+					}
+					log.Printf("WARN: [server] stream acct=%s model=%s: upstream ended with finish_reason=%s (outcome=%s, account not penalized)",
+						logfmt.Label(acct.UID, acct.Nickname), bareModel, fr, st.outcome)
+					break
+				}
 				// 读完且上游没有报错帧：
 				if sigTap != nil {
 					sigTap.Finish()
@@ -1479,6 +1555,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					h.cfg.Session.Bind(sessKey, acct.UID)
 				}
 			}
+			st.finishReason = stats.FinishReason()
 			credit, hasCredit := stats.Credit()
 			if hit, miss, ok := stats.CacheTokens(); ok {
 				st.cacheHit, st.cacheMiss, st.hasCache = hit, miss, true
@@ -1522,11 +1599,23 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		if h.extraFields != nil && sigScope != "" {
 			sigTap = upstream.NewExtraFieldsTap(h.extraFields, sigScope)
 		}
-		resp, err := upstream.AggregateWithOptions(rc, sigTap, toolNames)
+		resp, err := upstream.AggregateWithRedact(rc, sigTap, toolNames, redactScope)
 		rc.Close()
 		if err != nil {
-			h.rescue.forget(rescueKeyOf())
-			h.channelRescue.forget(rescueKeyOf())
+			var aggErr *upstream.Error
+			if errors.As(err, &aggErr) {
+				h.applyErrorPolicy(acct.UID, aggErr.Kind, aggErr.Msg, bareModel, aggErr)
+				if upstream.IsAccountRestriction(aggErr.Msg) {
+					h.noteAccountRestriction(acct.Realm(), acct.UID)
+				}
+			}
+			if upstream.IsOrphanMarkupError(err) {
+				log.Printf("WARN: [server] non-stream acct=%s model=%s: orphan native markup error (502, account not penalized): %v",
+					logfmt.Label(acct.UID, acct.Nickname), bareModel, err)
+			} else {
+				h.rescue.forget(rescueKeyOf())
+				h.channelRescue.forget(rescueKeyOf())
+			}
 			recordAttempt(acct.UID, pool.TokenUsageDelta{}, 0, false, attemptStarted, 0)
 			// 上游流解析失败：客户端还没看到任何输出，回 502 并告知原因。
 			writeOpenAIError(w, http.StatusBadGateway, "upstream_parse", err.Error())
@@ -1541,6 +1630,15 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		// 只在「没有结构化 tool_calls」且「finish_reason 为 stop」时生效（见 dsml.go）；
 		// 名单为空时走弱判定（tools 声明在中转环节丢失是常态）。
 		mrepair := upstream.RepairAggregatedResponse(resp, declaredTools, true)
+		if mrepair.OrphanOnly() {
+			recordAttempt(acct.UID, pool.TokenUsageDelta{}, 0, false, attemptStarted, 0)
+			log.Printf("WARN: [server] non-stream acct=%s model=%s: orphan native markup only (502, account not penalized)",
+				logfmt.Label(acct.UID, acct.Nickname), bareModel)
+			writeOpenAIError(w, http.StatusBadGateway, "upstream_parse", "upstream returned orphan tool markup without valid content")
+			st.status = http.StatusBadGateway
+			st.outcome = reqlog.OutcomeHTTPError
+			return
+		}
 		if toolNames != nil {
 			toolNames.RestoreFrame(resp)
 		}
@@ -1820,23 +1918,38 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 		// 不需要异步核查（冗余）。立即换号。
 		h.cfg.Pool.CooldownUntilTomorrow4AM(uid, "余额不足")
 	case upstream.ErrSoftRate:
+		d := h.softCooldown()
+		resetAt, hasReset := upstream.ParseRateReset(body)
+		if upstream.IsModelPoolLimit(body) && model != "" {
+			// 14024 模型池限流：无论有无重置时间均走模型级冷却，避免误伤该账号其他模型。
+			until := resetAt
+			if !hasReset {
+				if uerr != nil && uerr.RetryAfter > 0 {
+					until = time.Now().Add(uerr.RetryAfter)
+				} else {
+					until = time.Now().Add(d)
+				}
+			}
+			h.cfg.Pool.CooldownSoftForModel(uid, d, until, model, "14024 model pool limit")
+			return
+		}
 		// 统一对齐上游重置时间：只要 body 带「将在 … 重置」，无论业务 code 是
 		// 6004 还是 11140 rate-limiting 等形态，都精确冷却到该墙钟、绝不指数堆加。
 		//   - 模型级（6004）→ CooldownSoftForModel：写 modelCooldowns[model]，切模型豁免。
 		//   - 账号级（非 6004）→ CooldownSoftRate：写账号级 until，不产生模型豁免。
 		modelRateLimited := upstream.IsModelRateLimit(body)
-		if resetAt, ok := upstream.ParseRateReset(body); ok {
+		if hasReset {
 			if modelRateLimited {
-				h.cfg.Pool.CooldownSoftForModel(uid, h.softCooldown(), resetAt, model, "6004 model rate limit")
+				h.cfg.Pool.CooldownSoftForModel(uid, d, resetAt, model, "6004 model rate limit")
 				return
 			}
-			h.cfg.Pool.CooldownSoftRate(uid, h.softCooldown(), resetAt, "429 rate limit")
+			h.cfg.Pool.CooldownSoftRate(uid, d, resetAt, "429 rate limit")
 			return
 		}
 		// body 无重置文案但带 Retry-After 头 → 冷却到该时刻（不做指数堆加）。
 		// 头优先于「有界退避」，但低于 body 重置文案（文案是上游更权威的口径）。
 		if uerr != nil && uerr.RetryAfter > 0 {
-			h.cfg.Pool.CooldownSoftRate(uid, h.softCooldown(), time.Now().Add(uerr.RetryAfter), "429 rate limit (retry-after)")
+			h.cfg.Pool.CooldownSoftRate(uid, d, time.Now().Add(uerr.RetryAfter), "429 rate limit (retry-after)")
 			if modelRateLimited {
 				h.cfg.Pool.RecordModelRateLimitAudit(uid, model, modelRateLimitAuditReason)
 			}
@@ -1845,7 +1958,7 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 		// 无重置时间 → 账号级有界退避（soft_rate 基数起、softStreak 翻倍、封顶
 		// soft_rate_max；已在冷却中的兜底探测不翻倍）。基数取 h.softCooldown()
 		// （热改优先），管理面板改 soft_rate 后立即生效。
-		h.cfg.Pool.CooldownSoftRate(uid, h.softCooldown(), time.Time{}, "429 rate limit")
+		h.cfg.Pool.CooldownSoftRate(uid, d, time.Time{}, "429 rate limit")
 		if modelRateLimited {
 			h.cfg.Pool.RecordModelRateLimitAudit(uid, model, modelRateLimitAuditReason)
 		}
@@ -2089,48 +2202,5 @@ func (h *Handler) isPureInFlightFull(realm, bareModel string, crossRealm bool) (
 			return false, 0
 		}
 	}
-	total, healthy, cooling, disabled, inFlightFull := h.cfg.Pool.CountsDetailedForRealm(checkRealm)
-	if total == 0 || cooling > 0 || disabled > 0 || healthy == 0 || healthy != inFlightFull {
-		return false, 0
-	}
-	now := time.Now()
-	floor := h.cfg.Pool.CreditFloor()
-	for _, acc := range h.cfg.Pool.List() {
-		if checkRealm != "" && acc.Realm != checkRealm {
-			continue
-		}
-		if acc.Disabled || acc.Paused || acc.Cooling || (!acc.DegradeUntil.IsZero() && now.Before(acc.DegradeUntil)) {
-			return false, 0
-		}
-		if bareModel != "" {
-			for _, rlm := range acc.RateLimitedModels {
-				if rlm.Model == bareModel && rlm.Reason != modelRateLimitAuditReason {
-					return false, 0
-				}
-			}
-		}
-		if floor > 0 && bareModel != "" && acc.Credits < floor && h.isPaidModelForAccount(acc, bareModel) {
-			return false, 0
-		}
-	}
-	return true, inFlightFull
-}
-
-// isPaidModelForAccount 与 pool 积分保底同口径判断该模型对账号是否收费：
-// 本地实测台账优先，缺失时回落上游目录倍率。
-func (h *Handler) isPaidModelForAccount(acc pool.Status, bareModel string) bool {
-	for _, mc := range acc.ModelCosts {
-		if mc.Model == bareModel {
-			return mc.CostPer1k > 0
-		}
-	}
-	if h.cfg.Upstream == nil {
-		return false
-	}
-	rate := h.cfg.Upstream.ModelRate(acc.Realm, bareModel)
-	if rate == "" {
-		return false
-	}
-	v, err := strconv.ParseFloat(rate, 64)
-	return err == nil && v > 0
+	return h.cfg.Pool.IsPureInFlightFull(checkRealm, bareModel, time.Now())
 }

@@ -13,6 +13,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"os"
 	"regexp"
@@ -22,6 +23,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/logfmt"
@@ -98,15 +100,20 @@ func (k ErrKind) String() string {
 
 // Error 带分类的上游错误。
 type Error struct {
-	Kind   ErrKind
-	Status int
-	Msg    string
+	Kind        ErrKind
+	Status      int
+	Code        int
+	Msg         string
+	businessMsg string // 顶层 JSON msg 原文，供结构化业务判定使用（如重复签到）
+	err         error  // 可选底层哨兵（如 errAlreadyCheckedIn），供 errors.Is 判定
 	// RetryAfter 上游明示的等待时长（Retry-After 秒 / retry-after-ms /
 	// x-ratelimit-reset 头解析，见 ParseRetryAfter）。零值 = 上游未明示，
 	// 冷却时长回落调用方计算值。挂载点选在 Error 信封：Kind 决定「罚不罚」，
 	// RetryAfter 决定「罚多久」，同为上游响应的一等公民。
 	RetryAfter time.Duration
 }
+
+func (e *Error) Unwrap() error { return e.err }
 
 func (e *Error) Error() string {
 	return fmt.Sprintf("upstream %s (http %d): %s", e.Kind, e.Status, e.Msg)
@@ -232,10 +239,14 @@ func isPromptTooLongStatus(status int) bool {
 		status == http.StatusRequestEntityTooLarge
 }
 
-// alreadyCheckinMarkers "今天已签到"关键词（上游对重复签到返回 code!=0，
-// 实测 code=10001/14001 "今天已签到"/"今日已签到"）。只对 *Error.Msg 做包含匹配，
-// 网络层/解析层错误不在此识别（见 IsAlreadyCheckin）。
-var alreadyCheckinMarkers = []string{"已签到", "already"}
+// alreadyCheckinPrefixes 重复签到文案句首前缀（长前缀优先，须接空或标点/语气词边界，防止"已签到失败"误判）。
+var alreadyCheckinPrefixes = []string{
+	"今天已签到",
+	"今日已签到",
+	"已签到",
+	"already checked in today",
+	"already checked in",
+}
 var badParamsMarkerCode = `"code":11101`
 
 // softRateResetLoc 上游 429 6004 文案中的重置时间固定按 UTC+8 解释（上游文案如此，
@@ -249,6 +260,9 @@ func SoftRateResetLoc() *time.Location { return softRateResetLoc }
 // 上游用它表达"该模型的使用量超限"（code 6004，msg 带「将在 … 重置」），
 // 而不是账号整体被限流——账号健康，只是这个模型此刻被限（issue #31）。
 const modelRateLimitCode = "6004"
+
+// codeUsageLimitModelPool 模型池限额业务码（14024）：归入软限流与模型级限流判定。
+const codeUsageLimitModelPool = "14024"
 
 // softRateResetPatternCN/EN 匹配重置文案（CN「将在 … 重置」/ global 域英文
 // "reset at <固定格式时间>"），捕获中间的时间串。
@@ -267,11 +281,16 @@ var (
 // softRateTimeLayout 上游重置时间的格式（无时区后缀；时区固定 UTC+8）。
 const softRateTimeLayout = "2006-01-02 15:04:05"
 
-// IsModelRateLimit 报告 429 body 是否明确指向模型级限流（业务 code 6004）。
+// IsModelPoolLimit 报告响应 body 是否包含模型池限额业务码 14024。
+func IsModelPoolLimit(body string) bool {
+	return hasBusinessCode(body, codeUsageLimitModelPool)
+}
+
+// IsModelRateLimit 报告 body 是否明确指向模型级限流（业务 code 6004 或模型池限额 14024）。
 // 用于区分"账号级软限流"（按账号冷却）与"模型级用量限流"（切模型即可用）。
 func IsModelRateLimit(body string) bool {
 	// `"code":6004` / `"code": 6004` / `"code":"6004"` 均可命中（JSON 空格容差）。
-	return reModelRateLimit.MatchString(body)
+	return reModelRateLimit.MatchString(body) || IsModelPoolLimit(body)
 }
 
 // modelBlockCode 明确指向「该后端无此模型」的业务 code。
@@ -679,6 +698,9 @@ func Classify(status int, body string) ErrKind {
 	// 信号：上游既然给了 429，就按限流语义处理（宁可短冷却自愈，不可长冷却弃号）；
 	// 真正的余额耗尽由 402（上层）或 14018（上层）捕获，非 429 状态码的 quota
 	// 措辞仍走下方 hardMarkers（历史语义不变）。
+	if IsModelPoolLimit(body) {
+		return ErrSoftRate
+	}
 	if status == http.StatusTooManyRequests {
 		return ErrSoftRate
 	}
@@ -744,7 +766,7 @@ func Classify(status int, body string) ErrKind {
 			strings.Contains(lower, "tool calls and tool results do not match") {
 			return ErrToolMismatch
 		}
-		if isModelParamInvalid(body) {
+		if IsModelParamInvalid(body) {
 			return ErrModelParamInvalid
 		}
 		// 请求体解析失败 / 工具定义参数不合规（11101 / 11129 / 11152）：
@@ -875,8 +897,12 @@ type Client struct {
 	// 一个 refresh 在途，其余调用等待并复用首个结果。上游对 refreshToken 反重放，
 	// 并发第二发会带着已被消费的 RT 撞 12153 并整链作废（issue #215：账号从此恒
 	// 401，只能人工重登）。单飞在这里是保号手段，不只是省流量。
-	refreshMu       sync.Mutex
-	refreshInFlight map[string]*refreshFlight
+	refreshMu          sync.Mutex
+	refreshInFlight    map[string]*refreshFlight
+	savedRefreshMu     sync.Mutex
+	savedRefreshRT     map[string]string
+	uncertainRefreshMu sync.Mutex
+	uncertainRefreshRT map[string]uncertainRefreshEntry
 
 	// creditObserver 余额查询观察者（见 CreditObserver / SetCreditObserver）。
 	// atomic：启动期挂载、运行期并发读，不参与任何出站决策。
@@ -933,6 +959,16 @@ func authUID(a *auth.Auth) string {
 		return ""
 	}
 	return a.UID
+}
+
+// nicknameOf 加锁读取 a.Nickname，避免与 refreshTokenOnce 并发回写产生数据竞争。
+func nicknameOf(a *auth.Auth) string {
+	if a == nil {
+		return ""
+	}
+	a.Lock()
+	defer a.Unlock()
+	return a.Nickname
 }
 
 // normalizeModelHeaderKey 规范化按模型首字节超时表的键：去空白转小写，
@@ -1121,6 +1157,11 @@ func (c *Client) chatBase(a *auth.Auth) string {
 // prepareBody 组装出站请求体（脱敏开关由 Client.SanitizeFingerprints 控制）。
 // realm 为账号 Realm()（cn/global），供 efforts 缓存分桶（跨域 effort 集合不互相污染）。
 func (c *Client) prepareBody(body []byte, realm, uid, conversationID string) []byte {
+	out, _ := c.prepareBodyWithRedact(body, realm, uid, conversationID)
+	return out
+}
+
+func (c *Client) prepareBodyWithRedact(body []byte, realm, uid, conversationID string) ([]byte, *RedactScope) {
 	efforts, defs := c.effortsSnapshot(realm), c.defaultEffortsSnapshot(realm)
 	maxOut := c.modelMaxOutSnapshot(realm)
 	if realmKey(realm) == "global" {
@@ -1129,11 +1170,19 @@ func (c *Client) prepareBody(body []byte, realm, uid, conversationID string) []b
 		//（issue #84：往 WorkBuddy 上游发 low/max 非法，须降级到 high）。
 		efforts, defs = globalEffortMap(efforts, defs)
 	}
-	body = PrepareBodyOptWithEffortsDefaultAndCaps(body, c.SanitizeFingerprints.Load(), efforts, defs, maxOut)
+	out, scope, err := PrepareBodyWithRedact(body, PrepareOptions{
+		Sanitize:       c.SanitizeFingerprints.Load(),
+		Efforts:        efforts,
+		DefaultEfforts: defs,
+		MaxOut:         maxOut,
+	})
+	if err != nil {
+		out, scope = body, nil
+	}
 	// prompt_cache_key 注入（P0 费用优化，费用降 ~17×）：按账号隔离的稳定缓存键，
 	// 让同一客户端对同一账号的连续请求命中上游前缀缓存。
-	body = InjectPromptCacheKey(body, uid, conversationID)
-	return body
+	out = InjectPromptCacheKey(out, uid, conversationID)
+	return out, scope
 }
 
 // effortsSnapshot 返回 effort 能力缓存副本；nil 表示未知（透传不降级）。
@@ -1198,8 +1247,24 @@ func (c *Client) webBase(a *auth.Auth) string {
 // body 读失败（连接中断/空闲掐流/截断）返回普通错误（非 *Error）——半截 body 不进
 // Classify，不参与账号惩罚（传输层故障不该喂熔断误罚号）。
 func (c *Client) doJSON(req *http.Request) (json.RawMessage, error) {
+	return c.doJSONAttempt(req, false)
+}
+
+func (c *Client) doJSONAttempt(req *http.Request, trackPreSend bool) (json.RawMessage, error) {
+	var wroteAny atomic.Bool
+	if trackPreSend {
+		trace := &httptrace.ClientTrace{
+			WroteHeaderField: func(string, []string) { wroteAny.Store(true) },
+			WroteHeaders:     func() { wroteAny.Store(true) },
+			WroteRequest:     func(httptrace.WroteRequestInfo) { wroteAny.Store(true) },
+		}
+		req = req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
+	}
 	resp, err := c.httpClientFor(strings.TrimSpace(req.Header.Get("X-User-Id"))).Do(req)
 	if err != nil {
+		if trackPreSend && !wroteAny.Load() && !errors.Is(err, context.Canceled) {
+			return nil, &preSendRefreshError{err: err}
+		}
 		return nil, err
 	}
 	defer resp.Body.Close()
@@ -1209,7 +1274,13 @@ func (c *Client) doJSON(req *http.Request) (json.RawMessage, error) {
 	}
 	if resp.StatusCode >= 400 {
 		kind := Classify(resp.StatusCode, string(raw))
-		return nil, &Error{Kind: kind, Status: resp.StatusCode, Msg: truncate(string(raw), 200)}
+		ue := &Error{Kind: kind, Status: resp.StatusCode, Msg: truncate(string(raw), 200)}
+		var env apiEnvelope
+		if json.Unmarshal(raw, &env) == nil {
+			ue.Code = env.Code
+			ue.businessMsg = env.Msg
+		}
+		return nil, ue
 	}
 	var env apiEnvelope
 	if err := json.Unmarshal(raw, &env); err != nil {
@@ -1220,15 +1291,54 @@ func (c *Client) doJSON(req *http.Request) (json.RawMessage, error) {
 		if kind == ErrNone {
 			kind = ErrClient
 		}
-		return nil, &Error{Kind: kind, Status: resp.StatusCode, Msg: fmt.Sprintf("code=%d msg=%s", env.Code, truncate(env.Msg, 160))}
+		return nil, &Error{
+			Kind:        kind,
+			Status:      resp.StatusCode,
+			Code:        env.Code,
+			Msg:         fmt.Sprintf("code=%d msg=%s", env.Code, truncate(env.Msg, 160)),
+			businessMsg: env.Msg,
+		}
 	}
 	return env.Data, nil
 }
 
 // RefreshToken 刷新 access token；成功时更新 a 的字段（缺省值保留旧值），
-// 调用方负责 SaveAtomic。全程持 a 锁，防止并发 SaveAtomic 读半更新 token。
-// refreshIOTimeout 刷新端点网络 I/O 上限（两段式锁外执行，防上游 hang 长占锁）。
-const refreshIOTimeout = 30 * time.Second
+// 第 1 步拿到新令牌后立即写内存并 SaveAtomic，第 2 步拉取账号资料失败仅 WARN 不回滚。
+const (
+	refreshIOTimeout      = 30 * time.Second
+	refreshTimeoutCN      = 15 * time.Second
+	refreshAccountTimeout = 8 * time.Second
+)
+
+// preSendRefreshError 表示刷新请求在写出任何字节前即失败（RT 未发送到服务端，可安全重试）。
+type preSendRefreshError struct{ err error }
+
+func (e *preSendRefreshError) Error() string { return e.err.Error() }
+func (e *preSendRefreshError) Unwrap() error { return e.err }
+
+const uncertainRefreshCooldown = 60 * time.Second
+
+type uncertainRefreshEntry struct {
+	rt    string
+	until time.Time
+}
+
+// IsSafeRefreshRetry 仅在写包前失败或 HTTP 429 软限流时返回 true；
+// 排除 12153、路由/通道错误、context.Canceled、一切 HTTP 5xx 及写包后超时，防一次性 RT 重放吊销。
+func IsSafeRefreshRetry(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+	var ps *preSendRefreshError
+	if errors.As(err, &ps) {
+		return true
+	}
+	var ue *Error
+	if errors.As(err, &ue) {
+		return ue.Status == http.StatusTooManyRequests && ue.Kind == ErrSoftRate
+	}
+	return false
+}
 
 // refreshTokenExpiresInMax refresh 响应 expiresIn 的量级上限（10 年，纯防御值：
 // 实测 R-D 响应恒 5184000=60d）。超限视为上游脏数据，不写 ExpiresAt（保留旧值），
@@ -1255,12 +1365,124 @@ func SessionDeadButUsable(a *auth.Auth) bool {
 	return a != nil && a.AccessTokenValue() != "" && !a.NeedsRefresh(0)
 }
 
-func (c *Client) RefreshToken(a *auth.Auth) error {
-	key := a.UID
-	if key == "" {
-		// 无 UID 的临时 auth：退化为按对象指针去重，仍保证同一对象串行。
-		key = fmt.Sprintf("%p", a)
+func refreshKey(a *auth.Auth) string {
+	if a.UID != "" {
+		return a.UID
 	}
+	return fmt.Sprintf("%p", a)
+}
+
+func savedRefreshKey(a *auth.Auth) string {
+	if a == nil {
+		return ""
+	}
+	if fp := strings.TrimSpace(a.FilePath); fp != "" {
+		return "file:" + fp
+	}
+	if a.UID != "" {
+		return "uid:" + a.UID
+	}
+	return fmt.Sprintf("ptr:%p", a)
+}
+
+func (c *Client) markSavedRefresh(a *auth.Auth, rt string) {
+	if c == nil || a == nil || rt == "" {
+		return
+	}
+	k := savedRefreshKey(a)
+	c.savedRefreshMu.Lock()
+	if c.savedRefreshRT == nil {
+		c.savedRefreshRT = make(map[string]string)
+	}
+	c.savedRefreshRT[k] = rt
+	c.savedRefreshMu.Unlock()
+}
+
+func (c *Client) clearSavedRefresh(a *auth.Auth) {
+	if c == nil || a == nil {
+		return
+	}
+	k := savedRefreshKey(a)
+	c.savedRefreshMu.Lock()
+	delete(c.savedRefreshRT, k)
+	c.savedRefreshMu.Unlock()
+}
+
+// HasSavedRefresh 报告账号当前 RT 是否已在本客户端 refreshTokenOnce 内成功原子落盘。
+func (c *Client) HasSavedRefresh(a *auth.Auth) bool {
+	if c == nil || a == nil {
+		return false
+	}
+	rt := a.RefreshTokenValue()
+	if rt == "" {
+		return false
+	}
+	c.savedRefreshMu.Lock()
+	defer c.savedRefreshMu.Unlock()
+	return c.savedRefreshRT[savedRefreshKey(a)] == rt
+}
+
+func (c *Client) recordUncertainRefresh(key, rt string) {
+	if c == nil || key == "" || rt == "" {
+		return
+	}
+	c.uncertainRefreshMu.Lock()
+	if c.uncertainRefreshRT == nil {
+		c.uncertainRefreshRT = make(map[string]uncertainRefreshEntry)
+	}
+	c.uncertainRefreshRT[key] = uncertainRefreshEntry{
+		rt:    rt,
+		until: time.Now().Add(uncertainRefreshCooldown),
+	}
+	c.uncertainRefreshMu.Unlock()
+}
+
+func (c *Client) clearUncertainRefresh(key string) {
+	if c == nil || key == "" {
+		return
+	}
+	c.uncertainRefreshMu.Lock()
+	delete(c.uncertainRefreshRT, key)
+	c.uncertainRefreshMu.Unlock()
+}
+
+func (c *Client) uncertainRefreshBlocked(key string, a *auth.Auth) error {
+	if c == nil || key == "" || a == nil {
+		return nil
+	}
+	rt := a.RefreshTokenValue()
+	c.uncertainRefreshMu.Lock()
+	ent, ok := c.uncertainRefreshRT[key]
+	c.uncertainRefreshMu.Unlock()
+	if !ok {
+		return nil
+	}
+	if rt != ent.rt || !time.Now().Before(ent.until) {
+		c.clearUncertainRefresh(key)
+		return nil
+	}
+	if adoptNewerTokensFromDisk(a) {
+		c.clearUncertainRefresh(key)
+		return nil
+	}
+	return fmt.Errorf("refresh paused after uncertain post-send failure (retry after %s)", time.Until(ent.until).Round(time.Second))
+}
+
+// RefreshTokenIfNeeded 仅当 NeedsRefresh(within) 成立时执行单飞刷新，锁内二次确认避免重复消费一次性 RT。
+func (c *Client) RefreshTokenIfNeeded(a *auth.Auth, within time.Duration) (bool, error) {
+	if a == nil || !a.NeedsRefresh(within) {
+		return false, nil
+	}
+	return c.refreshSingleFlight(a, &within)
+}
+
+func (c *Client) RefreshToken(a *auth.Auth) error {
+	_, err := c.refreshSingleFlight(a, nil)
+	return err
+}
+
+func (c *Client) refreshSingleFlight(a *auth.Auth, checkWithin *time.Duration) (bool, error) {
+	key := refreshKey(a)
 	c.refreshMu.Lock()
 	if c.refreshInFlight == nil {
 		c.refreshInFlight = make(map[string]*refreshFlight)
@@ -1268,31 +1490,88 @@ func (c *Client) RefreshToken(a *auth.Auth) error {
 	if f, ok := c.refreshInFlight[key]; ok {
 		c.refreshMu.Unlock()
 		<-f.done
-		return f.err
+		if f.ok && a != f.origin {
+			a.Lock()
+			if f.expiresAt == 0 || f.expiresAt >= a.ExpiresAt {
+				if f.at != "" {
+					a.AccessToken = f.at
+				}
+				if f.rt != "" {
+					a.RefreshToken = f.rt
+				}
+				if f.expiresAt > 0 {
+					a.ExpiresAt = f.expiresAt
+				}
+				if f.domain != "" {
+					a.Domain = f.domain
+				}
+				if f.nick != "" {
+					a.Nickname = f.nick
+				}
+			}
+			a.Unlock()
+		}
+		return f.refreshed, f.err
 	}
-	f := &refreshFlight{done: make(chan struct{})}
+	f := &refreshFlight{done: make(chan struct{}), origin: a}
 	c.refreshInFlight[key] = f
 	c.refreshMu.Unlock()
 
-	err := c.refreshTokenOnce(a)
-	if err != nil && isSessionDead(err) && adoptNewerTokensFromDisk(a) {
-		// 跨进程竞态：磁盘 RT 已被别的进程 rotate 过，用新 RT 再试一次。
-		err = c.refreshTokenOnce(a)
+	var (
+		refreshed bool
+		err       error
+	)
+	if checkWithin == nil || a.NeedsRefresh(*checkWithin) {
+		if berr := c.uncertainRefreshBlocked(key, a); berr != nil {
+			err = berr
+		} else {
+			refreshed = true
+			err = c.refreshTokenOnce(a)
+			if err != nil && isSessionDead(err) && adoptNewerTokensFromDisk(a) {
+				// 跨进程竞态：磁盘 RT 已被别的进程 rotate 过，用新 RT 再试一次。
+				c.clearSavedRefresh(a)
+				c.clearUncertainRefresh(key)
+				err = c.refreshTokenOnce(a)
+			}
+			if err != nil {
+				refreshed = false
+			}
+		}
 	}
 
-	// 先写结果再关 channel：等待者 <-f.done 之后读到的一定是最终 err。
+	if err == nil && refreshed {
+		a.Lock()
+		f.ok = true
+		f.at = a.AccessToken
+		f.rt = a.RefreshToken
+		f.expiresAt = a.ExpiresAt
+		f.domain = a.Domain
+		f.nick = a.Nickname
+		a.Unlock()
+	}
+
+	// 先写结果再关 channel：等待者 <-f.done 之后读到的一定是最终结果。
+	f.refreshed = refreshed
 	f.err = err
 	close(f.done)
 	c.refreshMu.Lock()
 	delete(c.refreshInFlight, key)
 	c.refreshMu.Unlock()
-	return err
+	return refreshed, err
 }
 
 // refreshFlight 是同一账号一次 refresh 的单飞票据：done 关闭即结果就绪。
 type refreshFlight struct {
-	done chan struct{}
-	err  error
+	done      chan struct{}
+	origin    *auth.Auth
+	refreshed bool
+	ok        bool
+	at        string
+	rt        string
+	expiresAt int64
+	domain    string
+	nick      string
+	err       error
 }
 
 // isSessionDead 判定错误是否为上游 12153（会话 / RT 失效）。
@@ -1302,8 +1581,8 @@ func isSessionDead(err error) bool {
 }
 
 // adoptNewerTokensFromDisk 在 refresh 失败后读回 auth 文件：若磁盘 RT 与内存不同
-// （另一进程已刷新并写回），采纳磁盘 token 并返回 true，供调用方重试一次。
-// 读文件失败、解析失败、RT 一致均返回 false（不改内存状态），保持失败语义。
+// （另一进程已刷新并写回），且 ExpiresAt 不倒退，采纳磁盘 token 并返回 true，供调用方重试一次。
+// 读文件失败、解析失败、RT 一致或磁盘 ExpiresAt 更旧均返回 false（不改内存状态）。
 func adoptNewerTokensFromDisk(a *auth.Auth) bool {
 	if a.FilePath == "" {
 		return false
@@ -1321,6 +1600,9 @@ func adoptNewerTokensFromDisk(a *auth.Auth) bool {
 	if disk.RefreshToken == a.RefreshToken {
 		return false
 	}
+	if disk.ExpiresAt > 0 && a.ExpiresAt > 0 && disk.ExpiresAt < a.ExpiresAt {
+		return false
+	}
 	a.AccessToken = disk.AccessToken
 	a.RefreshToken = disk.RefreshToken
 	if disk.ExpiresAt > 0 {
@@ -1329,7 +1611,9 @@ func adoptNewerTokensFromDisk(a *auth.Auth) bool {
 	return true
 }
 
-// refreshTokenOnce 是单次刷新本体（调用方 RefreshToken 已保证同账号串行）。
+// refreshTokenOnce 是单次刷新本体（调用方已保证同账号串行）：
+// 第 1 步换发新令牌后立即写内存并 SaveAtomic；第 2 步拉取账号资料遇瞬时错最多只读重试 1 次，
+// 失败或身份漂移仅打 WARN，绝不回滚或丢弃新 RT。
 func (c *Client) refreshTokenOnce(a *auth.Auth) error {
 	// 第 1 段（锁内）：读快照。
 	a.Lock()
@@ -1340,8 +1624,12 @@ func (c *Client) refreshTokenOnce(a *auth.Auth) error {
 		return fmt.Errorf("no refreshToken")
 	}
 
+	timeout := refreshTimeoutCN
+	if c.globalOn(a) {
+		timeout = refreshIOTimeout
+	}
 	endpoint := c.chatBase(a) + "/v2/plugin/auth/token/refresh"
-	ctx, cancel := context.WithTimeout(context.Background(), refreshIOTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, nil)
 	if err != nil {
@@ -1363,11 +1651,18 @@ func (c *Client) refreshTokenOnce(a *auth.Auth) error {
 	a.Unlock()
 	c.RefreshHeaders(req, &hdrSnapshot)
 
-	// 网络 I/O（锁外，30s 上限）。
-	data, err := c.doJSON(req)
+	// 第 1 步网络 I/O（锁外）：启用写包前后追踪，区分未发包可重试与已发包不可重试。
+	data, err := c.doJSONAttempt(req, true)
 	if err != nil {
+		var ps *preSendRefreshError
+		var ue *Error
+		deterministicResp := (errors.As(err, &ue) && ue.Status > 0 && ue.Status < 500) || isSessionDead(err)
+		if !errors.As(err, &ps) && !IsSafeRefreshRetry(err) && !deterministicResp {
+			c.recordUncertainRefresh(refreshKey(a), rtSnapshot)
+		}
 		return err
 	}
+	c.clearUncertainRefresh(refreshKey(a))
 	var tok struct {
 		AccessToken  string `json:"accessToken"`
 		RefreshToken string `json:"refreshToken"`
@@ -1378,18 +1673,10 @@ func (c *Client) refreshTokenOnce(a *auth.Auth) error {
 		return fmt.Errorf("refresh_failed: no accessToken in response — re-login required")
 	}
 
-	// 第 2 段（锁内）：校验快照一致后写回。
+	// 锁内写回新令牌；并发刷新已完成则直接返回。
 	a.Lock()
-	defer a.Unlock()
-	// 写回守卫是 AND 语义：锁外期间另一刷新已完成 → 两 token 必同时变化（实测 R-D：
-	// refresh 响应 accessToken/refreshToken 总是一起 rotate，写回也同时写两个），AND
-	// 即「并发刷新已完成」判据；AND 与 OR 在真实形态下等价。唯 OR 会额外放弃的
-	// 「只有单 token 变化」（如手工只改 auth 文件一个字段）不构成放弃条件——本次
-	// 结果覆盖手工编辑。
 	if a.AccessToken != atBefore && a.RefreshToken != rtSnapshot {
-		// 锁外期间另一 goroutine 已完成刷新：新 token 已生效，本次结果不必再写
-		// （实测 R-E：服务端无 rotation 撤销，并发双刷新拿到的两个新 token 都有效，
-		// 后写覆盖先写二者等价可用；提前返回避免无意义覆盖与 ExpiresAt 抖动）。
+		a.Unlock()
 		return nil
 	}
 	a.AccessToken = tok.AccessToken
@@ -1399,14 +1686,45 @@ func (c *Client) refreshTokenOnce(a *auth.Auth) error {
 	if tok.Domain != "" {
 		a.Domain = tok.Domain
 	}
-	// preserveExpiry：响应缺 expiresIn 时保留旧过期时间，避免刷新风暴。
-	// 实测 R-D 响应恒带 expiresIn=5184000（60d）——缺省分支仅为防御，保留旧值
-	// 避免过期判定漂移。同理，超过 10 年的 expiresIn 按脏值处理保留旧值：
-	// 实测 JWT exp-iat 与 expiresIn 严格自洽（R-F），超量级值只会是上游脏数据，
-	// 照写会把 ExpiresAt 推到荒谬未来 → NeedsRefresh 永假 → token 永不刷新
-	// 反而真过期失效。
 	if tok.ExpiresIn > 0 && time.Duration(tok.ExpiresIn)*time.Second < refreshTokenExpiresInMax {
 		a.ExpiresAt = time.Now().Add(time.Duration(tok.ExpiresIn) * time.Second).Unix()
+	}
+	savedRT := a.RefreshToken
+	hasFile := a.FilePath != ""
+	uid, nickname := a.UID, a.Nickname
+	a.Unlock()
+
+	if hasFile {
+		if serr := a.SaveAtomic(); serr != nil {
+			c.clearSavedRefresh(a)
+			log.Printf("WARN: [refresh] 新令牌原子落盘失败 (acct=%s): %v", logfmt.Label(uid, nickname), serr)
+		} else {
+			c.markSavedRefresh(a, savedRT)
+		}
+	}
+
+	// 第 2 步：只读拉取账号资料（遇瞬时错最多重试 1 次），失败或身份漂移仅 WARN，绝不回滚新 RT。
+	var nick string
+	var perr error
+	for attempt := 0; attempt < 2; attempt++ {
+		nick, perr = c.fetchAccountProfileWithTimeout(a, refreshAccountTimeout)
+		if perr == nil || !isTransientBillingErr(perr) {
+			break
+		}
+	}
+	if perr != nil {
+		log.Printf("WARN: [refresh] 刷新后拉取账号资料失败（保留新令牌，不回滚）acct=%s: %v", logfmt.Label(uid, nickname), perr)
+		return nil
+	}
+	if nick != "" && nick != nickname {
+		a.Lock()
+		a.Nickname = nick
+		a.Unlock()
+		if hasFile {
+			if serr := a.SaveAtomic(); serr != nil {
+				log.Printf("WARN: [refresh] 更新昵称落盘失败 acct=%s: %v", logfmt.Label(uid, nick), serr)
+			}
+		}
 	}
 	return nil
 }
@@ -1457,6 +1775,11 @@ func gzipBody(src []byte) ([]byte, error) {
 }
 
 func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byte, clientIP string, meta ChatMeta) (rc io.ReadCloser, status int, respBody []byte, err error) {
+	rc, status, respBody, _, err = c.ChatStreamContextWithRedact(ctx, a, body, clientIP, meta)
+	return rc, status, respBody, err
+}
+
+func (c *Client) ChatStreamContextWithRedact(ctx context.Context, a *auth.Auth, body []byte, clientIP string, meta ChatMeta) (rc io.ReadCloser, status int, respBody []byte, redact *RedactScope, err error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1467,9 +1790,9 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
 	if a != nil {
 		uid = a.UID
 		realm = a.Realm()
-		nickname = a.Nickname
+		nickname = nicknameOf(a)
 	}
-	prepared := c.prepareBody(body, realm, uid, cacheKeySource(meta))
+	prepared, redactScope := c.prepareBodyWithRedact(body, realm, uid, cacheKeySource(meta))
 	if tid := effectiveTraceID(uid, meta); tid != "" {
 		meta.TraceID = tid
 		prepared = stampHistoryTrace(prepared, tid)
@@ -1498,7 +1821,7 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
 		}
 		req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(outBody))
 		if err != nil {
-			return nil, 0, nil, err
+			return nil, 0, nil, nil, err
 		}
 		c.ChatHeaders(req, a, clientIP, meta)
 		if gzipped {
@@ -1542,7 +1865,7 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
 			// 留在空闲池里，下一个请求会继续捡到它——仅靠 IdleConnTimeout 等过期
 			// 不够，主动清池才断根，且不误伤其他账号的健康连接。
 			roundTripCloseIdle(chatCl.Transport)
-			return nil, 0, nil, err
+			return nil, 0, nil, nil, err
 		}
 		if resp.StatusCode >= 400 {
 			raw, rerr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
@@ -1552,7 +1875,7 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
 			// 否则 handler 侧 applyErrorPolicy 会按误判分类罚号。
 			if rerr != nil {
 				log.Printf("ERR: [upstream] chat_stream acct=%s: read body: %v", logfmt.Label(uid, nickname), rerr)
-				return nil, 0, nil, fmt.Errorf("read body: %w", rerr)
+				return nil, 0, nil, nil, fmt.Errorf("read body: %w", rerr)
 			}
 			kind := Classify(resp.StatusCode, string(raw))
 			log.Printf("WARN: [upstream] chat_stream acct=%s: upstream %d %s body=%s",
@@ -1561,7 +1884,7 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
 			// 分类一次、随 Kind 信封返回（含 Retry-After 头解析）：
 			// ErrNone 是防御分支（≥400 不应产生 None），返回原文让 handler 兜底。
 			if kind == ErrNone {
-				return nil, resp.StatusCode, raw, nil
+				return nil, resp.StatusCode, raw, nil, nil
 			}
 			ue := &Error{Kind: kind, Status: resp.StatusCode, Msg: truncate(string(raw), 200)}
 			if d, ok := ParseRetryAfter(resp.Header); ok {
@@ -1572,12 +1895,12 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
 					ue.RetryAfter = d
 				}
 			}
-			return nil, resp.StatusCode, raw, ue
+			return nil, resp.StatusCode, raw, nil, ue
 		}
 		// 成功分支：cancel 所有权交给 monitorBody（其 Close 会 cancel）；
 		// IdleTimeout<=0 时 monitorBody 原样返回底流、无人调 cancel——可接受：
 		// 取消传播由 http.Transport 在 body Close / 父 ctx 取消时处理，连接正常清理。
-		return monitorBody(resp.Body, c.IdleTimeout, cancel), resp.StatusCode, nil, nil
+		return monitorBody(resp.Body, c.IdleTimeout, cancel), resp.StatusCode, nil, redactScope, nil
 	}
 	panic("unreachable: chatPaths is never empty") // for range 空集时编译器仍要求兜底 return；chatPaths 恒非空（构造保证），永不触达
 }
@@ -1725,9 +2048,9 @@ func nonChatModel(id string, maxOutputTokens int64, tags []string) bool {
 // codeBuddyIDEUA /v3/config 要求能解析出 CodeBuddy 版本号的 UA（跟随 CN IDE 4.12.4）。
 const codeBuddyIDEUA = "CodeBuddyIDE/4.12.4 CodeBuddy/4.12.4"
 
-// codeBuddyCLIUA CLI 三段式 UA（跟随 npm @tencent-ai/codebuddy-code 2.189.0）。
+// codeBuddyCLIUA CLI 三段式 UA（跟随 npm @tencent-ai/codebuddy-code 2.191.3）。
 // 该常量仅用于 global 侧第二路探测；CN 侧仍走 codeBuddyIDEUA 单路。
-const codeBuddyCLIUA = "CLI/2.189.0 CodeBuddy/2.189.0"
+const codeBuddyCLIUA = "CLI/2.191.3 CodeBuddy/2.191.3"
 
 // FetchModels 调上游动态模型接口（CN 侧；global 账号见 global_models.go 家族）。
 //
@@ -2514,6 +2837,7 @@ func (c *Client) CreditPackages(a *auth.Auth) ([]CreditPackage, int64, int64, er
 					PackageCode    string `json:"PackageCode"`
 					SubProductCode string `json:"SubProductCode"`
 					SubProductName string `json:"SubProductName"`
+					CapacityUnit   string `json:"CapacityUnit"`
 				} `json:"Accounts"`
 			} `json:"Data"`
 		} `json:"Response"`
@@ -2525,6 +2849,9 @@ func (c *Client) CreditPackages(a *auth.Auth) ([]CreditPackage, int64, int64, er
 	out := make([]CreditPackage, 0, len(packs))
 	var sumRemain, sumSize int64
 	for _, p := range packs {
+		if !isCreditUnit(p.CapacityUnit) {
+			continue
+		}
 		cp := CreditPackage{
 			Name:           p.PackageName,
 			PackageCode:    p.PackageCode,
@@ -2745,7 +3072,7 @@ func (c *Client) UserResourceSnapshot(a *auth.Auth, soon time.Duration) (remain,
 			return rm, tt, ex, ea, er, bk, nil
 		}
 		log.Printf("WARN: billing %s: global summary 失败，回落个人资源包路径: %v",
-			logfmt.Label(a.UID, a.Nickname), gerr)
+			logfmt.Label(a.UID, nicknameOf(a)), gerr)
 	}
 	now := time.Now()
 	body := map[string]any{
@@ -2782,6 +3109,7 @@ func (c *Client) UserResourceSnapshot(a *auth.Auth, soon time.Duration) (remain,
 					CycleCapacitySize   int64  `json:"CycleCapacitySize"`
 					CycleCapacityRemain int64  `json:"CycleCapacityRemain"`
 					CycleCapacityUsed   int64  `json:"CycleCapacityUsed"`
+					CapacityUnit        string `json:"CapacityUnit"`
 				} `json:"Accounts"`
 			} `json:"Data"`
 		} `json:"Response"`
@@ -2791,6 +3119,9 @@ func (c *Client) UserResourceSnapshot(a *auth.Auth, soon time.Duration) (remain,
 	}
 	byDate := make(map[string]*ExpiryBucket)
 	for _, acct := range resp.Response.Data.Accounts {
+		if !isCreditUnit(acct.CapacityUnit) {
+			continue
+		}
 		r, _, size := packageRemainUsed(respAccount{
 			CapacityRemain:      acct.CapacityRemain,
 			CapacityUsed:        acct.CapacityUsed,
@@ -2923,30 +3254,83 @@ func packageRemainUsed(a respAccount) (remain, used, size int64) {
 	return remain, used, size
 }
 
-// DailyCheckin 执行每日签到。已签到（业务 code 非 0）也返回错误，调用方按 msg 区分。
-// 偶发上游 5xx（code 10000）做有界重试（见 retryBillingTransient）——单次抖动不再
-// 让该账号整天漏签；「已签到」等业务错误不重试。
+// isCreditUnit 报告资源包容量单位是否属于积分口径（排除 "point" 等资源点包）。
+func isCreditUnit(unit string) bool {
+	switch strings.ToLower(strings.TrimSpace(unit)) {
+	case "", "credits", "credit":
+		return true
+	default:
+		return false
+	}
+}
+
+var errAlreadyCheckedIn = errors.New("already checked in")
+
+// DailyCheckin 执行每日签到。已签到（业务 code 非 0）也返回错误，调用方按 IsAlreadyCheckin 区分。
+// global 账号先行查签到活动状态（Active 兼容缺失仅显式 false 拦截；已签返回哨兵 errAlreadyCheckedIn）。
+// 偶发上游 5xx（code 10000）做有界重试（见 retryBillingTransient）。
 func (c *Client) DailyCheckin(a *auth.Auth) error {
+	if c.globalOn(a) {
+		if st, err := c.GetCheckinActivityStatus(a); err == nil {
+			if !st.Active {
+				return &Error{Kind: ErrClient, Msg: "checkin activity inactive"}
+			}
+			if st.TodayCheckedIn {
+				return &Error{
+					Kind:        ErrClient,
+					Code:        1001,
+					Msg:         "code=1001 msg=already checked in",
+					businessMsg: "already checked in",
+					err:         errAlreadyCheckedIn,
+				}
+			}
+		}
+	}
 	return c.retryBillingTransient(func() error {
 		_, err := c.billingMeterJSON(a, c.checkinMeterPaths(a), http.MethodPost, map[string]any{})
 		return err
 	})
 }
 
-// IsAlreadyCheckin 报告 err 是否表示"今天已签到"（上游幂等拒绝重复签到）。
-// 只认带分类的 *Error（业务 code 或 HTTP 错误）：网络层/解析层错误不得当作幂等成功，
-// 否则停机补签遇到抖动会误记为 already，账号当天实际未签到却被判定正常。
+// IsAlreadyCheckin 结构化判定 err 是否表示"今天已签到"（上游幂等拒绝重复签到）。
+// 仅命中本地活动状态已签哨兵 errAlreadyCheckedIn，或 Code ∈ {0, 10001, 14001} 且
+// businessMsg（空退 Msg）符合句首前缀 + 结尾/标点/了啦边界（排除 "已签到 失败"）。
 func IsAlreadyCheckin(err error) bool {
+	if errors.Is(err, errAlreadyCheckedIn) {
+		return true
+	}
 	var ue *Error
 	if !errors.As(err, &ue) {
 		return false
 	}
-	for _, m := range alreadyCheckinMarkers {
-		if strings.Contains(ue.Msg, m) || strings.Contains(strings.ToLower(ue.Msg), strings.ToLower(m)) {
+	switch ue.Code {
+	case 0, 10001, 14001:
+	default:
+		return false
+	}
+	msg := strings.TrimSpace(ue.businessMsg)
+	if msg == "" {
+		msg = strings.TrimSpace(ue.Msg)
+	}
+	lower := strings.ToLower(msg)
+	for _, p := range alreadyCheckinPrefixes {
+		if hasCheckinBoundaryPrefix(lower, p) {
 			return true
 		}
 	}
 	return false
+}
+
+func hasCheckinBoundaryPrefix(s, prefix string) bool {
+	if !strings.HasPrefix(s, prefix) {
+		return false
+	}
+	rest := s[len(prefix):]
+	if rest == "" {
+		return true
+	}
+	r, _ := utf8.DecodeRuneInString(rest)
+	return strings.ContainsRune(",.;:!~()，。；：！、～（）了啦", r)
 }
 
 func truncate(s string, n int) string {

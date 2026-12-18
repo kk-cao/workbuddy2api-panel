@@ -409,6 +409,20 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 		} else if claimed {
 			log.Printf("panel: global trial uid=%s 已领", acct.UID)
 		}
+		if !a.IsEnterprise() {
+			if err := p.cfg.Upstream.DailyCheckin(a); err != nil {
+				if upstream.IsAlreadyCheckin(err) {
+					p.cfg.Pool.NoteCheckinDone(acct.UID)
+					log.Printf("panel: global checkin uid=%s 今日已签到（幂等）", acct.UID)
+				} else {
+					checkinMsg = joinMsg(checkinMsg, "签到失败: "+err.Error())
+					log.Printf("panel: global checkin uid=%s: %v", acct.UID, err)
+				}
+			} else {
+				p.cfg.Pool.NoteCheckinDone(acct.UID)
+				log.Printf("panel: global checkin uid=%s 完成", acct.UID)
+			}
+		}
 	} else if !a.IsEnterprise() {
 		if err := p.cfg.Upstream.DailyCheckin(a); err != nil {
 			checkinMsg = err.Error()

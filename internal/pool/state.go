@@ -12,6 +12,28 @@ import (
 	"github.com/linguo2625469/workbuddy2api-panel/internal/logfmt"
 )
 
+// CredGen 返回账号当前凭证代次（不存在返回 0），用于防止旧凭证异步刷新结果覆盖新凭证状态。
+func (p *Pool) CredGen(uid string) uint64 {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if e, ok := p.byUID[uid]; ok {
+		return e.credGen
+	}
+	return 0
+}
+
+// DisableForGen 仅当凭证代次仍等于 gen 时禁用账号。
+func (p *Pool) DisableForGen(uid string, gen uint64, reason string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e, ok := p.byUID[uid]
+	if !ok || e.credGen != gen {
+		return false
+	}
+	p.disableLocked(e, reason)
+	return true
+}
+
 func (p *Pool) Disable(uid, reason string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -45,13 +67,45 @@ func (p *Pool) NoteSessionDead(uid string) bool {
 	return true
 }
 
-// MarkRenewDead 标记「refresh token 已被上游判死、access token 仍有效」（#296）。
-// 不改选号与罚号口径，只供面板提醒运维在 AT 到期前重登；refresh 成功或手工复活清零。
-func (p *Pool) MarkRenewDead(uid string) {
+// NoteSessionDeadForGen 仅当凭证代次仍等于 gen 时累计 12153 计数。
+// 返回 (累计次数, 是否已达阈值并禁用)；代次不匹配或账号不存在返回 (0, false)。
+func (p *Pool) NoteSessionDeadForGen(uid string, gen uint64) (int, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if e, ok := p.byUID[uid]; ok && !e.renewDead {
+	e, ok := p.byUID[uid]
+	if !ok || e.credGen != gen {
+		return 0, false
+	}
+	e.sessionDeadFails++
+	if e.sessionDeadFails < sessionDeadThreshold {
+		return e.sessionDeadFails, false
+	}
+	e.sessionDeadFails = 0
+	p.disableLocked(e, sessionDeadReason)
+	return sessionDeadThreshold, true
+}
+
+// MarkRenewDeadForGen 仅当凭证代次仍等于 gen 时标记 renewDead 与死因标签 kind。
+func (p *Pool) MarkRenewDeadForGen(uid string, gen uint64, kind string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e, ok := p.byUID[uid]
+	if !ok || e.credGen != gen {
+		return false
+	}
+	e.renewDead = true
+	e.renewDeadKind = kind
+	return true
+}
+
+// MarkRenewDead 标记「refresh token 已被上游判死、access token 仍有效」（#296），并更新死因标签 kind。
+// 不改选号与罚号口径，只供面板提醒运维在 AT 到期前重登；refresh 成功、换凭证或手工复活清零。
+func (p *Pool) MarkRenewDead(uid, kind string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if e, ok := p.byUID[uid]; ok {
 		e.renewDead = true
+		e.renewDeadKind = kind
 	}
 }
 
@@ -66,6 +120,23 @@ func accessExpiry(e *entry) time.Time {
 	return time.Unix(exp, 0)
 }
 
+// ClearSessionDeadForGen 仅当凭证代次仍等于 gen 时清除 session dead 与 renewDead 标记。
+func (p *Pool) ClearSessionDeadForGen(uid string, gen uint64) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e, ok := p.byUID[uid]
+	if !ok || e.credGen != gen {
+		return false
+	}
+	if e.sessionDeadFails != 0 {
+		e.sessionDeadFails = 0
+		p.dirty.Store(true)
+	}
+	e.renewDead = false
+	e.renewDeadKind = ""
+	return true
+}
+
 // ClearSessionDead 清连续 12153 计数——账号被证明未死的任何时刻调用：
 // refresh 成功（RunKeepaliveNow）、chat 成功（NoteSuccess）、手工复活（ReviveDisabled）。
 func (p *Pool) ClearSessionDead(uid string) {
@@ -77,6 +148,7 @@ func (p *Pool) ClearSessionDead(uid string) {
 			p.dirty.Store(true)
 		}
 		e.renewDead = false
+		e.renewDeadKind = ""
 	}
 }
 
@@ -92,6 +164,7 @@ func (p *Pool) ReviveDisabled(uid string) {
 		e.reason = ""
 		e.sessionDeadFails = 0
 		e.renewDead = false
+		e.renewDeadKind = ""
 		p.dirty.Store(true)
 	}
 }
@@ -116,6 +189,7 @@ func (p *Pool) Revive(uid string) bool {
 	e.modelCooldowns = nil // 模型级限流豁免随冷却一并清（防泄漏到后续账号级限流）
 	e.sessionDeadFails = 0
 	e.renewDead = false
+	e.renewDeadKind = ""
 	e.fails = 0
 	e.retryCount = 0
 	e.breakerUntil = time.Time{}
@@ -448,6 +522,12 @@ func (p *Pool) AvailableUIDsForModel(model string) []string {
 // 这是粘性能"换得动"的关键：绑定只记 uid，若只按账号级 healthy 校验，
 // 被模型级限额的号（账号整体仍健康）会被持续选中直到轮换次数耗尽。
 func (p *Pool) PickByUIDForModel(uid, model string) *auth.Auth {
+	return p.PickByUIDForModelMode(uid, model, true)
+}
+
+// PickByUIDForModelMode 同 PickByUIDForModel，但允许指定是否按粘性模式判定积分保底：
+// sticky=true 仅受硬线 creditFloor 约束并记录去重 WARN；sticky=false 同时受软硬线约束。
+func (p *Pool) PickByUIDForModelMode(uid, model string, sticky bool) *auth.Auth {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	e, ok := p.byUID[uid]
@@ -458,15 +538,10 @@ func (p *Pool) PickByUIDForModel(uid, model string) *auth.Auth {
 	if !e.healthyForModel(now, model) {
 		return nil
 	}
-	// 积分保底（粘性路径）：与 pick 的 floorBlocked 同判据——触底 + 收费即拦
-	// （判据含上游目录倍率兜底，realm 取账号所属域——粘性号已确定，无需外部传入）。
-	// 返回 nil 后 handler 侧解绑粘性（unbindSticky）走普通轮换换号，粘性号回血
-	// 后下次会话重新绑定。
-	// 日志频次：天然每请求至多一条——首次返回 nil 即解绑，后续轮转不再调入本路径
-	// （无需额外节流）；粘性续期中每个新请求一条，恰好是「余额仍在线下」的持续提醒。
-	if p.floorBlockedForRealmModel(e, model, e.a.Realm(), now) {
-		log.Printf("WARN: [pool] credit floor: sticky acct=%s model=%s credits=%d < floor=%d, unbind (paid model held out)",
-			logfmt.Label(e.a.UID, e.a.Nickname), model, e.credits, p.creditFloor)
+	if p.floorBlockedFor(e, model, e.a.Realm(), now, sticky) {
+		if sticky {
+			p.logStickyFloorUnbindLocked(e, model, now)
+		}
 		return nil
 	}
 	if p.inFlightFull(e) {
@@ -610,6 +685,61 @@ func (p *Pool) List() []Status {
 	}
 	return out
 }
+// IsPureInFlightFull 在单次读锁内原子判定指定 realm 是否纯粹因在途并发占满而无可用号
+// （无禁用/暂停/冷却/降权/熔断/模型冷却/积分硬软线拦截，且至少 1 个活跃号全部占满）。
+func (p *Pool) IsPureInFlightFull(realm, model string, now time.Time) (bool, int) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	active, full := 0, 0
+	for _, e := range p.byUID {
+		if realm != "" && e.a.Realm() != realm {
+			continue
+		}
+		if e.disabled || e.paused || !e.healthy(now) {
+			return false, 0
+		}
+		if model != "" && e.modelCooled(now, model) {
+			return false, 0
+		}
+		if p.floorBlockedFor(e, model, e.a.Realm(), now, false) {
+			return false, 0
+		}
+		active++
+		if p.inFlightFull(e) {
+			full++
+		}
+	}
+	if active == 0 || full != active {
+		return false, 0
+	}
+	return true, full
+}
+
+// stickyFloorLogWindow 粘性保底解绑 WARN 的去重窗口与触发过期清理的容量阈值。
+const (
+	stickyFloorLogWindow = 10 * time.Minute
+	stickyFloorLogPrune  = 32
+)
+
+func (p *Pool) logStickyFloorUnbindLocked(e *entry, model string, now time.Time) {
+	key := stickyFloorLogKey{model: model, credits: e.credits}
+	if at, seen := e.stickyFloorLogs[key]; seen && now.Sub(at) < stickyFloorLogWindow {
+		return
+	}
+	if e.stickyFloorLogs == nil {
+		e.stickyFloorLogs = map[stickyFloorLogKey]time.Time{}
+	} else if len(e.stickyFloorLogs) >= stickyFloorLogPrune {
+		for k, at := range e.stickyFloorLogs {
+			if now.Sub(at) >= stickyFloorLogWindow {
+				delete(e.stickyFloorLogs, k)
+			}
+		}
+	}
+	e.stickyFloorLogs[key] = now
+	log.Printf("WARN: [pool] credit floor: sticky acct=%s model=%s credits=%d < floor=%d, unbind (paid model held out)",
+		logfmt.Label(e.a.UID, e.a.Nickname), model, e.credits, p.creditFloor)
+}
+
 func (p *Pool) statusOf(uid string, e *entry) Status {
 	now := time.Now()
 	st := Status{
@@ -624,6 +754,7 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 		Enterprise:               e.a.IsEnterprise(),
 		SessionDeadFails:         e.sessionDeadFails,
 		RenewDead:                e.renewDead,
+		RenewDeadKind:            e.renewDeadKind,
 		AccessExpires:            accessExpiry(e),
 		Nickname:                 e.a.Nickname,
 		Credits:                  e.credits,
@@ -649,6 +780,7 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 		ConsecutiveFails:         e.consecutiveFails,
 		DegradeUntil:             e.degradeUntil,
 		InFlight:                 int(e.inFlight.Load()),
+		InFlightMax:              p.inFlightLimit(e),
 		BreakerFails:             e.fails,
 		BreakerUntil:             e.breakerUntil,
 	}

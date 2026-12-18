@@ -735,6 +735,7 @@ func (s *Scheduler) runKeepalive(ctx context.Context, spread, force bool) {
 		if !plan.wait(ctx, st.UID) {
 			return
 		}
+		credGen := s.cfg.Pool.CredGen(st.UID)
 		if err := s.cfg.Upstream.RefreshToken(a); err != nil {
 			var ue *upstream.Error
 			// 错峰等待期间账号状态可能已变化（如 chat 确认 401 记了 SessionDeadFails），重读最新快照。
@@ -744,22 +745,27 @@ func (s *Scheduler) runKeepalive(ctx context.Context, spread, force bool) {
 			}
 			// refresh token 失效 ≠ 账号不可用：AT 未过期且尚未确认 401 时只标不可续期，不计死（#296）。
 			if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead && !curSt.Disabled && upstream.SessionDeadButUsable(a) && curSt.SessionDeadFails == 0 {
-				s.cfg.Pool.MarkRenewDead(st.UID)
-				log.Printf("INFO: keepalive %s: refresh token 已失效（kind=%s）但 access token 仍有效，本轮跳过（对话仍可用）", logfmt.Label(st.UID, st.Nickname), upstream.RefreshDeadKind(err))
+				kind := upstream.RefreshDeadKind(err)
+				if s.cfg.Pool.MarkRenewDeadForGen(st.UID, credGen, kind) {
+					log.Printf("INFO: keepalive %s: refresh token 已失效（kind=%s）但 access token 仍有效，本轮跳过（对话仍可用）", logfmt.Label(st.UID, st.Nickname), kind)
+				}
 				continue
 			}
 			log.Printf("keepalive %s: %v", logfmt.Label(st.UID, st.Nickname), err)
 			if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead && !curSt.Disabled {
-				if s.cfg.Pool.NoteSessionDead(st.UID) {
+				if _, disabled := s.cfg.Pool.NoteSessionDeadForGen(st.UID, credGen); disabled {
 					log.Printf("keepalive %s: 连续 %d 次 12153 session dead — 禁用", logfmt.Label(st.UID, st.Nickname), pool.SessionDeadThreshold())
 				}
 			}
 			continue
 		}
-		s.cfg.Pool.ClearSessionDead(st.UID) // 刷新成功清误判计数，失败不该累计
-		s.clearAuthHeal(st.UID)
-		if err := a.SaveAtomic(); err != nil {
-			log.Printf("keepalive %s save: %v", logfmt.Label(st.UID, st.Nickname), err)
+		if s.cfg.Pool.ClearSessionDeadForGen(st.UID, credGen) {
+			s.clearAuthHeal(st.UID)
+			if !s.cfg.Upstream.HasSavedRefresh(a) {
+				if err := a.SaveAtomic(); err != nil {
+					log.Printf("keepalive %s save: %v", logfmt.Label(st.UID, st.Nickname), err)
+				}
+			}
 		}
 	}
 }

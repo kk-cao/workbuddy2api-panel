@@ -48,7 +48,8 @@ type Pool struct {
 	// 全池触底且无免费模型可接时选号返回 nil（硬语义：宁 503 不打穿）。
 	// 收费与否的判据见 floorBlockedForModel：本地实测台账优先，缺失时用上游目录
 	// 倍率（modelRateOf 注入）兜底，避免「无观测的高价新模型」绕过保底。
-	creditFloor int64
+	creditFloor     int64
+	creditFloorSoft int64
 	// modelRateOf 按 (realm, 模型) 查上游目录积分倍率（"0.79" / "" = 未知）。
 	// 由 main 用 upstream.Client.ModelRate 注入——pool 不依赖 upstream 包（避免
 	// 循环依赖与分层破坏），nil 时倍率兜底不生效（退化为仅本地台账判定）。
@@ -256,6 +257,36 @@ func (p *Pool) SetCreditFloor(n int64) {
 	}
 }
 
+// CreditFloorSoft 透出生效的积分软保底线（0 = 关闭）。
+// 当 creditFloorSoft > creditFloor 且 creditFloor <= credits < creditFloorSoft 时，
+// 仅拦截新会话（非粘性选号）的收费模型，粘性续写放行。
+func (p *Pool) CreditFloorSoft() int64 {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.creditFloorSoft
+}
+
+// SetCreditFloorSoft 注入积分软保底线；负值非法保留原值。
+func (p *Pool) SetCreditFloorSoft(n int64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if n >= 0 {
+		p.creditFloorSoft = n
+	}
+}
+
+// SetCreditFloors 在单次写锁内原子更新硬/软积分保底线（负值保留原值），避免热更新出现中间窗口。
+func (p *Pool) SetCreditFloors(hard, soft int64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if hard >= 0 {
+		p.creditFloor = hard
+	}
+	if soft >= 0 {
+		p.creditFloorSoft = soft
+	}
+}
+
 // SetModelRateOf 注入上游目录积分倍率查表（main 用 upstream.Client.ModelRate 装配）。
 // 供积分保底兜底判定「未实测过的模型是否收费」——本地台账无观测时，不能因为
 // 「没学过」就放行，否则高价新模型会把触底号一次性打穿（kimi-k3-1 实案：
@@ -418,10 +449,21 @@ func (p *Pool) Remove(uid string) *auth.Auth {
 // 调用方必须已持有 p.mu；Add 与 SyncToDir 共用此 upsert 逻辑。
 func (p *Pool) upsertLocked(a *auth.Auth) {
 	if e, ok := p.byUID[a.UID]; ok {
+		if e.a != nil && e.a != a {
+			if e.a.RefreshTokenValue() != a.RefreshTokenValue() || e.a.AccessTokenValue() != a.AccessTokenValue() {
+				e.credGen++
+				e.renewDead = false
+				e.renewDeadKind = ""
+				if e.sessionDeadFails != 0 {
+					e.sessionDeadFails = 0
+					p.dirty.Store(true)
+				}
+			}
+		}
 		e.a = a // 保留 credits/cooling 状态
 		return
 	}
-	p.byUID[a.UID] = &entry{a: a}
+	p.byUID[a.UID] = &entry{a: a, credGen: 1}
 }
 
 // Pick 返回 healthy 中积分最高的账号；无可用返回 nil。

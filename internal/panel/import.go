@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/upstream"
 )
 
 // cockpitAccount 映射 cockpit tools 导出格式的单个账号。
@@ -141,6 +142,19 @@ func (p *Panel) importCockpit(w http.ResponseWriter, r *http.Request) {
 				log.Printf("panel: import global trial uid=%s: %v", uid, err)
 			} else if claimed {
 				log.Printf("panel: import global trial uid=%s 已领", uid)
+			}
+			if !a.IsEnterprise() {
+				if err := p.cfg.Upstream.DailyCheckin(a); err != nil {
+					if upstream.IsAlreadyCheckin(err) {
+						p.cfg.Pool.NoteCheckinDone(uid)
+						log.Printf("panel: import global checkin uid=%s 今日已签到（幂等）", uid)
+					} else {
+						log.Printf("panel: import global checkin uid=%s: %v", uid, err)
+					}
+				} else {
+					p.cfg.Pool.NoteCheckinDone(uid)
+					log.Printf("panel: import global checkin uid=%s 完成", uid)
+				}
 			}
 		} else {
 			if err := p.cfg.Upstream.DailyCheckin(a); err != nil {

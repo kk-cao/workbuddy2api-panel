@@ -41,7 +41,14 @@ const (
 	billingSummaryPath = "/billing/meter/get-user-resource-summary"
 	billingPaidPath    = "/billing/meter/get-user-resource-paid-packages"
 	billingFreePath    = "/billing/meter/get-user-resource-free-packages"
+	// CheckinBonusPackageCodeGlobal 国际版签到奖励积分包码（Buddy AI Check-in Bonus Credits，免费/一次性包）。
+	CheckinBonusPackageCodeGlobal = "TCACA_code_053_E7ena9i4Ov"
 )
+
+// globalFreePackageCodes 已知的国际版免费/一次性积分包码表。
+var globalFreePackageCodes = map[string]bool{
+	CheckinBonusPackageCodeGlobal: true,
+}
 
 // flexFloat 解析「可能是 JSON 数字也可能是字符串」的容量字段；脏值按 0 兜底。
 type flexFloat float64
@@ -86,6 +93,7 @@ type packageDetail struct {
 	CapacityRemainPrecise        flexFloat `json:"CapacityRemainPrecise"`
 	CycleCapacitySizePrecise     flexFloat `json:"CycleCapacitySizePrecise"`
 	CycleCapacityRemainPrecise   flexFloat `json:"CycleCapacityRemainPrecise"`
+	CapacityUnit                 string    `json:"CapacityUnit"`
 }
 
 type summaryReply struct {
@@ -127,6 +135,9 @@ func (c *Client) globalUserResource(a *auth.Auth, soon time.Duration) (remain, t
 	now := time.Now()
 	remainByCode := make(map[string]int64, len(sum.Packages))
 	for _, p := range sum.Packages {
+		if !isCreditUnit(p.CapacityUnit) {
+			continue
+		}
 		r := int64(p.CycleRemainCapacity)
 		s := int64(p.CycleTotalCapacity)
 		if r < 0 {
@@ -144,6 +155,9 @@ func (c *Client) globalUserResource(a *auth.Auth, soon time.Duration) (remain, t
 
 	codes := make([]string, 0, len(sum.Packages))
 	for _, p := range sum.Packages {
+		if !isCreditUnit(p.CapacityUnit) {
+			continue
+		}
 		if p.PackageCode != "" {
 			codes = append(codes, p.PackageCode)
 		}
@@ -179,7 +193,7 @@ func (c *Client) globalUserResource(a *auth.Auth, soon time.Duration) (remain, t
 	}
 	if cycleFallback > 0 && estimatedExpiryWarnDue(a.UID, now) {
 		log.Printf("WARN: [billing] %d 个积分类的到期日只能按计量周期（CycleEndTime）推算，非真实扣费截止（acct=%s）",
-			cycleFallback, logfmt.Label(a.UID, a.Nickname))
+			cycleFallback, logfmt.Label(a.UID, nicknameOf(a)))
 	}
 
 	futurePerCode := make(map[string]int, len(merged))
@@ -232,12 +246,23 @@ func (c *Client) globalUserResource(a *auth.Auth, soon time.Duration) (remain, t
 
 func (c *Client) globalPackageDetails(a *auth.Auth, codes []string) []packageDetail {
 	day := time.Now().In(softRateResetLoc).Format("2006-01-02")
+	var paidCodes, freeCodes []string
+	for _, code := range codes {
+		if globalFreePackageCodes[code] {
+			freeCodes = append(freeCodes, code)
+		} else {
+			paidCodes = append(paidCodes, code)
+		}
+	}
 	paidBody := map[string]any{
 		"PageNumber":    1,
 		"PageSize":      200,
 		"PackageCodes":  codes,
 		"Status":        []int{0, 3},
 		"NeedRenewInfo": true,
+	}
+	if len(paidCodes) > 0 && len(freeCodes) > 0 {
+		paidBody["PackageCodes"] = paidCodes
 	}
 	freeBody := map[string]any{
 		"PageNumber":           1,
@@ -263,7 +288,12 @@ func (c *Client) globalPackageDetails(a *auth.Auth, codes []string) []packageDet
 		if json.Unmarshal(raw, &rep) != nil {
 			continue
 		}
-		out = append(out, rep.Accounts...)
+		for _, d := range rep.Accounts {
+			if !isCreditUnit(d.CapacityUnit) {
+				continue
+			}
+			out = append(out, d)
+		}
 	}
 	return out
 }

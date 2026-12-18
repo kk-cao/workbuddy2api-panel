@@ -213,7 +213,10 @@ func TestClientUA(t *testing.T) {
 	if ClientUA != "CLI/"+ClientVersion+" CodeBuddy/"+ClientVersion {
 		t.Errorf("ClientUA=%q mismatch", ClientUA)
 	}
-	if ClientVersionWorkBuddyGL != "5.12.3" || ClientVersionBuiltinCLIGL != "2.181.0" {
+	if ClientVersionWorkBuddyCN != "5.13.2" || ClientVersionBuiltinCLICN != "2.185.0" {
+		t.Errorf("CN versions mismatch: %s / %s", ClientVersionWorkBuddyCN, ClientVersionBuiltinCLICN)
+	}
+	if ClientVersionWorkBuddyGL != "5.12.5" || ClientVersionBuiltinCLIGL != "2.181.0" {
 		t.Errorf("GL versions mismatch: %s / %s", ClientVersionWorkBuddyGL, ClientVersionBuiltinCLIGL)
 	}
 }
@@ -267,6 +270,21 @@ func TestLoginEndpointHeaderVariants(t *testing.T) {
 	}
 	if got := s.HeadersForState("")["X-Device-Token"]; got != "" {
 		t.Errorf("无设备 token 时不应发 X-Device-Token，实际 %q", got)
+	}
+	uuidV4 := regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
+	if !uuidV4.MatchString(st["X-Device-Id"]) || st["X-Device-Id"] != st["X-Channel-Device-Id"] {
+		t.Errorf("CN auth/state 设备 UUID 无效或不一致: id=%q ch=%q", st["X-Device-Id"], st["X-Channel-Device-Id"])
+	}
+	if st["X-Device-Name"] != "Windows%20PC" || st["X-Client-Platform"] != "windows" {
+		t.Errorf("CN auth/state 设备名/平台不匹配: name=%q plat=%q", st["X-Device-Name"], st["X-Client-Platform"])
+	}
+	st2 := s.HeadersForState("v3:abc")
+	if st2["X-Device-Id"] != st["X-Device-Id"] {
+		t.Errorf("相同 seed 应确定性派生相同设备 UUID: %q vs %q", st["X-Device-Id"], st2["X-Device-Id"])
+	}
+	glSt := For(SiteWorkBuddy).HeadersForState("v3:abc")
+	if glSt["X-Device-Id"] != "" || glSt["X-Channel-Device-Id"] != "" || glSt["X-Device-Name"] != "" {
+		t.Errorf("Global auth/state 不应注入 CN 设备头: %v", glSt)
 	}
 
 	tk := s.HeadersForToken()

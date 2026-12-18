@@ -57,6 +57,11 @@ func main() {
 		}
 		a.FilePath = f
 		r.uid, r.nick = a.UID, a.Nickname
+		if a.IsEnterprise() {
+			r.status, r.detail = "SKIP", "enterprise account"
+			rows = append(rows, r)
+			continue
+		}
 
 		// refresh 过期 token
 		if a.NeedsRefresh(2 * 3600) {
@@ -84,7 +89,7 @@ func main() {
 			okN++
 		default:
 			// DailyCheckin 已签到返回 code!=0 错误
-			if isAlready(err.Error()) {
+			if upstream.IsAlreadyCheckin(err) {
 				r.status = "ALREADY"
 				r.detail = short(err.Error())
 				alreadyN++
@@ -113,15 +118,6 @@ func main() {
 			trunc(r.uid, 36), trunc(r.nick, 11), r.status, remain, r.detail)
 	}
 	fmt.Printf("\ntotal=%d ok=%d already=%d fail=%d\n", len(rows), okN, alreadyN, failN)
-}
-
-// 已签判定：code 非 0 且含 "已签到"/"already"/"checkin" 等字样
-func isAlready(msg string) bool {
-	s := strings.ToLower(msg)
-	return strings.Contains(s, "已签到") ||
-		strings.Contains(s, "already") ||
-		strings.Contains(s, "checkin") ||
-		strings.Contains(s, "code=400")
 }
 
 func trunc(s string, n int) string {

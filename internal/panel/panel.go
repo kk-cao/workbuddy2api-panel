@@ -999,11 +999,20 @@ func (p *Panel) usageSave(w http.ResponseWriter, r *http.Request) {
 // 逐个账号向上游查（并发有上限，避免瞬时打满上游限流），失败只在对应账号上
 // 标 error，不影响其它账号——一个号 token 失效不该让整页空白。
 func (p *Panel) packages(w http.ResponseWriter, r *http.Request) {
-	accts := p.cfg.Pool.List()
+	// 跳过已禁用账号（不打上游）；暂停选号仅退出路由、仍照常统计。
+	raw := p.cfg.Pool.List()
+	accts := make([]pool.Status, 0, len(raw))
+	for _, s := range raw {
+		if s.Disabled {
+			continue
+		}
+		accts = append(accts, s)
+	}
 	type row struct {
 		UID      string                   `json:"uid"`
 		Nickname string                   `json:"nickname"`
 		Realm    string                   `json:"realm"`
+		Paused   bool                     `json:"paused"`
 		Remain   int64                    `json:"remain"`
 		Size     int64                    `json:"size"`
 		Packages []upstream.CreditPackage `json:"packages"`
@@ -1020,7 +1029,7 @@ func (p *Panel) packages(w http.ResponseWriter, r *http.Request) {
 			sem <- struct{}{}
 			defer func() { <-sem }()
 
-			it := row{UID: s.UID, Nickname: s.Nickname, Realm: s.Realm}
+			it := row{UID: s.UID, Nickname: s.Nickname, Realm: s.Realm, Paused: s.Paused}
 			a := p.cfg.Pool.AuthByUID(s.UID)
 			if a == nil {
 				it.Error = "account not loaded"

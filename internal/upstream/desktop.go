@@ -40,13 +40,13 @@ import (
 const (
 	desktopReportPath    = "/v2/report"
 	desktopAppearanceSet = "/v2/user-asset/appearance/set"
-	// desktopUA 实测桌面客户端 UA（CN 5.12.3 内嵌 CLI 2.181.0）。
-	desktopUA = "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0"
+	// desktopUA 实测桌面客户端 UA（CN 5.13.2 内嵌 CLI 2.185.0）。
+	desktopUA = "WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0"
 
-	desktopCommitCN        = "ecf7b820832c1ea9d8139651012fe64f67514636"
-	desktopReleaseDateCN   = int64(1796233767233)
-	desktopCommitGlobal    = "0c00400aa0ad242b3dee2db21d6260361b230804"
-	desktopReleaseDateIntl = int64(1796361597057)
+	desktopCommitCN        = "396a5079cb16c7d9d49ab5d5883f41eebff8c92c"
+	desktopReleaseDateCN   = int64(1797426483995)
+	desktopCommitGlobal    = "fa32a818e8923b79bf4e17240ef9391f9ed128cb"
+	desktopReleaseDateIntl = int64(1797266420316)
 )
 
 // desktopBase 桌面端 /v2/report 与 user-asset 走 chatBase。

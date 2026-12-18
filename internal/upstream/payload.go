@@ -15,14 +15,107 @@ import (
 
 var reuEscape = regexp.MustCompile(`\\u\{([0-9a-fA-F]{1,6})\}|\\u([0-9a-fA-F]{4})`)
 
-// re2Pattern 把 JS 正则里 RE2 不认的 \uXXXX / \u{XXXX} 译成 \x{...} 并验证能否编译。
+// PrepareOptions PrepareBodyWithRedact 的可选改写参数。
+type PrepareOptions struct {
+	Sanitize       bool
+	Efforts        map[string][]string
+	DefaultEfforts map[string]string
+	MaxOut         map[string]int64
+}
+
+// isZeroHexBraced 检查 rest 是否以 "{0+}" 开头（至少一个 '0' 紧跟 '}'）。
+func isZeroHexBraced(rest string) bool {
+	if len(rest) < 3 || rest[0] != '{' {
+		return false
+	}
+	k := 1
+	for k < len(rest) && rest[k] == '0' {
+		k++
+	}
+	return k > 1 && k < len(rest) && rest[k] == '}'
+}
+
+// hasNULPatternEscape 按反斜杠奇偶统一检测 pattern 是否含 NUL 码位：
+// 裸 \x00、\0、\000（及 \00）、\x00、\x{0+}、\u0000、\u{0+}。偶数个前导反斜杠视为字面 '\'。
+func hasNULPatternEscape(p string) bool {
+	for i := 0; i < len(p); {
+		if p[i] == 0 {
+			return true
+		}
+		if p[i] != '\\' {
+			i++
+			continue
+		}
+		j := i
+		for j < len(p) && p[j] == '\\' {
+			j++
+		}
+		if (j-i)%2 == 1 && j < len(p) {
+			rest := p[j:]
+			if rest[0] == '0' {
+				k := 1
+				for k < len(rest) && k < 3 && rest[k] == '0' {
+					k++
+				}
+				if k == len(rest) || rest[k] < '0' || rest[k] > '9' {
+					return true
+				}
+			}
+			if len(rest) >= 3 && (rest[0] == 'x' || rest[0] == 'X') && rest[1] == '0' && rest[2] == '0' {
+				return true
+			}
+			if len(rest) >= 5 && (rest[0] == 'u' || rest[0] == 'U') && rest[1] == '0' && rest[2] == '0' && rest[3] == '0' && rest[4] == '0' {
+				return true
+			}
+			if (rest[0] == 'x' || rest[0] == 'X' || rest[0] == 'u' || rest[0] == 'U') && isZeroHexBraced(rest[1:]) {
+				return true
+			}
+		}
+		i = j
+	}
+	return false
+}
+
+// rewriteUnicodeEscapesOdd 仅将奇数个反斜杠引导的 \uXXXX / \u{XXXX} 译成 \x{...}，
+// 偶数个反斜杠（如 \\u0000）视为字面量原样保留。
+func rewriteUnicodeEscapesOdd(p string) string {
+	var b strings.Builder
+	b.Grow(len(p))
+	for i := 0; i < len(p); {
+		if p[i] != '\\' {
+			b.WriteByte(p[i])
+			i++
+			continue
+		}
+		j := i
+		for j < len(p) && p[j] == '\\' {
+			j++
+		}
+		bsCount := j - i
+		if bsCount%2 == 1 && j < len(p) && p[j] == 'u' {
+			if m := reuEscape.FindStringSubmatchIndex(p[j-1:]); m != nil && m[0] == 0 {
+				b.WriteString(p[i : j-1])
+				raw := p[j-1 : j-1+m[1]]
+				b.WriteString(`\x{` + strings.Trim(raw[2:], "{}") + `}`)
+				i = j - 1 + m[1]
+				continue
+			}
+		}
+		b.WriteString(p[i:j])
+		i = j
+	}
+	return b.String()
+}
+
+// re2Pattern 把 JS 正则里 RE2 不认的 \uXXXX / \u{XXXX}（尊重反斜杠奇偶）译成 \x{...} 并验证能否编译；含 NUL 码位直接丢弃。
 func re2Pattern(p string) (string, bool) {
+	if hasNULPatternEscape(p) {
+		return "", false
+	}
 	if !strings.Contains(p, `\u`) {
 		return p, true
 	}
-	q := reuEscape.ReplaceAllStringFunc(p, func(m string) string {
-		return `\x{` + strings.Trim(m[2:], "{}") + `}`
-	})
+	q := rewriteUnicodeEscapesOdd(p)
 	if _, err := regexp.Compile(q); err != nil {
 		return "", false
 	}
@@ -63,17 +156,31 @@ func PrepareBodyOptWithEffortsAndDefault(src []byte, sanitize bool, efforts map[
 
 // PrepareBodyOptWithEffortsDefaultAndCaps 在 …AndDefault 之上按目录声明 maxOutputTokens 补默认 max_tokens。
 func PrepareBodyOptWithEffortsDefaultAndCaps(src []byte, sanitize bool, efforts map[string][]string, defaultEfforts map[string]string, maxOut map[string]int64) []byte {
-	if len(src) == 0 {
+	out, _, err := PrepareBodyWithRedact(src, PrepareOptions{
+		Sanitize:       sanitize,
+		Efforts:        efforts,
+		DefaultEfforts: defaultEfforts,
+		MaxOut:         maxOut,
+	})
+	if err != nil {
 		return src
+	}
+	return out
+}
+
+// PrepareBodyWithRedact 执行出站请求体改写并返回本次请求独立的 RedactScope（未启用或未脱敏时为 nil）。
+func PrepareBodyWithRedact(src []byte, opts PrepareOptions) ([]byte, *RedactScope, error) {
+	if len(src) == 0 {
+		return src, nil, nil
 	}
 	var obj map[string]any
 	if err := json.Unmarshal(src, &obj); err != nil {
-		return src
+		return src, nil, err
 	}
 	obj["stream"] = true
 	translateMaxCompletionTokens(obj)
 	clampGPTMinMaxTokens(obj)
-	injectCatalogMaxTokens(obj, maxOut)
+	injectCatalogMaxTokens(obj, opts.MaxOut)
 	if _, has := obj["stream_options"]; !has {
 		obj["stream_options"] = map[string]any{"include_usage": true}
 	}
@@ -91,11 +198,11 @@ func PrepareBodyOptWithEffortsDefaultAndCaps(src []byte, sanitize bool, efforts 
 		obj["messages"] = msgs
 	}
 	modelName, _ := obj["model"].(string)
-	injectThinking(obj, lookupDefaultEffort(defaultEfforts, modelName))
-	normalizeReasoningEffort(obj, efforts)
+	injectThinking(obj, lookupDefaultEffort(opts.DefaultEfforts, modelName))
+	normalizeReasoningEffort(obj, opts.Efforts)
 	backfillReasoningContent(obj)
 	mirrorUpstreamReasoning(obj)
-	if sanitize {
+	if opts.Sanitize {
 		if msgs, ok := obj["messages"].([]any); ok {
 			sanitizeMessages(msgs)
 		}
@@ -105,11 +212,12 @@ func PrepareBodyOptWithEffortsDefaultAndCaps(src []byte, sanitize bool, efforts 
 		guardEmptyTextParts(msgs)
 	}
 	FixKimiCallOnlyTurns(obj)
+	scope := maskOutboundMessages(obj)
 	out, err := json.Marshal(obj)
 	if err != nil {
-		return src
+		return src, nil, err
 	}
-	return out
+	return out, scope, nil
 }
 
 // translateMaxCompletionTokens 把 OpenAI 别名 max_completion_tokens 翻译为上游

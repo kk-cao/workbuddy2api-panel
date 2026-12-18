@@ -54,6 +54,7 @@ type chatStat struct {
 	status           int
 	requestID        string
 	outcome          string
+	finishReason     string
 	attempts         int
 	credit           float64
 	hasCredit        bool
@@ -504,6 +505,7 @@ func (t *requestTrace) event(status int) reqlog.Event {
 		// chat 路径以 stat 的模型为准（覆盖 trace.model）。
 		e.Model = s.model
 		e.Outcome = s.outcome
+		e.FinishReason = s.finishReason
 		e.TTFBMs = s.ttfb.Milliseconds()
 		e.Attempts = s.attempts
 		e.PromptTokens = s.promptTokens

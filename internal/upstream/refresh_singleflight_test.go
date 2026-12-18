@@ -20,6 +20,9 @@ import (
 func TestRefreshTokenSingleFlightPerAccount(t *testing.T) {
 	var hits, inFlight, maxInFlight int32
 	c := testClient(func(r *http.Request) (*http.Response, error) {
+		if strings.HasSuffix(r.URL.Path, "/console/account") {
+			return jsonResp(200, `{"code":0,"data":{"uid":"uid-a","nickname":"n"}}`), nil
+		}
 		atomic.AddInt32(&hits, 1)
 		n := atomic.AddInt32(&inFlight, 1)
 		for {
@@ -113,6 +116,9 @@ func TestRefreshAdoptsNewerDiskTokenAfterSessionDead(t *testing.T) {
 	var mu sync.Mutex
 	var seen []string
 	c := testClient(func(r *http.Request) (*http.Response, error) {
+		if strings.HasSuffix(r.URL.Path, "/console/account") {
+			return jsonResp(200, `{"code":0,"data":{"uid":"uid-a","nickname":"n"}}`), nil
+		}
 		rt := r.Header.Get("X-Refresh-Token")
 		mu.Lock()
 		seen = append(seen, rt)

@@ -32,7 +32,7 @@ func GatewayHint(kind ErrKind, msg string, ctx HintContext) string {
 	// 11133 model_param_invalid 家族（图片回归实测：不支持图片的模型传图，或任意
 	// 参数被模型供应商拒绝）。只有请求确实带图、且目录能对该模型做出「不支持图片」
 	// 的判定时才给「换模型」指向，否则退中性参数形态（可能是任意参数问题，不点名图片）。
-	if isModelParamInvalid(msg) {
+	if IsModelParamInvalid(msg) {
 		if ctx.HasImage && ctx.ModelInCatalog && !ctx.ModelSupportsImages {
 			return "model " + ctx.Model + " does not support images; pick one with supports_images=true from /v1/models"
 		}
@@ -58,6 +58,9 @@ func GatewayHint(kind ErrKind, msg string, ctx HintContext) string {
 		// （等待窗口过去再试，换号/立刻重试无意义）。
 		return "upstream WAF blocked the gateway; retry after the block window"
 	case ErrSoftRate:
+		if IsModelPoolLimit(msg) {
+			return "model pool usage limit reached (14024); retry after reset or switch model"
+		}
 		return "rate limited by upstream; retry after reset"
 	case ErrAccountFault:
 		return "account-level fault at upstream (auth/quota state); the gateway will rotate or disable this account"
@@ -141,10 +144,9 @@ func FrameKind(payload string) ErrKind {
 	return Classify(http.StatusBadRequest, f.Error.Message)
 }
 
-// isModelParamInvalid 上游 11133 body 判定（code 11133 / extError.code=
-// model_param_invalid / msg 文案家族）。子串口径：hint 是补充说明非权威分类，
-// 宁宽勿漏。
-func isModelParamInvalid(body string) bool {
+// IsModelParamInvalid 上游 11133 body 判定（code 11133 / extError.code=
+// model_param_invalid / msg 文案家族）。子串口径：宁宽勿漏。
+func IsModelParamInvalid(body string) bool {
 	lower := strings.ToLower(body)
 	return codeMarker(lower, "11133") ||
 		strings.Contains(lower, "model_param_invalid") ||

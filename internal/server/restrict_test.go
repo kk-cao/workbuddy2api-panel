@@ -110,24 +110,31 @@ func TestRestriction11140StreamErrorFrameDisablesAccountAndFeedsGate(t *testing.
 }
 
 func TestRequestLevelErrorsFailFastWithoutRotationOrPenalty(t *testing.T) {
+	oldWait := paramInvalidRetryWait
+	paramInvalidRetryWait = 0
+	t.Cleanup(func() { paramInvalidRetryWait = oldWait })
+
 	cases := []struct {
-		name string
-		body string
-		code string
+		name      string
+		body      string
+		code      string
+		wantCalls int
 	}{
-		{"11128 channel refused", `{"code":"11-128","msg":"request illegal"}`, "channel_refused"},
-		{"11129 bad tool schema", `{"code":11129,"msg":"invalid_function_call_parameters"}`, "bad_params"},
-		{"11152 bad params", `{"code":11152,"msg":"invalid request"}`, "bad_params"},
-		{"11151 empty content", `{"code":11151,"msg":"a message has empty content"}`, "empty_content"},
-		{"11148 tool mismatch", `{"code":11148,"msg":"tool calls and tool results do not match"}`, "tool_mismatch"},
-		{"11133 model param invalid", `{"code":11133,"msg":"model_param_invalid"}`, "model_param_invalid"},
+		{"11128 channel refused", `{"code":"11-128","msg":"request illegal"}`, "channel_refused", 1},
+		{"11129 bad tool schema", `{"code":11129,"msg":"invalid_function_call_parameters"}`, "bad_params", 1},
+		{"11152 bad params", `{"code":11152,"msg":"invalid request"}`, "bad_params", 1},
+		{"11151 empty content", `{"code":11151,"msg":"a message has empty content"}`, "empty_content", 1},
+		{"11148 tool mismatch", `{"code":11148,"msg":"tool calls and tool results do not match"}`, "tool_mismatch", 1},
+		{"11133 model param invalid", `{"code":11133,"msg":"model_param_invalid"}`, "model_param_invalid", 2},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			calls := 0
+			seenAuthz := map[string]int{}
 			up := newFakeUpstream(t, func(authz string) (int, string, bool) {
 				calls++
+				seenAuthz[authz]++
 				return 400, tc.body, false
 			})
 			p := testPoolWith(
@@ -145,8 +152,11 @@ func TestRequestLevelErrorsFailFastWithoutRotationOrPenalty(t *testing.T) {
 			if !strings.Contains(rec.Body.String(), tc.code) {
 				t.Errorf("body=%s want code %q", rec.Body, tc.code)
 			}
-			if calls != 1 {
-				t.Errorf("calls=%d want 1 (must fail-fast without rotating to u2)", calls)
+			if calls != tc.wantCalls {
+				t.Errorf("calls=%d want %d (must not rotate to u2)", calls, tc.wantCalls)
+			}
+			if len(seenAuthz) != 1 {
+				t.Errorf("seenAuthz=%v want single pinned account without rotation", seenAuthz)
 			}
 			for _, uid := range []string{"u1", "u2"} {
 				st, _ := p.Status(uid)

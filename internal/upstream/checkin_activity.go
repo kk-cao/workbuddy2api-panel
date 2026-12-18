@@ -19,10 +19,19 @@ type CheckinActivity struct {
 	TodayCheckedIn  bool   `json:"today_checked_in"`
 	StreakDays      int64  `json:"streak_days"`
 	DailyCredit     int64  `json:"daily_credit"`
+	BonusCredit     int64  `json:"bonus_credit,omitempty"`
 	TodayCredit     int64  `json:"today_credit"`
 	WeekCheckinDays int64  `json:"week_checkin_days"`
 	TotalCredits    int64  `json:"total_credits"`
 	EndTime         string `json:"end_time"`
+}
+
+// EffectiveCredit 返回当日签到应得积分，优先 TodayCredit，缺失时回落 DailyCredit + BonusCredit。
+func (s CheckinActivity) EffectiveCredit() int64 {
+	if s.TodayCredit > 0 {
+		return s.TodayCredit
+	}
+	return s.DailyCredit + s.BonusCredit
 }
 
 func (c *Client) checkinActivityPaths(a *auth.Auth) []string {
@@ -38,9 +47,31 @@ func (c *Client) GetCheckinActivityStatus(a *auth.Auth) (CheckinActivity, error)
 	if err != nil {
 		return CheckinActivity{}, err
 	}
-	var st CheckinActivity
-	if err := json.Unmarshal(data, &st); err != nil {
+	var raw struct {
+		Active          *bool  `json:"active"`
+		TodayCheckedIn  bool   `json:"today_checked_in"`
+		StreakDays      int64  `json:"streak_days"`
+		DailyCredit     int64  `json:"daily_credit"`
+		BonusCredit     int64  `json:"bonus_credit"`
+		TodayCredit     int64  `json:"today_credit"`
+		WeekCheckinDays int64  `json:"week_checkin_days"`
+		TotalCredits    int64  `json:"total_credits"`
+		EndTime         string `json:"end_time"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
 		return CheckinActivity{}, err
 	}
-	return st, nil
+	// Active 兼容缺省：仅当上游明确返回 active=false 时判定为未开启。
+	active := raw.Active == nil || *raw.Active
+	return CheckinActivity{
+		Active:          active,
+		TodayCheckedIn:  raw.TodayCheckedIn,
+		StreakDays:      raw.StreakDays,
+		DailyCredit:     raw.DailyCredit,
+		BonusCredit:     raw.BonusCredit,
+		TodayCredit:     raw.TodayCredit,
+		WeekCheckinDays: raw.WeekCheckinDays,
+		TotalCredits:    raw.TotalCredits,
+		EndTime:         raw.EndTime,
+	}, nil
 }

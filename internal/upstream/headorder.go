@@ -25,6 +25,7 @@ var officialHeadOrder = map[string][]string{
 		"X-IDE-Version",
 		"X-Agent-Intent",
 		"X-Agent-Runtime",
+		"X-Agent-Core",
 		"X-Client-Version",
 		"X-Client-Platform",
 		"X-Client-Product",
@@ -90,6 +91,7 @@ var officialHeadOrder = map[string][]string{
 	},
 	"/v3/config": {
 		"Accept",
+		"X-Requested-With",
 		"Connection",
 		"X-Client-Version",
 		"X-Client-Platform",

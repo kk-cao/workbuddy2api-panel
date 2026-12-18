@@ -10,9 +10,11 @@
 package upstream
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"time"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
 )
@@ -20,7 +22,17 @@ import (
 // FetchAccountProfile 拉取账号资料并返回最新昵称。uid 与凭证不一致时报错
 // （防串号）；业务/网络错误原样返回，调用方静默跳过即可。
 func (c *Client) FetchAccountProfile(a *auth.Auth) (string, error) {
-	req, err := http.NewRequest(http.MethodGet, c.webBase(a)+"/console/account", nil)
+	return c.fetchAccountProfileWithTimeout(a, 0)
+}
+
+func (c *Client) fetchAccountProfileWithTimeout(a *auth.Auth, timeout time.Duration) (string, error) {
+	ctx := context.Background()
+	var cancel context.CancelFunc
+	if timeout > 0 {
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.webBase(a)+"/console/account", nil)
 	if err != nil {
 		return "", err
 	}

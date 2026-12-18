@@ -76,34 +76,39 @@ func (h *Handler) runSearch(ctx context.Context, query string, maxResults int, m
 		}
 		// token 临近过期先刷新：搜索与 chat 共用同一 accessToken，把过期 token
 		// 打到搜索端点会换回 401，被 applyErrorPolicy 当账号故障处置、误伤健康号。
-		if acct.NeedsRefresh(h.cfg.RefreshSkew) {
-			if rerr := h.cfg.Upstream.RefreshToken(acct); rerr != nil {
-				var ue *upstream.Error
-				usable := upstream.SessionDeadButUsable(acct)
-				if st, ok := h.cfg.Pool.Status(acct.UID); ok && st.SessionDeadFails > 0 {
-					usable = false
-				}
-				if errors.As(rerr, &ue) && ue.Kind == upstream.ErrSessionDead && usable {
-					h.cfg.Pool.MarkRenewDead(acct.UID)
+		credGen := h.cfg.Pool.CredGen(acct.UID)
+		if didRefresh, rerr := h.cfg.Upstream.RefreshTokenIfNeeded(acct, h.cfg.RefreshSkew); rerr != nil {
+			var ue *upstream.Error
+			usable := upstream.SessionDeadButUsable(acct)
+			if st, ok := h.cfg.Pool.Status(acct.UID); ok && st.SessionDeadFails > 0 {
+				usable = false
+			}
+			if errors.As(rerr, &ue) && ue.Kind == upstream.ErrSessionDead && usable {
+				if h.cfg.Pool.MarkRenewDeadForGen(acct.UID, credGen, upstream.RefreshDeadKind(rerr)) {
 					log.Printf("INFO: [server] search 账号 %s refresh token 已失效但 access token 仍有效，用现有 token 继续",
 						logfmt.Label(acct.UID, acct.Nickname))
-				} else {
-					h.cfg.Pool.Release(acct.UID)
-					lastErr = rerr
-					if errors.As(rerr, &ue) {
-						lastStatus, lastKind = ue.Status, ue.Kind
-						h.applyErrorPolicy(acct.UID, ue.Kind, ue.Msg, "", ue)
-					} else {
-						h.cfg.Pool.NoteFailures(acct.UID)
-						lastStatus = http.StatusServiceUnavailable
-					}
-					if !rotateBackoff(i, ctx) {
-						break
-					}
-					continue
 				}
 			} else {
-				h.cfg.Pool.ClearSessionDead(acct.UID)
+				h.cfg.Pool.Release(acct.UID)
+				lastErr = rerr
+				if errors.As(rerr, &ue) {
+					lastStatus, lastKind = ue.Status, ue.Kind
+					if ue.Kind == upstream.ErrSessionDead {
+						h.cfg.Pool.DisableForGen(acct.UID, credGen, "refresh session dead")
+					} else {
+						h.applyErrorPolicy(acct.UID, ue.Kind, ue.Msg, "", ue)
+					}
+				} else {
+					h.cfg.Pool.NoteFailures(acct.UID)
+					lastStatus = http.StatusServiceUnavailable
+				}
+				if !rotateBackoff(i, ctx) {
+					break
+				}
+				continue
+			}
+		} else if didRefresh {
+			if h.cfg.Pool.ClearSessionDeadForGen(acct.UID, credGen) && !h.cfg.Upstream.HasSavedRefresh(acct) {
 				if serr := acct.SaveAtomic(); serr != nil {
 					// 刷新成功但落盘失败：下次启动会拿旧 token，必须暴露。
 					log.Printf("ERR: [server] search refresh acct=%s: save auth failed: %v",

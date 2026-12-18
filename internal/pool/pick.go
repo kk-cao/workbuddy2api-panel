@@ -286,10 +286,19 @@ func (p *Pool) floorBlockedForModel(e *entry, model string, now time.Time) bool 
 	return p.floorBlockedForRealmModel(e, model, "", now)
 }
 
-// floorBlockedForRealmModel 同上，但带 realm 上下文（倍率按 (realm, 模型) 分桶，
-// 同名模型在 CN / global 两域倍率可不同）。realm 为空时按倍率表的空域键查。
+// floorBlockedForRealmModel 非粘性选号积分保底判定（硬线与软线取较大者）。
 func (p *Pool) floorBlockedForRealmModel(e *entry, model, realm string, now time.Time) bool {
-	if p.creditFloor <= 0 || model == "" || e.credits >= p.creditFloor {
+	return p.floorBlockedFor(e, model, realm, now, false)
+}
+
+// floorBlockedFor 统一积分保底拦截判定：sticky=true 仅受硬线 creditFloor 约束，
+// sticky=false 在 creditFloorSoft > creditFloor 时受软线约束。
+func (p *Pool) floorBlockedFor(e *entry, model, realm string, now time.Time, sticky bool) bool {
+	threshold := p.creditFloor
+	if !sticky && p.creditFloorSoft > threshold {
+		threshold = p.creditFloorSoft
+	}
+	if threshold <= 0 || model == "" || e.credits >= threshold {
 		return false
 	}
 	// 1) 本地实测台账：最权威（真实扣费证据）。

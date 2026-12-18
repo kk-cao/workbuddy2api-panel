@@ -73,12 +73,22 @@ type accountResult struct {
 }
 
 type resourcePackage struct {
-	CapacityRemain      int64 `json:"CapacityRemain"`
-	CapacityUsed        int64 `json:"CapacityUsed"`
-	CapacitySize        int64 `json:"CapacitySize"`
-	CycleCapacityRemain int64 `json:"CycleCapacityRemain"`
-	CycleCapacityUsed   int64 `json:"CycleCapacityUsed"`
-	CycleCapacitySize   int64 `json:"CycleCapacitySize"`
+	CapacityRemain      int64  `json:"CapacityRemain"`
+	CapacityUsed        int64  `json:"CapacityUsed"`
+	CapacitySize        int64  `json:"CapacitySize"`
+	CycleCapacityRemain int64  `json:"CycleCapacityRemain"`
+	CycleCapacityUsed   int64  `json:"CycleCapacityUsed"`
+	CycleCapacitySize   int64  `json:"CycleCapacitySize"`
+	CapacityUnit        string `json:"CapacityUnit"`
+}
+
+func isCreditUnit(unit string) bool {
+	switch strings.ToLower(strings.TrimSpace(unit)) {
+	case "", "credits", "credit":
+		return true
+	default:
+		return false
+	}
 }
 
 // packageRemainUsed 与 billing.go:203-258 一致
@@ -170,25 +180,37 @@ func fetchUserResource(af *authFile) (remain, used, size int64, packs int, err e
 	if env.Code != 0 {
 		return 0, 0, 0, 0, fmt.Errorf("code=%d %s", env.Code, env.Msg)
 	}
-	for _, a := range env.Data.Response.Data.Accounts {
+	remain, used, size, packs = aggregateResourceAccounts(env.Data.Response.Data.TotalDosage, env.Data.Response.Data.Accounts)
+	return remain, used, size, packs, nil
+}
+
+func aggregateResourceAccounts(totalDosage int64, accounts []resourcePackage) (remain, used, size int64, packs int) {
+	filteredNonCredit := false
+	for _, a := range accounts {
+		if !isCreditUnit(a.CapacityUnit) {
+			filteredNonCredit = true
+			continue
+		}
 		r, u, s := packageRemainUsed(a)
 		remain += r
 		used += u
 		size += s
+		packs++
 	}
-	packs = len(env.Data.Response.Data.Accounts)
 	if size > 0 {
 		if derived := size - remain; derived > used {
 			used = derived
 		}
 	}
-	if dosage := env.Data.Response.Data.TotalDosage; dosage > size {
-		size = dosage
-		if derived := size - remain; derived > used {
-			used = derived
+	if packs > 0 && !filteredNonCredit {
+		if totalDosage > size {
+			size = totalDosage
+			if derived := size - remain; derived > used {
+				used = derived
+			}
 		}
 	}
-	return remain, used, size, packs, nil
+	return remain, used, size, packs
 }
 
 func main() {

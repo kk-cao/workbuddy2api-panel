@@ -898,3 +898,41 @@ func TestScheduleJitterSpreadDefaultsAndBounds(t *testing.T) {
 		}
 	}
 }
+
+func TestCreditFloorSoftAndRedactConfig(t *testing.T) {
+	c := Default()
+	if err := c.normalize(); err != nil {
+		t.Fatal(err)
+	}
+	if c.Pool.CreditFloorSoft != 0 || c.Features.RedactEnabled || len(c.Features.RedactWords) != 0 || len(c.Features.RedactAllow) != 0 {
+		t.Fatalf("unexpected defaults: floor_soft=%d features=%+v", c.Pool.CreditFloorSoft, c.Features)
+	}
+
+	parsed, err := ParseConfig([]byte(`{"pool":{"credit_floor_soft":250},"features":{"redact_enabled":true,"redact_words":["  foo ","","bar  "],"redact_allow":["   ","keep "]}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parsed.Pool.CreditFloorSoft != 250 {
+		t.Fatalf("credit_floor_soft=%d want 250", parsed.Pool.CreditFloorSoft)
+	}
+	if !parsed.Features.RedactEnabled {
+		t.Fatal("redact_enabled=false want true")
+	}
+	if len(parsed.Features.RedactWords) != 2 || parsed.Features.RedactWords[0] != "foo" || parsed.Features.RedactWords[1] != "bar" {
+		t.Fatalf("redact_words=%v want [foo bar]", parsed.Features.RedactWords)
+	}
+	if len(parsed.Features.RedactAllow) != 1 || parsed.Features.RedactAllow[0] != "keep" {
+		t.Fatalf("redact_allow=%v want [keep]", parsed.Features.RedactAllow)
+	}
+
+	clamped, err := ParseConfig([]byte(`{"pool":{"credit_floor_soft":-9},"features":{"redact_words":["  ",""]}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if clamped.Pool.CreditFloorSoft != 0 {
+		t.Fatalf("negative credit_floor_soft=%d want 0", clamped.Pool.CreditFloorSoft)
+	}
+	if clamped.Features.RedactWords != nil {
+		t.Fatalf("blank redact_words should normalize to nil, got %v", clamped.Features.RedactWords)
+	}
+}

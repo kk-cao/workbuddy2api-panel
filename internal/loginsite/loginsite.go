@@ -8,6 +8,7 @@ package loginsite
 
 import (
 	cryptorand "crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"net/url"
@@ -16,17 +17,17 @@ import (
 )
 
 // ClientVersion 官方 CLI 版本。UA 与授权链接的 version 参数同源。
-const ClientVersion = "2.181.0"
+const ClientVersion = "2.185.0"
 
 // ClientUA 未复核站点的兜底 User-Agent（CodeBuddy CLI 家族形态）。
-// WorkBuddy 桌面端（CN 5.12.3 / Global 5.12.3）设备码三端点发桌面端 RPC 族 UA，见 Site.UserAgent。
+// WorkBuddy 桌面端（CN 5.13.2 / Global 5.12.5）设备码三端点发桌面端 RPC 族 UA，见 Site.UserAgent。
 const ClientUA = "CLI/" + ClientVersion + " CodeBuddy/" + ClientVersion
 
-// WorkBuddy 桌面端版本与内置 CLI 版本（真机 UA 段，对齐双端 5.12.3 / 内置 CLI 2.181.0）。
+// WorkBuddy 桌面端版本与内置 CLI 版本（真机 UA 段，对齐 CN 5.13.2/2.185.0、Global 5.12.5/2.181.0）。
 const (
-	ClientVersionWorkBuddyCN  = "5.12.3"
-	ClientVersionWorkBuddyGL  = "5.12.3"
-	ClientVersionBuiltinCLICN = "2.181.0"
+	ClientVersionWorkBuddyCN  = "5.13.2"
+	ClientVersionWorkBuddyGL  = "5.12.5"
+	ClientVersionBuiltinCLICN = "2.185.0"
 	ClientVersionBuiltinCLIGL = "2.181.0"
 )
 
@@ -171,7 +172,17 @@ func sentinelNo(noAuth bool) map[string]string {
 	return out
 }
 
-// HeadersForState POST /v2/plugin/auth/state 的出站头（Content-Type + X-Domain + X-Custom-Channel-Id + 4 个 X-No-* + 可选 X-Device-Token）。
+// DeriveDeviceUUID 按 seed 确定性派生小写 UUID v4（用于 auth/state 设备标识头）。
+func DeriveDeviceUUID(seed string) string {
+	sum := sha256.Sum256([]byte("wb2a:login-device:" + seed))
+	var b [16]byte
+	copy(b[:], sum[:16])
+	b[6] = b[6]&0x0f | 0x40
+	b[8] = b[8]&0x3f | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
+
+// HeadersForState POST /v2/plugin/auth/state 的出站头（Content-Type + X-Domain + X-Custom-Channel-Id + 4 个 X-No-* + 可选 X-Device-Token；CN 补设备标识头）。
 func (s Site) HeadersForState(deviceToken string) map[string]string {
 	h := s.EndpointHeaders()
 	h["Content-Type"] = "application/json"
@@ -182,6 +193,17 @@ func (s Site) HeadersForState(deviceToken string) map[string]string {
 	}
 	if deviceToken != "" {
 		h["X-Device-Token"] = deviceToken
+	}
+	if s.Realm == RealmCN && s.Platform != "SaaS" {
+		seed := deviceToken
+		if seed == "" {
+			seed = h["X-Request-ID"]
+		}
+		id := DeriveDeviceUUID(seed)
+		h["X-Device-Id"] = id
+		h["X-Channel-Device-Id"] = id
+		h["X-Device-Name"] = "Windows%20PC"
+		h["X-Client-Platform"] = "windows"
 	}
 	return h
 }

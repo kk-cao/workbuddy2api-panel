@@ -33,14 +33,19 @@ func (s *Scheduler) noteBalanceAuthFailure(a *auth.Auth, uid string, probeErr er
 		s.logAuthSkipOnce(uid, label)
 		return
 	}
+	credGen := s.cfg.Pool.CredGen(uid)
 	rerr := s.cfg.Upstream.RefreshToken(a)
 	if rerr == nil {
-		if serr := a.SaveAtomic(); serr != nil {
-			log.Printf("balance %s: 401 后刷新成功但落盘失败: %v", label, serr)
+		cleared := s.cfg.Pool.ClearSessionDeadForGen(uid, credGen)
+		if cleared {
+			if serr := a.SaveAtomic(); serr != nil {
+				log.Printf("balance %s: 401 后刷新成功但落盘失败: %v", label, serr)
+			}
 		}
 		s.noteAuthHeal(uid)
-		s.cfg.Pool.ClearSessionDead(uid)
-		log.Printf("balance %s: 401 经 refresh 求证为降级 token（会话仍活），已换新 token 并清 session dead 计数", label)
+		if cleared {
+			log.Printf("balance %s: 401 经 refresh 求证为降级 token（会话仍活），已换新 token 并清 session dead 计数", label)
+		}
 		return
 	}
 	var re *upstream.Error
@@ -52,16 +57,18 @@ func (s *Scheduler) noteBalanceAuthFailure(a *auth.Auth, uid string, probeErr er
 		}
 		kind := upstream.RefreshDeadKind(rerr)
 		if usable {
-			s.cfg.Pool.MarkRenewDead(uid)
-			s.noteAuthHeal(uid)
-			log.Printf("balance %s: refresh token 已失效（kind=%s）但 access token 仍有效，不计 session dead", label, kind)
+			if s.cfg.Pool.MarkRenewDeadForGen(uid, credGen, kind) {
+				s.noteAuthHeal(uid)
+				log.Printf("balance %s: refresh token 已失效（kind=%s）但 access token 仍有效，不计 session dead", label, kind)
+			}
 			return
 		}
-		if s.cfg.Pool.NoteSessionDead(uid) {
+		if fails, disabled := s.cfg.Pool.NoteSessionDeadForGen(uid, credGen); disabled {
 			log.Printf("balance %s: 连续 %d 次 401 且 refresh 判死（kind=%s）— 禁用（需重新登录）", label, pool.SessionDeadThreshold(), kind)
 			return
+		} else if fails > 0 {
+			log.Printf("balance %s: 401 且 refresh 判死（kind=%s，计入 session dead 计数，连续 %d 次将禁用）", label, kind, pool.SessionDeadThreshold())
 		}
-		log.Printf("balance %s: 401 且 refresh 判死（kind=%s，计入 session dead 计数，连续 %d 次将禁用）", label, kind, pool.SessionDeadThreshold())
 		return
 	}
 	log.Printf("balance %s: 401 但 refresh 失败（非 session dead，不计罚）: %v", label, rerr)

@@ -31,6 +31,8 @@ var (
 	egressBackoffBase = time.Second
 	// busyWaitMax 6020 排队等待上限（单测可临时覆盖以加速）。
 	busyWaitMax = 60 * time.Second
+	// paramInvalidRetryWait 11133 偶发抖动同号重试前等待时长（单测可置 0 加速）。
+	paramInvalidRetryWait = 500 * time.Millisecond
 )
 
 // egressBackoff 计算出口级第 streak 次（1 基）传输失败的退避时长：base·2^(streak-1)

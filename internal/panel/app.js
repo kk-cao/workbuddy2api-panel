@@ -3,7 +3,12 @@
 const LS_KEY = 'wb2api.key', LS_THEME = 'wb2api.theme';
 /* 账号备注与「积分到期提醒」折叠的本机键（同上：模块级声明放顶部，避开 TDZ）。 */
 const LS_REMARKS = 'wb2api.remarks.v1', LS_EXP_FOLD = 'wb2api.expfold.v1';
+const LS_TOKEN_UNIT = 'wb2api.tokenUnit';
 let remarksCache = null;
+let tokenUnitStyle = 'english';
+try { if (localStorage.getItem(LS_TOKEN_UNIT) === 'chinese') tokenUnitStyle = 'chinese'; } catch (e) {}
+const accSel = new Set();
+let batchPauseBusy = false, overviewReqSeq = 0, lastExpTierSig = '';
 let theme = localStorage.getItem(LS_THEME) || 'auto';   // auto | light | dark
 let view = 'accounts';
 let overviewData = null, cfgLoaded = null;
@@ -315,6 +320,20 @@ function formatTokenCount(tokens) {
   if (tokens == null || tokens === '') return '—';
   const n = Number(tokens);
   if (!Number.isFinite(n) || n < 0) return '—';
+  if (typeof tokenUnitStyle !== 'undefined' && tokenUnitStyle === 'chinese') {
+    if (n < 1e4) return String(Math.round(n));
+    const units = [['万', 1e4, 1], ['亿', 1e8, 2], ['万亿', 1e12, 2], ['亿亿', 1e16, 2]];
+    let idx = 0;
+    for (let i = 0; i < units.length; i++) {
+      if (n >= units[i][1]) idx = i;
+    }
+    let rounded = Number((n / units[idx][1]).toFixed(units[idx][2]));
+    if (idx + 1 < units.length && rounded >= 1e4) {
+      idx++;
+      rounded = Number((n / units[idx][1]).toFixed(units[idx][2]));
+    }
+    return rounded + units[idx][0];
+  }
   if (n < 1000) return String(Math.round(n));
   const units = [['k', 1e3], ['m', 1e6], ['b', 1e9]];
   let unit = units[0];
@@ -332,6 +351,27 @@ function formatTokenCount(tokens) {
   }
   return rounded + unit[0];
 }
+
+function syncTokenUnitBtn() {
+  const b = $('btnTokenUnit');
+  if (b) b.textContent = tokenUnitStyle === 'chinese' ? '单位：万/亿' : '单位：k/m/b';
+}
+function toggleTokenUnit() {
+  tokenUnitStyle = tokenUnitStyle === 'chinese' ? 'english' : 'chinese';
+  try { localStorage.setItem(LS_TOKEN_UNIT, tokenUnitStyle); } catch (e) {}
+  syncTokenUnitBtn();
+  if (overviewData) {
+    renderAccounts(overviewData.accounts || []);
+    const liveFresh = lastPackages && (Date.now() - lastPackagesAt) < EXP_FRESH_MS;
+    if ($('expBox')) {
+      if (liveFresh) renderExpiry(lastPackages);
+      else renderExpirySnapshot(overviewData);
+    }
+  }
+  if (usageData) renderUsage(usageData);
+}
+if ($('btnTokenUnit')) $('btnTokenUnit').onclick = toggleTokenUnit;
+syncTokenUnitBtn();
 
 function formatLatency(ms) {
   if (ms == null || ms === '') return '—';
@@ -399,10 +439,64 @@ setTimeout(() => {
 }, 0);
 
 /* ── 账号池 ───────────────────────────────────────────────────────── */
+function inFlightCell(s) {
+  const used = Number(s && s.in_flight) || 0;
+  const max = Number(s && s.in_flight_max) || 0;
+  if (max <= 0) return '<td class="num">' + used + '</td>';
+  const full = used >= max;
+  const uColor = used > 0 ? ' style="color:var(--ok)"' : '';
+  const mColor = full ? ' style="color:var(--bad);font-weight:600"' : ' style="color:var(--ink-3)"';
+  const title = full ? ' title="在途已满载（' + used + '/' + max + '）"' : '';
+  return '<td class="num"' + title + '><span' + uColor + '>' + used + '</span> <span style="color:var(--ink-3)">/</span> <span' + mColor + '>' + max + '</span></td>';
+}
+
+function calcCreditsSummary(accounts) {
+  const list = accounts || [];
+  let remSum = 0, totSum = 0, disabledCount = 0;
+  for (const s of list) {
+    if (s && s.disabled) { disabledCount++; continue; }
+    // 钳制负值：企业版不限量 credits_total=-1 不应拉低总额统计。
+    remSum += Math.max(0, Number(s && s.credits || 0));
+    totSum += Math.max(0, Number(s && s.credits_total || 0));
+  }
+  return { remSum, totSum, disabledCount };
+}
+
+function syncAccSelBar(list) {
+  const rows = Array.isArray(list) ? list : [];
+  // 空快照守卫：空列表不清空已选，防止瞬态空响应丢掉选择状态。
+  if (rows.length) {
+    const live = new Set(rows.map(s => s.uid));
+    for (const uid of accSel) {
+      if (!live.has(uid)) accSel.delete(uid);
+    }
+  }
+  const all = $('accSelAll');
+  if (all) {
+    const n = rows.length ? rows.filter(s => accSel.has(s.uid)).length : 0;
+    all.checked = rows.length > 0 && n === rows.length;
+    all.indeterminate = n > 0 && n < rows.length;
+    all.disabled = !rows.length;
+  }
+  const bar = $('accSelBar');
+  if (bar) bar.hidden = accSel.size === 0;
+  const cnt = $('accSelCount');
+  if (cnt) cnt.textContent = '已选 ' + accSel.size + ' 个';
+}
+
+function planOnlySelected(all, sel) {
+  const rows = Array.isArray(all) ? all : [];
+  const selected = sel instanceof Set ? sel : new Set(sel || []);
+  const keepUsable = rows.filter(s => selected.has(s.uid) && !s.disabled && !s.paused && !s.cooling).length;
+  const toPause = rows.filter(s => !selected.has(s.uid) && !s.disabled && !s.paused).map(s => s.uid);
+  return { blocked: keepUsable === 0, keepUsable, toPause };
+}
+
 function renderAccounts(list) {
   const tb = $('accBody');
+  syncAccSelBar(list);
   if (!list.length) {
-    tb.innerHTML = '<tr><td colspan="9"><div class="empty"><div class="big">账号池是空的</div>点击右上角「添加账号」，用浏览器登录一个 WorkBuddy 账号</div></td></tr>';
+    tb.innerHTML = '<tr><td colspan="10"><div class="empty"><div class="big">账号池是空的</div>点击右上角「添加账号」，用浏览器登录一个 WorkBuddy 账号</div></td></tr>';
     return;
   }
   // 有总额度（credits_total）→ 进度条按自身 剩余/总额 百分比；旧数据无总额 → 退回池内最高=100%
@@ -432,9 +526,10 @@ function renderAccounts(list) {
         ? 'access token 已到期，需重新登录'
         : esc(pkExpiryText(renewExpMs)) + '后断服务，需重新登录')
       : 'access token 到期即断服务，需重新登录';
+    const renewBadge = s.renew_dead_kind ? '不可续期 · ' + esc(s.renew_dead_kind) : '不可续期';
     const renewNote = s.renew_dead
       ? '<div class="hint" style="font-size:11.5px;color:var(--ink-3);margin-top:3px">' +
-        '<span class="tag bad" style="margin-right:6px">不可续期</span>' +
+        '<span class="tag bad" style="margin-right:6px">' + renewBadge + '</span>' +
         renewText +
         '</div>'
       : '';
@@ -471,11 +566,12 @@ function renderAccounts(list) {
     const usageTitle = '最近一次：' + req + ' 次 / ' + totalTok + ' / 延迟 ' + latency + ' / ' + rate;
     return '<tr class="' + cls + '" title="uid: ' + esc(s.uid) + '">' +
       '<td class="mark" aria-hidden="true"><i></i></td>' +
+      '<td class="c-sel"><input type="checkbox" class="acc-chk" data-sel="' + esc(s.uid) + '"' + (accSel.has(s.uid) ? ' checked' : '') + ' aria-label="选择 ' + esc(s.nickname || short) + '"></td>' +
       '<td class="who"><div class="nm">' + remarkName(s.uid, s.nickname ? esc(s.nickname) : '<span style="color:var(--ink-3)">未命名</span>') + (s.realm === 'global' ? ' <span class="realm-tag">国际版</span>' : '') + (s.enterprise ? ' <span class="realm-tag">企业版</span>' : '') + '</div><div class="id">' + esc(short) + '</div></td>' +
       '<td>' + tag + note + rateLimits + renewNote + '</td>' +
       '<td class="cred" title="' + esc(credTip) + '"><div class="n">' + cred + '</div><div class="bar"><i style="width:' + pct + '%"></i></div></td>' +
       '<td class="num">' + (s.success_count || 0) + ' <span style="color:var(--ink-3)">/</span> <span style="color:var(--bad)">' + (s.err_total || 0) + '</span></td>' +
-      '<td class="num">' + (s.in_flight || 0) + '</td>' +
+      inFlightCell(s) +
       '<td class="num usage-cell" title="' + esc(usageTitle) + '"><span class="usage-line" aria-label="' + esc(usageTitle) + '">' +
         '<span class="usage-item usage-count"><b>' + req + '</b><em>次</em></span>' +
         '<span class="usage-item usage-total"><b>' + totalTok + '</b>' + totalTokUnit + '</span>' +
@@ -538,8 +634,11 @@ function renderModelLocks(rows) {
 }
 
 async function loadOverview(quiet) {
+  const seq = ++overviewReqSeq;
   try {
     const d = await api('overview');
+    // 丢弃乱序迟到的旧响应，避免把用户刚勾选的新账号从 accSel 裁掉。
+    if (seq !== overviewReqSeq) return;
     overviewData = d;
     $('sTotal').textContent = d.total;
     $('sHealthy').textContent = d.healthy;
@@ -547,9 +646,18 @@ async function loadOverview(quiet) {
     $('sDisabled').textContent = d.disabled;
     // 暂停选号单列（issue #125）：它只关选号、照常签到保活，与禁用是两种状态。
     if ($('sPaused')) $('sPaused').textContent = d.paused == null ? '-' : d.paused;
-    const remSum = (d.accounts || []).reduce((a, s) => a + (s.credits || 0), 0);
-  const totSum = (d.accounts || []).reduce((a, s) => a + (s.credits_total || 0), 0);
-  $('sCredits').textContent = totSum > 0 ? remSum + ' / ' + totSum : remSum;
+    const cs = calcCreditsSummary(d.accounts);
+    const credEl = $('sCredits');
+    credEl.textContent = cs.totSum > 0 ? cs.remSum + ' / ' + cs.totSum : cs.remSum;
+    const credStat = credEl.closest ? credEl.closest('.stat') : null;
+    const credK = credStat && credStat.querySelector ? credStat.querySelector('.k') : null;
+    if (cs.disabledCount > 0) {
+      credEl.title = '不含已禁用（跳过 ' + cs.disabledCount + ' 个已禁用账号）';
+      if (credK) credK.textContent = '积分剩余 / 总额（不含已禁用）';
+    } else {
+      credEl.title = '';
+      if (credK) credK.textContent = '积分剩余 / 总额';
+    }
     $('sSticky').textContent = d.sticky_sessions;
     $('navSub').textContent = 'v' + d.version;
     $('navVer').textContent = 'v' + d.version;
@@ -563,11 +671,16 @@ async function loadOverview(quiet) {
     renderAccounts(d.accounts || []);
     renderModelLocks(d.model_locks);
     // 到期卡片跟随首页统计同步刷新（用同一份响应里的按日批次，不额外发请求）。
-    // 2 分钟内的实时明细最新且更全，保留；过期后由 state 快照接管，避免点过一次
-    // 「检查」之后卡片永远停在那一刻的旧数据。
+    // 2 分钟内的实时明细最新且更全，保留；但若禁用/暂停集合发生变化，立即合并刷新以对齐顶部积分口径。
+    const tierSig = expTierSignature(d.accounts);
+    const tierChanged = tierSig !== lastExpTierSig;
+    lastExpTierSig = tierSig;
     const liveFresh = lastPackages && (Date.now() - lastPackagesAt) < EXP_FRESH_MS;
-    if ($('expBox') && !liveFresh) renderExpirySnapshot(d);
-  } catch (e) { if (!quiet) toast(e.message, 'err'); }
+    if ($('expBox')) {
+      if (!liveFresh) renderExpirySnapshot(d);
+      else if (tierChanged) renderExpiry(lastPackages);
+    }
+  } catch (e) { if (seq === overviewReqSeq && !quiet) toast(e.message, 'err'); }
 }
 
 $('accBody').addEventListener('click', async ev => {
@@ -600,11 +713,83 @@ $('accBody').addEventListener('click', async ev => {
       openTasks(u);
     } else if (a === 'remove') {
       const r = await api('accounts/' + encodeURIComponent(u) + '/remove', { method: 'POST' });
+      accSel.delete(u);
       toast(r.file_error ? '已移除（凭证文件删除失败：' + r.file_error + '）' : '已移除', 'ok');
     }
   } catch (e) { toast(e.message, 'err'); }
   finally { b.disabled = false; loadOverview(true); }
 });
+
+$('accBody').addEventListener('change', ev => {
+  const chk = ev.target.closest('input[data-sel]');
+  if (!chk) return;
+  if (chk.checked) accSel.add(chk.dataset.sel);
+  else accSel.delete(chk.dataset.sel);
+  syncAccSelBar((overviewData && overviewData.accounts) || []);
+});
+if ($('accSelAll')) $('accSelAll').onchange = ev => {
+  const list = (overviewData && overviewData.accounts) || [];
+  if (!list.length) return;
+  if (ev.target.checked) list.forEach(s => accSel.add(s.uid));
+  else accSel.clear();
+  renderAccounts(list);
+};
+function setAccSelBarDisabled(disabled) {
+  const bar = $('accSelBar');
+  if (bar && bar.querySelectorAll) {
+    bar.querySelectorAll('button').forEach(btn => { btn.disabled = !!disabled; });
+  }
+}
+async function batchTogglePause(uids, act) {
+  if (batchPauseBusy) return;
+  batchPauseBusy = true;
+  setAccSelBarDisabled(true);
+  try {
+    let ok = 0, fail = 0, firstErr = '';
+    for (const uid of uids) {
+      try {
+        await api('accounts/' + encodeURIComponent(uid) + '/' + act, { method: 'POST' });
+        ok++;
+      } catch (e) {
+        fail++;
+        if (!firstErr) firstErr = e.message;
+      }
+    }
+    const verb = act === 'pause' ? '已暂停' : '已恢复';
+    if (fail) toast(verb + ' ' + ok + ' 个，失败 ' + fail + ' 个（' + firstErr + '）', 'err');
+    else toast(verb + ' ' + ok + ' 个账号', 'ok');
+  } finally {
+    batchPauseBusy = false;
+    setAccSelBarDisabled(false);
+    await loadOverview(true);
+  }
+}
+if ($('btnSelPause')) $('btnSelPause').onclick = () => {
+  const list = (overviewData && overviewData.accounts) || [];
+  const targets = list.filter(s => accSel.has(s.uid) && !s.disabled && !s.paused).map(s => s.uid);
+  if (!targets.length) { toast('所选账号无需暂停', 'ok'); return; }
+  batchTogglePause(targets, 'pause');
+};
+if ($('btnSelResume')) $('btnSelResume').onclick = () => {
+  const list = (overviewData && overviewData.accounts) || [];
+  const targets = list.filter(s => accSel.has(s.uid) && !s.disabled && s.paused).map(s => s.uid);
+  if (!targets.length) { toast('所选账号无需恢复', 'ok'); return; }
+  batchTogglePause(targets, 'resume');
+};
+if ($('btnSelOnly')) $('btnSelOnly').onclick = () => {
+  const list = (overviewData && overviewData.accounts) || [];
+  const plan = planOnlySelected(list, accSel);
+  if (plan.blocked) {
+    toast('已拦截：只留已选后剩余健康可用账号为 0（请改选未禁用、未暂停且未冷却的账号）', 'err');
+    return;
+  }
+  if (!plan.toPause.length) { toast('除已选外没有需要暂停的账号', 'ok'); return; }
+  batchTogglePause(plan.toPause, 'pause');
+};
+if ($('btnSelClear')) $('btnSelClear').onclick = () => {
+  accSel.clear();
+  renderAccounts((overviewData && overviewData.accounts) || []);
+};
 
 $('btnCheckinAll').onclick = async () => {
   try { await api('checkin_all', { method: 'POST' }); toast('全部签到已开始，结果见日志', 'ok'); }
@@ -1183,7 +1368,7 @@ const CFG_MAP = {
   degrade_threshold: ['pool', 'degrade_threshold'], degrade_cooldown: ['pool', 'degrade_cooldown'],
   degrade_cooldown_max: ['pool', 'degrade_cooldown_max'],
   cost_explore_interval: ['pool', 'cost_explore_interval'],
-  credit_floor: ['pool', 'credit_floor'],
+  credit_floor: ['pool', 'credit_floor'], credit_floor_soft: ['pool', 'credit_floor_soft'],
   prefer_expiring: ['pool', 'prefer_expiring'], expiring_soon: ['pool', 'expiring_soon'],
   soft_rate: ['cooldown', 'soft_rate'], soft_rate_max: ['cooldown', 'soft_rate_max'],
   breaker_cooldown: ['pool', 'breaker_cooldown'], breaker_cooldown_max: ['pool', 'breaker_cooldown_max'],
@@ -1196,6 +1381,9 @@ const CFG_MAP = {
   models_probe_ua_cn: ['upstream', 'models_probe_ua_cn'], models_probe_ua_global: ['upstream', 'models_probe_ua_global'],
   prompt_mode: ['prompt', 'mode'], prompt_file: ['prompt', 'file'],
   sanitize_blacklist_fingerprints: ['features', 'sanitize_blacklist_fingerprints'],
+  redact_enabled: ['features', 'redact_enabled'],
+  redact_words: ['features', 'redact_words'],
+  redact_allow: ['features', 'redact_allow'],
   session_sticky_enabled: ['session_sticky', 'enabled'],
   request_client_info: ['logging', 'request_client_info'],
 };
@@ -1251,6 +1439,7 @@ function collectConfig() {
       const raw = el.value.trim();
       // 覆盖型字段空串照发（见 CLEARABLE_CFG）；其余空 = 不下发。
       if (name === 'models_hidden') v = raw.split(/[,，\s]+/).filter(Boolean); // 空 = 显式清空黑名单
+      else if (name === 'redact_words' || name === 'redact_allow') v = [...new Set(raw.split(/[,，\n]+/).map(s => s.trim()).filter(Boolean))]; // 空 = 显式清空
       else if (name.endsWith('_account_order')) v = raw.split(/[,，\s]+/).filter(Boolean);
       else if (raw === '') v = CLEARABLE_CFG.has(name) ? '' : undefined;
       else if (name.endsWith('_hours')) v = raw.split(/[,，\s]+/).filter(Boolean).map(Number);
@@ -2221,6 +2410,20 @@ function reattachQueueView() {
 
 function fmtTok(n) {
   n = Number(n || 0);
+  if (typeof tokenUnitStyle !== 'undefined' && tokenUnitStyle === 'chinese') {
+    if (n < 1e4) return String(Math.round(n));
+    const units = [['万', 1e4, 1], ['亿', 1e8, 2], ['万亿', 1e12, 2], ['亿亿', 1e16, 2]];
+    let idx = 0;
+    for (let i = 0; i < units.length; i++) {
+      if (n >= units[i][1]) idx = i;
+    }
+    let rounded = Number((n / units[idx][1]).toFixed(units[idx][2]));
+    if (idx + 1 < units.length && rounded >= 1e4) {
+      idx++;
+      rounded = Number((n / units[idx][1]).toFixed(units[idx][2]));
+    }
+    return rounded + units[idx][0];
+  }
   if (n >= 1e9) return (n / 1e9).toFixed(2) + 'B';
   if (n >= 1e6) return (n / 1e6).toFixed(2) + 'M';
   if (n >= 1e3) return (n / 1e3).toFixed(1) + 'k';
@@ -2260,8 +2463,8 @@ function usStat(v, k, cls) {
 
 /* usKpi 用量页的指标卡。比账号池的 .stat 多两样：语义色轨（cls）与副标题（sub，
    放"占比 / 均速率"这类解释性数字）；bar 是卡片内的构成条 HTML，只有需要时才传。 */
-function usKpi(v, k, cls, sub, bar) {
-  return '<div class="kpi ' + (cls || '') + '">' +
+function usKpi(v, k, cls, sub, bar, attrs) {
+  return '<div class="kpi ' + (cls || '') + '"' + (attrs ? ' ' + attrs : '') + '>' +
     '<div class="k">' + esc(k) + '</div>' +
     '<div class="v">' + esc(v) + '</div>' +
     (bar || '') +
@@ -2276,7 +2479,7 @@ function usMixBar(prompt, completion, total) {
   if (!t) return '';
   const pp = Math.max(0, Math.min(100, Number(prompt || 0) / t * 100));
   const pc = Math.max(0, Math.min(100, Number(completion || 0) / t * 100));
-  return '<span class="us-mix" title="prompt ' + pp.toFixed(1) + '% · completion ' + pc.toFixed(1) + '%">' +
+  return '<span class="us-mix" title="prompt（输入） ' + pp.toFixed(1) + '% · completion（输出） ' + pc.toFixed(1) + '%">' +
     '<i class="p" style="width:' + pp.toFixed(2) + '%"></i>' +
     '<i class="c" style="width:' + pc.toFixed(2) + '%"></i>' +
     '</span>';
@@ -2455,12 +2658,13 @@ function renderUsage(d) {
   $('usStats').innerHTML =
     usKpi(fmtTok(reqs), '请求数', 'c-accent',
       errs ? '其中失败 ' + errs + ' 次' : '全部成功') +
-    usKpi(fmtTok(total), '总 token', 'c-accent',
-      'prompt ' + usPct(pt, total) + ' · completion ' + usPct(ct, total),
+    usKpi(fmtTok(total), '总 token', 'c-accent kpi-unit-toggle',
+      'prompt（输入） ' + usPct(pt, total) + ' · completion（输出） ' + usPct(ct, total),
       '<div class="kbar"><i style="width:' + pctW(pt) + ';background:var(--accent)"></i>' +
-      '<i style="width:' + pctW(ct) + ';background:var(--ok)"></i></div>') +
-    usKpi(fmtTok(pt), 'prompt', 'c-soft', '占比 ' + usPct(pt, total)) +
-    usKpi(fmtTok(ct), 'completion', 'c-ok', '占比 ' + usPct(ct, total)) +
+      '<i style="width:' + pctW(ct) + ';background:var(--ok)"></i></div>',
+      'data-unit-toggle="1" title="点击切换数量单位（k/m/b ⇄ 万/亿）"') +
+    usKpi(fmtTok(pt), 'prompt（输入）', 'c-soft', '占比 ' + usPct(pt, total)) +
+    usKpi(fmtTok(ct), 'completion（输出）', 'c-ok', '占比 ' + usPct(ct, total)) +
     usKpi(String(errs), '失败尝试', errs ? 'c-warn' : 'c-mute',
       okRate == null ? '—' : (errs ? '成功率 ' + okRate.toFixed(1) + '%' : '成功率 100%')) +
     usKpi(fmtMs(t.avg_latency_ms), '平均延迟', 'c-soft',
@@ -2498,9 +2702,13 @@ function renderUsage(d) {
   renderUsageDim();
   renderCreditDim();
   renderUsageChart(usageData.series || []);
+  renderUsageSpeedChart(usageData.series || []);
 }
 
-// 维度切换 / 排序控件。
+// 维度切换 / 排序控件 / 总 token 单位切换委托。
+if ($('usStats')) $('usStats').addEventListener('click', ev => {
+  if (ev.target.closest('[data-unit-toggle]')) toggleTokenUnit();
+});
 if ($('usDimTabs')) $('usDimTabs').addEventListener('click', ev => {
   const b = ev.target.closest('button[data-dim]');
   if (!b) return;
@@ -2561,8 +2769,14 @@ function renderUsageChart(series) {
     if (t === null) continue;
     const pt = Number(p.prompt_tokens || 0);
     const ct = Number(p.completion_tokens || 0);
+    const ch = Number(p.cache_hit_tokens || 0);
+    const cm = Number(p.cache_miss_tokens || 0);
+    const hasExplicitRate = p.cache_hit_rate != null && p.cache_hit_rate !== '' && Number.isFinite(Number(p.cache_hit_rate));
+    const cacheRate = (ch + cm) > 0
+      ? (ch / (ch + cm) * 100)
+      : (hasExplicitRate ? Number(p.cache_hit_rate) : null);
     pts.push({ t, scope: p.scope, raw: p.t, pt, ct, tt: Number(p.total_tokens || 0) || (pt + ct),
-               req: p.requests || 0 });
+               req: p.requests || 0, cacheRate });
   }
   if (!pts.length) {
     host.innerHTML = '<div class="us-empty">暂无用量数据。发起一次对话后再刷新。</div>';
@@ -2570,7 +2784,8 @@ function renderUsageChart(series) {
     return;
   }
 
-  const W = 1200, H = 200, PL = 58, PR = 14, PT = 18, PB = 30;
+  const hasCache = pts.some(p => p.cacheRate !== null);
+  const W = 1200, H = 200, PL = 58, PR = hasCache ? 42 : 14, PT = 18, PB = 30;
   const iw = W - PL - PR, ih = H - PT - PB;
 
   const t0 = pts[0].t;
@@ -2645,8 +2860,9 @@ function renderUsageChart(series) {
     // 根下 —— 整张图只有一个 tooltip（浏览器取第一个），悬停任何柱子都显示同一
     // 份数据（issue #128）。包进 <g> 后 tooltip 跟随该柱，且堆叠的两段
     //（prompt + completion）共用同一个提示。
-    out += '<g><title>' + esc(p.raw) + '  ' + fmtTok(p.pt) + ' prompt / ' +
-           fmtTok(p.ct) + ' completion / ' + p.req + ' 次</title>';
+    out += '<g><title>' + esc(p.raw) + '  ' + fmtTok(p.pt) + ' prompt（输入） / ' +
+           fmtTok(p.ct) + ' completion（输出） / ' + p.req + ' 次' +
+           (p.cacheRate !== null ? ' / 缓存命中 ' + p.cacheRate.toFixed(1) + '%' : '') + '</title>';
     // 圆角只给堆叠顶端（贴轴的底边保持方角，柱子才像"立"在基线上）。
     // 类名用 usbar 而不是 bar：账号池的积分条是 .bar{height:3px}，而 SVG2 里
     // height 是 rect 的 CSS 几何属性，同名类会把每根柱子压成 3px 高（踩过）。
@@ -2657,6 +2873,32 @@ function renderUsageChart(series) {
       '" width="' + bw.toFixed(2) + '" height="' + hC.toFixed(2) +
       '" fill="url(#usGradC)" rx="1.5"/>';
     out += '</g>';
+  }
+
+  // 缓存命中率曲线：右轴截断 50% ~ 100%（低于 50% 钳底边），低饱和冷色细线 + 小圆点。
+  if (hasCache) {
+    const yCache = r => PT + ih - ih * ((Math.max(50, Math.min(100, r)) - 50) / 50);
+    for (const tick of [50, 75, 100]) {
+      const y = yCache(tick);
+      out += '<text class="tk tk-cache" x="' + (W - PR + 6) + '" y="' + (y + 3.5).toFixed(1) +
+             '" text-anchor="start">' + tick + '%</text>';
+    }
+    let seg = [];
+    const flushSeg = () => {
+      if (seg.length >= 2) {
+        out += '<path class="cache-line" d="M' + seg.map(pt => pt.x.toFixed(1) + ',' + pt.y.toFixed(1)).join('L') + '"/>';
+      }
+      seg = [];
+    };
+    let dots = '';
+    for (const p of pts) {
+      if (p.cacheRate === null) { flushSeg(); continue; }
+      const x = xOf(p.t), y = yCache(p.cacheRate);
+      seg.push({ x, y });
+      dots += '<circle class="cache-dot" cx="' + x.toFixed(1) + '" cy="' + y.toFixed(1) + '" r="1.4"/>';
+    }
+    flushSeg();
+    out += dots;
   }
 
   // 峰值标注：柱子够窄时文字压在柱顶，够宽时贴右侧避免和柱体重叠。
@@ -2710,6 +2952,150 @@ function renderUsageChart(series) {
   host.innerHTML = out;
 }
 
+// smoothPath Fritsch-Carlson 单调保形三次插值，防止速率曲线在极值处过冲或跌穿基线。
+function smoothPath(pts) {
+  const n = pts ? pts.length : 0;
+  if (n < 2) return '';
+  const f = v => Number(v).toFixed(1);
+  if (n === 2) return 'M' + f(pts[0].x) + ',' + f(pts[0].y) + 'L' + f(pts[1].x) + ',' + f(pts[1].y);
+  const d = new Array(n - 1);
+  const h = new Array(n - 1);
+  for (let i = 0; i < n - 1; i++) {
+    h[i] = pts[i + 1].x - pts[i].x;
+    d[i] = h[i] === 0 ? 0 : (pts[i + 1].y - pts[i].y) / h[i];
+  }
+  const m = new Array(n);
+  m[0] = d[0];
+  m[n - 1] = d[n - 2];
+  for (let i = 1; i < n - 1; i++) {
+    if (d[i - 1] === 0 || d[i] === 0 || (d[i - 1] > 0) !== (d[i] > 0)) {
+      m[i] = 0;
+    } else {
+      const w1 = 2 * h[i] + h[i - 1];
+      const w2 = h[i] + 2 * h[i - 1];
+      m[i] = (w1 + w2) / (w1 / d[i - 1] + w2 / d[i]);
+    }
+  }
+  for (let i = 0; i < n - 1; i++) {
+    if (d[i] === 0) {
+      m[i] = 0;
+      m[i + 1] = 0;
+    } else {
+      const a = m[i] / d[i];
+      const b = m[i + 1] / d[i];
+      const s = a * a + b * b;
+      if (s > 9) {
+        const t = 3 / Math.sqrt(s);
+        m[i] = t * a * d[i];
+        m[i + 1] = t * b * d[i];
+      }
+    }
+  }
+  let path = 'M' + f(pts[0].x) + ',' + f(pts[0].y);
+  for (let i = 0; i < n - 1; i++) {
+    const dx = h[i] / 3;
+    path += 'C' + f(pts[i].x + dx) + ',' + f(pts[i].y + m[i] * dx) + ' ' +
+      f(pts[i + 1].x - dx) + ',' + f(pts[i + 1].y - m[i + 1] * dx) + ' ' +
+      f(pts[i + 1].x) + ',' + f(pts[i + 1].y);
+  }
+  return path;
+}
+
+function renderUsageSpeedChart(series) {
+  const host = $('usSpeedChart');
+  const noteEl = $('usSpeedNote');
+  if (!host) return;
+  const all = [];
+  for (const p of series || []) {
+    const t = parsePointTime(p);
+    if (t === null) continue;
+    const raw = Number(p.avg_tokens_per_second);
+    const v = Number.isFinite(raw) && raw > 0 ? raw : null;
+    all.push({ t, scope: p.scope, raw: p.t, v });
+  }
+  const valid = all.filter(p => p.v !== null);
+  if (!valid.length) {
+    host.innerHTML = '<div class="us-empty">暂无吐字速率样本（仅统计 avg_tokens_per_second &gt; 0 的桶）。</div>';
+    if (noteEl) noteEl.textContent = '—';
+    return;
+  }
+
+  const W = 1200, H = 180, PL = 58, PR = 18, PT = 18, PB = 30;
+  const iw = W - PL - PR, ih = H - PT - PB;
+  const t0 = all[0].t, t1 = all[all.length - 1].t;
+  const span = Math.max(0, t1 - t0);
+  const max = Math.max(1, ...valid.map(p => p.v));
+  const peak = valid.reduce((a, b) => (b.v > a.v ? b : a), valid[0]);
+  const avg = valid.reduce((s, p) => s + p.v, 0) / valid.length;
+  const fmtSpd = v => Number(v).toFixed(1) + ' tok/s';
+  if (noteEl) {
+    noteEl.textContent = valid.length + ' 个样本点 · 峰值 ' + fmtSpd(peak.v) + ' @ ' + fmtTokTimeLabel(peak) +
+      ' · 均值 ' + fmtSpd(avg);
+  }
+
+  const xOf = t => span === 0 ? PL + iw / 2 : PL + (t - t0) / span * iw;
+  const yOf = v => PT + ih - ih * (v / max);
+  const yBase = PT + ih;
+
+  let out = '<svg viewBox="0 0 ' + W + ' ' + H + '" role="img" preserveAspectRatio="xMidYMid meet">';
+  for (let i = 0; i <= 4; i++) {
+    const val = max * i / 4;
+    const y = PT + ih - (ih * i / 4);
+    out += '<line class="gl" x1="' + PL + '" y1="' + y.toFixed(1) + '" x2="' + (W - PR) + '" y2="' + y.toFixed(1) + '"/>';
+    out += '<text class="tk" x="' + (PL - 6) + '" y="' + (y + 3.5).toFixed(1) + '" text-anchor="end">' +
+           val.toFixed(max < 10 ? 1 : 0) + '</text>';
+  }
+  if (avg > 0 && avg < max) {
+    const y = yOf(avg);
+    out += '<line class="avg" x1="' + PL + '" y1="' + y.toFixed(1) + '" x2="' + (W - PR) + '" y2="' + y.toFixed(1) + '"/>';
+    out += '<text class="tk-avg" x="' + (PL + 5) + '" y="' + (y - 4).toFixed(1) + '" text-anchor="start">均值 ' + fmtSpd(avg) + '</text>';
+  }
+  // 缺失或 <=0 的桶断线不连 0。
+  let seg = [];
+  const flushSeg = () => {
+    if (seg.length >= 2) {
+      out += '<path class="spd-line" d="' + smoothPath(seg) + '"/>';
+    }
+    seg = [];
+  };
+  let dots = '';
+  for (const p of all) {
+    if (p.v === null) { flushSeg(); continue; }
+    const x = xOf(p.t), y = yOf(p.v);
+    seg.push({ x, y });
+    dots += '<g><title>' + esc(p.raw) + '  ' + fmtSpd(p.v) + '</title>' +
+            '<circle class="spd-dot" cx="' + x.toFixed(1) + '" cy="' + y.toFixed(1) + '" r="2.2"/></g>';
+  }
+  flushSeg();
+  out += dots;
+
+  const px = xOf(peak.t), py = yOf(peak.v);
+  const peakAnchor = px > W - PR - 90 ? 'end' : (px < PL + 60 ? 'start' : 'middle');
+  out += '<text class="tk-peak" x="' + Math.max(PL, Math.min(W - PR, px)).toFixed(1) +
+         '" y="' + Math.max(10, py - 5).toFixed(1) + '" text-anchor="' + peakAnchor + '">峰值 ' + fmtSpd(peak.v) + '</text>';
+  out += '<line class="ax" x1="' + PL + '" y1="' + yBase + '" x2="' + (W - PR) + '" y2="' + yBase + '"/>';
+
+  const TICKS = Math.min(6, all.length);
+  const usedLabel = new Set();
+  for (let k = 0; k < TICKS; k++) {
+    const target = t0 + span * (TICKS === 1 ? 0.5 : k / (TICKS - 1));
+    let bi = 0, best = Infinity;
+    for (let i = 0; i < all.length; i++) {
+      const dist = Math.abs(all[i].t - target);
+      if (dist < best) { best = dist; bi = i; }
+    }
+    if (usedLabel.has(bi)) continue;
+    usedLabel.add(bi);
+    const p = all[bi];
+    const cx = xOf(p.t);
+    const anchor = cx < PL + 14 ? 'start' : (cx > W - PR - 14 ? 'end' : 'middle');
+    out += '<text class="tk" x="' + Math.max(PL, Math.min(W - PR, cx)).toFixed(1) +
+           '" y="' + (PT + ih + 15) + '" text-anchor="' + anchor + '">' + esc(fmtTokTimeLabel(p)) + '</text>';
+  }
+  out += '</svg>';
+  host.innerHTML = out;
+}
+
 function fmtTokTip(v) { return fmtTok(v); }
 
 let usageRateWarmAt = 0;
@@ -2734,6 +3120,8 @@ async function loadUsage() {
     usageData = null;
     $('usChart').innerHTML = '<div class="us-empty">读取用量失败：' + esc(e.message) + '</div>';
     $('usChartNote').textContent = '—';
+    if ($('usSpeedChart')) $('usSpeedChart').innerHTML = '<div class="us-empty">读取用量失败：' + esc(e.message) + '</div>';
+    if ($('usSpeedNote')) $('usSpeedNote').textContent = '—';
     $('usStats').innerHTML = '';
     $('usCreditStats').innerHTML = '';
     $('usNote').textContent = '—';
@@ -3228,82 +3616,90 @@ function expDaysLeft(dateStr, today) {
 // list 每项形态：{ uid, nickname, packages:[{end_time, remain}], error? }。
 function expiryRowsHtml(list) {
   const today = new Date(); today.setHours(0, 0, 0, 0);
-  // 按「最近到期」升序排（issue #125）。
-  //
-  // 后端 /panel/api/packages 是按**余额降序**返回的，恰好把 CN 账号都排在前面、
-  // global 排在末尾，看起来像"按域分组"，其实只是余额顺序。这里再排一次，让
-  // "最快过期的排最前"这个唯一重要的顺序成立，且不分域。
-  //
-  // 排序键用最早到期批次的日期（expBatches 已按日期升序，故 [0] 即最早）。
-  // 查询失败的账号、以及 7 天内无到期的账号没有可比较的到期时间，统一排在最后，
-  // 保持它们原本的相对顺序（稳定排序）。
-  const keyed = list.map(a => {
+  // 三档分流：可用（顶） / 已暂停（中，照常计入合计） / 已禁用（底，单列不计入合计）。
+  const groups = [[], [], []];
+  for (const a of list || []) {
     let key = null;
+    let bs = [];
     if (!a.error) {
-      const bs = expBatches(a.packages).filter(b => expDaysLeft(b.date, today) >= 0);
+      bs = expBatches(a.packages).filter(b => expDaysLeft(b.date, today) >= 0);
       if (bs.length) key = bs[0].date;
     }
-    return { a, key };
-  });
-  keyed.sort((x, y) => {
+    groups[expTierOf(a)].push({ a, key, bs });
+  }
+  const sortGroup = items => items.sort((x, y) => {
     if (x.key !== y.key) {
       if (x.key === null) return 1;
       if (y.key === null) return -1;
       return x.key < y.key ? -1 : 1;
     }
     if (x.key === null) return 0;
-    // 同日到期的账号按昵称/uid 兜底排序：两条数据路径（检查的余额降序、
-    // overview 的 uid 升序）输入顺序不同，加固定 tie-break 才能保证输出一致。
+    // 同日到期的账号按昵称/uid 兜底排序：两条数据路径输入顺序不同，固定 tie-break 保证输出一致。
     const ax = String(x.a.nickname || x.a.uid || '');
     const ay = String(y.a.nickname || y.a.uid || '');
     return ax < ay ? -1 : ax > ay ? 1 : 0;
   });
-  return keyed.map(({ a }) => {
-    const name = a.nickname || String(a.uid || '').slice(0, 8);
-    if (a.error) {
-      return '<div class="exp-row"><span class="exp-dot" style="background:var(--ink-3)"></span>' +
+  const showHeaders = groups[1].length > 0 || groups[2].length > 0;
+  let html = '';
+  for (let tier = 0; tier < 3; tier++) {
+    const items = groups[tier];
+    if (!items.length) continue;
+    sortGroup(items);
+    const tierWeekSum = tier === 2 ? 0 : items.reduce((sum, it) =>
+      sum + it.bs.filter(b => expDaysLeft(b.date, today) <= 7).reduce((s, b) => s + b.remain, 0), 0);
+    if (showHeaders) html += expTierHeader(tier, items.length, tierWeekSum);
+    html += items.map(({ a, bs }) => {
+      const name = a.nickname || String(a.uid || '').slice(0, 8);
+      const badge = tier === 1 ? ' <span class="tag warn">已暂停 · 暂不消耗</span>'
+        : (tier === 2 ? ' <span class="tag mute">已禁用 · 不计入合计</span>' : '');
+      const rowCls = tier === 2 ? 'exp-row exp-disabled' : 'exp-row';
+      if (a.error) {
+        return '<div class="' + rowCls + '"><span class="exp-dot" style="background:var(--ink-3)"></span>' +
+          '<span class="exp-nm">' + esc(name) + '</span>' +
+          '<span class="exp-main err">查询失败：' + esc(a.error) + badge + '</span></div>';
+      }
+      if (!bs.length) {
+        return '<div class="' + rowCls + '"><span class="exp-dot" style="background:' + (tier === 2 ? 'var(--ink-3)' : 'var(--ok)') + '"></span>' +
+          '<span class="exp-nm">' + esc(name) + '</span>' +
+          '<span class="exp-main">7 天内无到期积分' + badge + '</span></div>';
+      }
+      const first = bs[0];
+      const days = expDaysLeft(first.date, today);
+      const dailyText = tier === 2 ? '—' : fmtTok(Math.ceil(first.remain / Math.max(1, days)));
+      const week = bs.filter(b => expDaysLeft(b.date, today) <= 7)
+        .reduce((s, b) => s + b.remain, 0);
+      const cls = tier === 2 ? 'var(--ink-3)' : (days <= 3 ? 'var(--bad)' : days <= 7 ? 'var(--warn)' : 'var(--ok)');
+      const dayWord = days === 0 ? '今天到期' : days === 1 ? '明天到期' : days + ' 天后到期';
+      const more = bs.length > 4 ? '　等 ' + bs.length + ' 批' : '';
+      const rest = bs.slice(1, 4).map(b =>
+        '随后 ' + esc(b.date.slice(5)) + ' · ' + fmtTok(b.remain)).join('　') + more;
+      return '<div class="' + rowCls + '"><span class="exp-dot" style="background:' + cls + '"></span>' +
         '<span class="exp-nm">' + esc(name) + '</span>' +
-        '<span class="exp-main err">查询失败：' + esc(a.error) + '</span></div>';
-    }
-    const bs = expBatches(a.packages).filter(b => expDaysLeft(b.date, today) >= 0);
-    if (!bs.length) {
-      return '<div class="exp-row"><span class="exp-dot" style="background:var(--ok)"></span>' +
-        '<span class="exp-nm">' + esc(name) + '</span>' +
-        '<span class="exp-main">7 天内无到期积分</span></div>';
-    }
-    const first = bs[0];
-    const days = expDaysLeft(first.date, today);
-    const daily = Math.ceil(first.remain / Math.max(1, days));
-    const week = bs.filter(b => expDaysLeft(b.date, today) <= 7)
-      .reduce((s, b) => s + b.remain, 0);
-    // 危险度：≤3 天红（不抓紧就真没了）、≤7 天琥珀、更远绿。
-    // 上游扣包是 FEFO（按失效时刻升序，实测两号口径一致）：这些快过期批次正是
-    // 被消耗得最快的，日均需耗给的是「哪怕单靠这个账号的自然流量也能对齐」的参照。
-    const cls = days <= 3 ? 'var(--bad)' : days <= 7 ? 'var(--warn)' : 'var(--ok)';
-    const dayWord = days === 0 ? '今天到期' : days === 1 ? '明天到期' : days + ' 天后到期';
-    const more = bs.length > 4 ? '　等 ' + bs.length + ' 批' : '';
-    const rest = bs.slice(1, 4).map(b =>
-      '随后 ' + esc(b.date.slice(5)) + ' · ' + fmtTok(b.remain)).join('　') + more;
-    return '<div class="exp-row"><span class="exp-dot" style="background:' + cls + '"></span>' +
-      '<span class="exp-nm">' + esc(name) + '</span>' +
-      '<span class="exp-main">最近到期 <b>' + esc(first.date) + '</b>（' + dayWord +
-      '）· 该批 <b>' + fmtTok(first.remain) + '</b> 积分 · 到期前日均需耗 ≥<b>' +
-      fmtTok(daily) + '</b>' +
-      (week > first.remain ? ' · 7 天内合计 ' + fmtTok(week) : '') +
-      (rest ? '<div class="note">' + rest + '</div>' : '') +
-      '</span></div>';
-  }).join('');
+        '<span class="exp-main">最近到期 <b>' + esc(first.date) + '</b>（' + dayWord +
+        '）· 该批 <b>' + fmtTok(first.remain) + '</b> 积分 · 到期前日均需耗 ' +
+        (tier === 2 ? '<b>—</b>' : '≥<b>' + dailyText + '</b>') +
+        (tier !== 2 && week > first.remain ? ' · 7 天内合计 ' + fmtTok(week) : '') +
+        badge +
+        (rest ? '<div class="note">' + rest + '</div>' : '') +
+        '</span></div>';
+    }).join('');
+  }
+  return html;
 }
 
-function renderExpiry(d) {
-  const list = (d.accounts || []);
+function renderExpiry(d, fromSnapshot) {
+  const rawList = (d && d.accounts) || [];
+  const list = fromSnapshot ? rawList : mergeExpiryAccounts(rawList);
   const rows = expiryRowsHtml(list);
   $('expList').innerHTML = rows || '<div class="empty">没有账号</div>';
+  const disCount = list.filter(a => a && a.disabled).length;
+  const counted = list.length - disCount;
+  const head = disCount > 0 ? counted + ' 个账号（不含 ' + disCount + ' 个已禁用）' : list.length + ' 个账号';
   // 数据新鲜度透明化：走缓存时标注年龄，免得把旧数据误当实时。
   const ageMin = lastPackages ? Math.floor((Date.now() - lastPackagesAt) / 60000) : 0;
   $('expNote').textContent = (lastPackagesAt && ageMin > 0)
-    ? list.length + ' 个账号 · ' + ageMin + ' 分钟前的数据，可点「检查」刷新'
-    : list.length + ' 个账号 · 实时查询上游';
+    ? head + ' · ' + ageMin + ' 分钟前的数据，可点「检查」刷新'
+    : head + ' · 实时查询上游';
   $('expBox').hidden = false;
 }
 
@@ -3318,91 +3714,145 @@ function renderExpirySnapshot(d) {
   const list = (d && d.accounts) || [];
   const hasBuckets = list.some(a => Array.isArray(a.credits_expiry_buckets) && a.credits_expiry_buckets.length);
   if (hasBuckets) {
-    const isoDay = v => {
-      const dt = new Date(v);
-      if (isNaN(dt.getTime())) return '';
-      const p2 = n => String(n).padStart(2, '0');
-      return dt.getFullYear() + '-' + p2(dt.getMonth() + 1) + '-' + p2(dt.getDate());
-    };
-    // 逐账号取批次；升级过渡期/单号刷新失败的账号可能还没有 buckets，用旧的
-    // 「最早一批」字段兜底，避免在同一次渲染里被误报成「无到期」。
-    const packagesOf = a => {
-      const bs = a.credits_expiry_buckets || [];
-      if (bs.length) {
-        return bs.map(b => ({ end_time: (b.date || '') + 'T00:00:00', remain: b.remain }));
-      }
-      const day = isoDay(a.credits_earliest_expiry);
-      return (day && a.credits_earliest_remaining)
-        ? [{ end_time: day + 'T00:00:00', remain: a.credits_earliest_remaining }]
-        : [];
-    };
-    renderExpiry({
-      accounts: list.map(a => ({
-        uid: a.uid,
-        nickname: a.nickname,
-        realm: a.realm,
-        packages: packagesOf(a),
-      })),
-    });
-    $('expNote').textContent = snapshotNoteText(list.length, d);
+    const disCount = list.filter(a => a && a.disabled).length;
+    renderExpiry({ accounts: list.map(expSnapAccount) }, true);
+    $('expNote').textContent = snapshotNoteText(list.length - disCount, d, disCount);
     return;
   }
-  // 旧 state 兜底：只有最早一批的日期与数量。
+  // 旧 state 兜底：只有最早一批的日期与数量，同样保持三档分流并过滤已过期批次（days < 0）。
   const today = new Date(); today.setHours(0, 0, 0, 0);
-  const keyed = list.map(a => {
-    // 后端给的是 RFC3339 带时区；无到期信息（长期包/未刷新）的账号排在最后。
-    let key = null, ms = 0;
-    if (a.credits_earliest_expiry) {
+  const p2 = n => String(n).padStart(2, '0');
+  const groups = [[], [], []];
+  for (const a of list) {
+    let key = null, ms = 0, when = '', days = -1;
+    if (a.credits_earliest_expiry && a.credits_earliest_remaining) {
       const t = new Date(a.credits_earliest_expiry);
-      if (!isNaN(t.getTime())) { ms = t.getTime(); key = ms; }
+      if (!isNaN(t.getTime())) {
+        when = t.getFullYear() + '-' + p2(t.getMonth() + 1) + '-' + p2(t.getDate());
+        days = Math.round((new Date(when + 'T00:00:00') - today) / 86400000);
+        if (days >= 0) { ms = t.getTime(); key = ms; }
+      }
     }
-    return { a, key, ms };
-  });
-  keyed.sort((x, y) => {
-    if (x.key === null && y.key === null) return 0;
-    if (x.key === null) return 1;
-    if (y.key === null) return -1;
-    return x.key - y.key;
-  });
-  const rows = keyed.map(({ a, ms }) => {
-    const nm = esc(a.nickname || String(a.uid || '').slice(0, 8));
-    if (!ms || !a.credits_earliest_remaining) {
-      return '<div class="exp-row"><span class="exp-dot" style="background:var(--ok)"></span>' +
+    groups[expTierOf(a)].push({ a, key, ms, when, days });
+  }
+  const showHeaders = groups[1].length > 0 || groups[2].length > 0;
+  let rows = '';
+  for (let tier = 0; tier < 3; tier++) {
+    const items = groups[tier];
+    if (!items.length) continue;
+    items.sort((x, y) => {
+      if (x.key === null && y.key === null) return 0;
+      if (x.key === null) return 1;
+      if (y.key === null) return -1;
+      return x.key - y.key;
+    });
+    const tierWeekSum = tier === 2 ? 0 : items.reduce((sum, { a, days }) =>
+      days >= 0 && days <= 7 ? sum + Number(a.credits_earliest_remaining || 0) : sum, 0);
+    if (showHeaders) rows += expTierHeader(tier, items.length, tierWeekSum);
+    rows += items.map(({ a, ms, when, days }) => {
+      const nm = esc(a.nickname || String(a.uid || '').slice(0, 8));
+      const badge = tier === 1 ? ' <span class="tag warn">已暂停 · 暂不消耗</span>'
+        : (tier === 2 ? ' <span class="tag mute">已禁用 · 不计入合计</span>' : '');
+      const rowCls = tier === 2 ? 'exp-row exp-disabled' : 'exp-row';
+      if (!ms || days < 0 || !a.credits_earliest_remaining) {
+        return '<div class="' + rowCls + '"><span class="exp-dot" style="background:' + (tier === 2 ? 'var(--ink-3)' : 'var(--ok)') + '"></span>' +
+          '<span class="exp-nm">' + nm + '</span>' +
+          '<span class="exp-main">无近期到期批次' + badge + '</span></div>';
+      }
+      const remain = Number(a.credits_earliest_remaining || 0);
+      const daily = Math.ceil(remain / Math.max(1, days));
+      const cls = tier === 2 ? 'var(--ink-3)' : (days <= 3 ? 'var(--bad)' : days <= 7 ? 'var(--warn)' : 'var(--ok)');
+      const dayWord = days === 0 ? '今天到期' : days === 1 ? '明天到期' : days + ' 天后到期';
+      return '<div class="' + rowCls + '"><span class="exp-dot" style="background:' + cls + '"></span>' +
         '<span class="exp-nm">' + nm + '</span>' +
-        '<span class="exp-main">无近期到期批次</span></div>';
-    }
-    // 与 expDaysLeft 同口径：按本地自然日算，而不是对精确时间戳 ceil（后者会把
-    // 明天/今天各多算一天，日均需耗也随之少一半）。
-    const dt = new Date(ms);
-    const p2 = n => String(n).padStart(2, '0');
-    const when = dt.getFullYear() + '-' + p2(dt.getMonth() + 1) + '-' + p2(dt.getDate());
-    const days = Math.max(0, Math.round((new Date(when + 'T00:00:00') - today) / 86400000));
-    const remain = Number(a.credits_earliest_remaining || 0);
-    const daily = Math.ceil(remain / Math.max(1, days));
-    const cls = days <= 3 ? 'var(--bad)' : days <= 7 ? 'var(--warn)' : 'var(--ok)';
-    const dayWord = days === 0 ? '今天到期' : days === 1 ? '明天到期' : days + ' 天后到期';
-    return '<div class="exp-row"><span class="exp-dot" style="background:' + cls + '"></span>' +
-      '<span class="exp-nm">' + nm + '</span>' +
-      '<span class="exp-main">最近到期 <b>' + esc(when) + '</b>（' + dayWord +
-      '）· 该批 <b>' + fmtTok(remain) + '</b> 积分 · 到期前日均需耗 ≥<b>' +
-      fmtTok(daily) + '</b>' +
-      '<div class="note">仅最早一批，点「检查」看全部到期批次</div>' +
-      '</span></div>';
-  }).join('');
+        '<span class="exp-main">最近到期 <b>' + esc(when) + '</b>（' + dayWord +
+        '）· 该批 <b>' + fmtTok(remain) + '</b> 积分 · 到期前日均需耗 ' +
+        (tier === 2 ? '<b>—</b>' : '≥<b>' + fmtTok(daily) + '</b>') +
+        badge +
+        '<div class="note">仅最早一批，点「检查」看全部到期批次</div>' +
+        '</span></div>';
+    }).join('');
+  }
+  const disCount = groups[2].length;
   $('expList').innerHTML = rows || '<div class="empty">没有账号</div>';
-  $('expNote').textContent = snapshotNoteText(list.length, d);
+  $('expNote').textContent = snapshotNoteText(list.length - disCount, d, disCount);
   $('expBox').hidden = false;
+}
+
+function expSnapAccount(a) {
+  const bs = a.credits_expiry_buckets || [];
+  let packages;
+  if (bs.length) {
+    packages = bs.map(b => ({ end_time: (b.date || '') + 'T00:00:00', remain: b.remain }));
+  } else {
+    const dt = a.credits_earliest_expiry ? new Date(a.credits_earliest_expiry) : null;
+    const p2 = n => String(n).padStart(2, '0');
+    const day = (dt && !isNaN(dt.getTime()))
+      ? dt.getFullYear() + '-' + p2(dt.getMonth() + 1) + '-' + p2(dt.getDate())
+      : '';
+    packages = (day && a.credits_earliest_remaining)
+      ? [{ end_time: day + 'T00:00:00', remain: a.credits_earliest_remaining }]
+      : [];
+  }
+  return {
+    uid: a.uid,
+    nickname: a.nickname,
+    realm: a.realm,
+    disabled: !!a.disabled,
+    paused: !!a.paused,
+    packages,
+  };
+}
+function mergeExpiryAccounts(liveList) {
+  const live = Array.isArray(liveList) ? liveList : [];
+  const ov = (typeof overviewData !== 'undefined' && overviewData && Array.isArray(overviewData.accounts))
+    ? overviewData.accounts
+    : null;
+  if (!ov) return live;
+  const ovByUID = new Map(ov.map(a => [a.uid, a]));
+  const seen = new Set();
+  const out = live.map(a => {
+    seen.add(a.uid);
+    const s = ovByUID.get(a.uid);
+    if (!s) return a;
+    return Object.assign({}, a, { disabled: !!s.disabled, paused: !!s.paused });
+  });
+  for (const s of ov) {
+    if (!s || seen.has(s.uid)) continue;
+    out.push(expSnapAccount(s));
+  }
+  return out;
+}
+function expTierSignature(accounts) {
+  return (accounts || [])
+    .map(s => (s && s.uid) + ':' + (s && s.disabled ? 'D' : (s && s.paused ? 'P' : 'A')))
+    .sort()
+    .join('|');
+}
+
+function expTierOf(a) {
+  if (a && a.disabled) return 2;
+  if (a && a.paused) return 1;
+  return 0;
+}
+function expTierHeader(tier, count, weekSum) {
+  const sumTxt = weekSum > 0 ? ' · 7 天内合计 ' + fmtTok(weekSum) : '';
+  if (tier === 0) return '<div class="exp-tier-hd">可用账号（' + count + '）' + sumTxt + '</div>';
+  if (tier === 1) return '<div class="exp-tier-hd warn">已暂停账号（' + count + ' · 照常计入合计）' + sumTxt + '</div>';
+  return '<div class="exp-tier-hd mute">已禁用账号（' + count + ' · 不计入合计）</div>';
 }
 
 // snapshotNoteText 快照卡片的数据新鲜度标注。界面本身 5 秒轮询一次，但卡片数据
 // 只随余额后台刷新更新（默认每 5 分钟）——不标出来的话，5 秒级的界面刷新会让人
 // 误以为数据也是 5 秒级新鲜。放在 renderExpirySnapshot 之后：前端 harness 按
 // 「renderExpirySnapshot 起」切片求值，函数声明提升让它在同一切片内可用。
-function snapshotNoteText(count, d) {
+function snapshotNoteText(count, d, disabledCount) {
+  const dis = Number(disabledCount) || 0;
+  const head = dis > 0 ? count + ' 个账号（不含 ' + dis + ' 个已禁用）' : count + ' 个账号';
   const iv = Number(d && d.balance_refresh_sec) || 0;
   const at = d && d.balance_refreshed_at ? new Date(d.balance_refreshed_at).getTime() : 0;
   if (iv <= 0) {
-    return count + ' 个账号 · 快照（来自本地状态 · 未开启后台刷新，点「检查」拉实时明细）';
+    return head + ' · 快照（来自本地状态 · 未开启后台刷新，点「检查」拉实时明细）';
   }
   const every = iv % 60 === 0 ? iv / 60 + ' 分钟' : iv + ' 秒';
   let tail = '每 ' + every + '后台刷新';
@@ -3410,7 +3860,7 @@ function snapshotNoteText(count, d) {
     const min = Math.floor((Date.now() - at) / 60000);
     tail += '，' + (min < 1 ? '刚刚更新' : min + ' 分钟前更新');
   }
-  return count + ' 个账号 · 快照（' + tail + '，点「检查」拉实时明细）';
+  return head + ' · 快照（' + tail + '，点「检查」拉实时明细）';
 }
 
 async function loadExpiry(force) {

@@ -166,9 +166,9 @@ type Config struct {
 		// 默认值已对齐官方 WorkBuddy 桌面形态（三段式），用户仍可配完全自定义值改写。
 		UserAgent string `json:"user_agent"`
 		// ClientVersion WorkBuddy 客户端版本段（出站 UA 的 `<brand>/<ver>` 与归属头
-		// X-IDE-Version、X-Client-Version）。空 = 内置默认（对齐官方 CN 5.12.3 分发包）。
+		// X-IDE-Version、X-Client-Version）。空 = 内置默认（对齐官方 CN 5.13.2 分发包）。
 		ClientVersion string `json:"client_version"`
-		// CliVersion 出站 UA 中 `CLI/<ver>` 段的版本。空 = 内置默认（官方 5.12.3 内置 CLI 2.181.0）。
+		// CliVersion 出站 UA 中 `CLI/<ver>` 段的版本。空 = 内置默认（官方 5.13.2 内置 CLI 2.185.0）。
 		CliVersion string `json:"cli_version"`
 		// ModelsProbeUACN / ModelsProbeUAGlobal /v3/config 目录探测专用 UA 覆盖。
 		// 空 = 内置默认（CN: CodeBuddyIDE/4.12.4；global: 与 chat 相同的 desktop UA）。
@@ -176,9 +176,9 @@ type Config struct {
 		ModelsProbeUACN     string `json:"models_probe_ua_cn"`
 		ModelsProbeUAGlobal string `json:"models_probe_ua_global"`
 		// ClientVersionGlobal 国际版（global realm）专用客户端版本段。
-		// CN 与 intl 两条独立发版线（2026-12：CN 5.12.3 / intl 5.12.3）。空 = 内置默认 5.12.3。
+		// CN 与 intl 两条独立发版线（CN 5.13.2 / intl 5.12.5）。空 = 内置默认 5.12.5。
 		ClientVersionGlobal string `json:"client_version_global"`
-		// CliVersionGlobal 国际版专用 `CLI/<ver>` 段。空 = 内置默认 2.181.0。
+		// CliVersionGlobal 国际版专用 `CLI/<ver>` 段。空 = 内置默认 2.181.0（CN 内置 CLI 2.185.0，新线 2.191.3）。
 		CliVersionGlobal string `json:"cli_version_global"`
 		// ClientName 用量归属头取值（X-Product / X-IDE-Name / X-IDE-Type / X-IDE-Version）。
 		// 空 = 旧行为 X-Product="SaaS" 不设 X-IDE-*；配 "WorkBuddy" 则四头跟随。
@@ -197,6 +197,12 @@ type Config struct {
 	Features struct {
 		// SanitizeBlacklistFingerprints 出站请求体黑名单指纹脱敏（默认 true；false 完全还原）。
 		SanitizeBlacklistFingerprints bool `json:"sanitize_blacklist_fingerprints"`
+		// RedactEnabled 启用出站敏感词脱敏（默认 false）。
+		RedactEnabled bool `json:"redact_enabled"`
+		// RedactWords 脱敏词表；空 = 内置默认词表。
+		RedactWords []string `json:"redact_words,omitempty"`
+		// RedactAllow 脱敏白名单（命中时不替换）。
+		RedactAllow []string `json:"redact_allow,omitempty"`
 	} `json:"features"`
 
 	Models struct {
@@ -259,6 +265,9 @@ type Config struct {
 		// tier 0（免费）/ tier 1（无观测）不受限；签到回血越过 floor 自动恢复。
 		// 默认 0 = 关闭；负值钳 0。
 		CreditFloor int64 `json:"credit_floor"`
+		// CreditFloorSoft 积分软保底：当 > credit_floor 且 credit_floor <= credits < credit_floor_soft 时，
+		// 仅对新会话（非粘性选号）拦截收费模型，粘性续写放行以保住前缀缓存。默认 0；负值钳 0。
+		CreditFloorSoft int64 `json:"credit_floor_soft"`
 		// CrossDomainFallback 裸模型名跨域回退开关（issue #135），默认 false（零回归）。
 		// 开启后：请求模型名不带 realm 前缀时，首选域（cn）选不到可用账号（账号级冷却/
 		// 熔断/在途占满，或该域账号对这个模型 11102 后进入模型级负缓存）会自动改用
@@ -615,6 +624,11 @@ func (c *Config) normalize() error {
 	if c.Pool.CreditFloor < 0 {
 		c.Pool.CreditFloor = 0
 	}
+	if c.Pool.CreditFloorSoft < 0 {
+		c.Pool.CreditFloorSoft = 0
+	}
+	c.Features.RedactWords = trimNonEmptySlice(c.Features.RedactWords)
+	c.Features.RedactAllow = trimNonEmptySlice(c.Features.RedactAllow)
 	if c.Pool.BreakerThreshold <= 0 {
 		c.Pool.BreakerThreshold = 3
 	}
@@ -791,6 +805,23 @@ func checkHourRange(field, switchKey string, hours []int) error {
 		}
 	}
 	return nil
+}
+
+// trimNonEmptySlice 对字符串切片去空白并丢弃空项，全空时返回 nil。
+func trimNonEmptySlice(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		if s = strings.TrimSpace(s); s != "" {
+			out = append(out, s)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // splitCSV 逗号分隔 → 去空白、丢空项（WB2A_DNS 用）。

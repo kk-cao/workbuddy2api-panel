@@ -98,6 +98,8 @@ type MarkupRepair struct {
 	seen         int    // 识别到的标记块数（含被拒绝的）
 	rejected     int    // 识别到但未转换的块数（观测/排障用）
 	converted    int    // 已还原的调用数（观测用）
+	orphan       int    // 块外剥离的孤立闭合标记数
+	hasVisible   bool   // 是否曾透出过非空白可见正文
 }
 
 // NewMarkupRepair 按客户端声明的工具名构造修复器。
@@ -141,11 +143,30 @@ func (r *MarkupRepair) Rejected() int {
 	return r.rejected
 }
 
+// Orphan 返回块外已剥离的孤立闭合标记数。
+func (r *MarkupRepair) Orphan() int {
+	if r == nil {
+		return 0
+	}
+	return r.orphan
+}
+
+// OrphanOnly 报告当前是否仅见过孤立 DSML 闭标签（无可见正文、无已还原工具调用）。
+func (r *MarkupRepair) OrphanOnly() bool {
+	return r != nil && r.orphan > 0 && !r.hasVisible && r.converted == 0
+}
+
+func (r *MarkupRepair) noteVisible(s string) {
+	if !r.hasVisible && strings.TrimSpace(s) != "" {
+		r.hasVisible = true
+	}
+}
+
 // Feed 吃进一段正文增量，返回「应当作为正文透出的部分」与「还原出来的工具调用」。
 // 调用方必须把返回的正文按原顺序写出，并把返回的调用按出现顺序转成 tool_call。
 //
 // 不变量：所有 Feed 的入参拼接后，等于「所有返回的正文 + Flush() + 被成功转换的
-// 标记块原文」。即除了被转换掉的标记块本身，一个字节都不会丢。
+// 标记块原文 + 被剥离的孤立闭合标记原文」。
 func (r *MarkupRepair) Feed(text string) (string, []MarkupCall) {
 	if !r.Enabled() {
 		return text, nil
@@ -156,19 +177,35 @@ func (r *MarkupRepair) Feed(text string) (string, []MarkupCall) {
 	var calls []MarkupCall
 	for {
 		if !r.inBlock {
-			i := markupStartCandidate(s)
-			if i < 0 {
+			openIdx := markupStartCandidate(s)
+			closeIdx, closeLen, closePartial := markupOrphanCloseCandidate(s)
+			if openIdx < 0 && closeIdx < 0 {
+				r.noteVisible(s)
 				emit.WriteString(s)
 				break
 			}
-			if len(s)-i < len(markupOpen) {
+			// 两者同时出现时，处理位置更靠前的那个。
+			if closeIdx >= 0 && (openIdx < 0 || closeIdx < openIdx) {
+				r.noteVisible(s[:closeIdx])
+				emit.WriteString(s[:closeIdx])
+				if closePartial {
+					r.hold = s[closeIdx:]
+					break
+				}
+				r.orphan++
+				s = s[closeIdx+closeLen:]
+				continue
+			}
+			if len(s)-openIdx < len(markupOpen) {
 				// 起点被截断在增量边界（上游把标记切成了两片）：留到下一片再判定。
-				emit.WriteString(s[:i])
-				r.hold = s[i:]
+				r.noteVisible(s[:openIdx])
+				emit.WriteString(s[:openIdx])
+				r.hold = s[openIdx:]
 				break
 			}
-			emit.WriteString(s[:i])
-			s = s[i+len(markupOpen):]
+			r.noteVisible(s[:openIdx])
+			emit.WriteString(s[:openIdx])
+			s = s[openIdx+len(markupOpen):]
 			r.inBlock = true
 			continue
 		}
@@ -176,8 +213,9 @@ func (r *MarkupRepair) Feed(text string) (string, []MarkupCall) {
 		if k < 0 {
 			if len(s) > markupMaxBlockBytes {
 				// 超长未闭合：不是标记，原文回吐并退出块态。
-				emit.WriteString(markupOpen)
-				emit.WriteString(s)
+				chunk := markupOpen + s
+				r.noteVisible(chunk)
+				emit.WriteString(chunk)
 				r.inBlock = false
 				break
 			}
@@ -195,9 +233,9 @@ func (r *MarkupRepair) Feed(text string) (string, []MarkupCall) {
 		}
 		// 块内不是纯调用（夹带正文 / 工具名不合规 / 参数畸形）：原文回吐，绝不吞字节。
 		r.rejected++
-		emit.WriteString(markupOpen)
-		emit.WriteString(inner)
-		emit.WriteString(markupClose)
+		chunk := markupOpen + inner + markupClose
+		r.noteVisible(chunk)
+		emit.WriteString(chunk)
 	}
 	return emit.String(), calls
 }
@@ -214,7 +252,109 @@ func (r *MarkupRepair) Flush() string {
 	}
 	r.hold = ""
 	r.inBlock = false
+	r.noteVisible(out)
 	return out
+}
+
+// matchPipeAt 在 s[pos:] 处匹配一个竖线（半角 '|' 或全角 '｜'），返回消耗字节数与是否处于跨 chunk 前缀。
+func matchPipeAt(s string, pos int) (n int, prefix bool) {
+	if pos >= len(s) {
+		return 0, true
+	}
+	if s[pos] == '|' {
+		return 1, false
+	}
+	const fullPipe = "\uFF5C"
+	rest := s[pos:]
+	if len(rest) >= len(fullPipe) {
+		if rest[:len(fullPipe)] == fullPipe {
+			return len(fullPipe), false
+		}
+		return 0, false
+	}
+	if strings.HasPrefix(fullPipe, rest) {
+		return 0, true
+	}
+	return 0, false
+}
+
+// matchLiteralAt 在 s[pos:] 处匹配固定字面量 lit，返回是否完整匹配及是否被截断为前缀。
+func matchLiteralAt(s string, pos int, lit string) (ok bool, prefix bool) {
+	rest := s[pos:]
+	if len(rest) >= len(lit) {
+		return rest[:len(lit)] == lit, false
+	}
+	return false, strings.HasPrefix(lit, rest)
+}
+
+var orphanCloseSuffixes = [...]string{"calls>", "invoke>", "parameter>"}
+
+// matchOrphanCloseAt 检查 s 开头是否匹配孤立闭合标记（支持全角｜/半角|容错与混排），
+// 返回 (完整匹配字节数, 是否为截断前缀)。
+func matchOrphanCloseAt(s string) (matchLen int, isPrefix bool) {
+	ok, pfx := matchLiteralAt(s, 0, "</")
+	if !ok {
+		return 0, pfx
+	}
+	pos := 2
+	for i := 0; i < 2; i++ {
+		n, p := matchPipeAt(s, pos)
+		if p {
+			return 0, true
+		}
+		if n == 0 {
+			return 0, false
+		}
+		pos += n
+	}
+	ok, pfx = matchLiteralAt(s, pos, "DSML")
+	if !ok {
+		return 0, pfx
+	}
+	pos += 4
+	for i := 0; i < 2; i++ {
+		n, p := matchPipeAt(s, pos)
+		if p {
+			return 0, true
+		}
+		if n == 0 {
+			return 0, false
+		}
+		pos += n
+	}
+	ok, pfx = matchLiteralAt(s, pos, " ")
+	if !ok {
+		return 0, pfx
+	}
+	pos++
+	anyPrefix := false
+	for _, suf := range orphanCloseSuffixes {
+		ok, pfx := matchLiteralAt(s, pos, suf)
+		if ok {
+			return pos + len(suf), false
+		}
+		if pfx {
+			anyPrefix = true
+		}
+	}
+	return 0, anyPrefix
+}
+
+// markupOrphanCloseCandidate 返回 s 中最早的孤立闭合标记候选（完整或截断前缀）。
+func markupOrphanCloseCandidate(s string) (idx, matchLen int, partial bool) {
+	for i := 0; i < len(s); i++ {
+		if s[i] != '<' {
+			continue
+		}
+		n, pfx := matchOrphanCloseAt(s[i:])
+		if n > 0 {
+			return i, n, false
+		}
+		if pfx {
+			return i, 0, true
+		}
+	}
+	return -1, 0, false
 }
 
 // markupStartCandidate 返回 s 中最早的「可能是 markupOpen 起点」的下标：该位置之后
@@ -425,19 +565,22 @@ func RepairAggregatedResponse(resp map[string]any, allowed map[string]bool, allo
 		if !ok {
 			continue
 		}
-		if tcs, ok := msg["tool_calls"].([]any); ok && len(tcs) > 0 {
+		if hasNonEmptyToolCalls(msg["tool_calls"]) {
 			continue
 		}
 		if fr, _ := c["finish_reason"].(string); fr != "stop" {
 			continue
 		}
 		text, _ := msg["content"].(string)
-		if text == "" || !strings.Contains(text, markupPipe) {
+		if text == "" {
 			continue
 		}
 		emit, calls := r.Feed(text)
 		emit += r.Flush()
 		if len(calls) == 0 {
+			if r.Orphan() > 0 {
+				msg["content"] = emit
+			}
 			continue
 		}
 		msg["content"] = emit
