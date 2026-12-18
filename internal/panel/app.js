@@ -2659,7 +2659,7 @@ function renderUsage(d) {
     usKpi(fmtTok(reqs), '请求数', 'c-accent',
       errs ? '其中失败 ' + errs + ' 次' : '全部成功') +
     usKpi(fmtTok(total), '总 token', 'c-accent kpi-unit-toggle',
-      'prompt（输入） ' + usPct(pt, total) + ' · completion（输出） ' + usPct(ct, total),
+      '输入 ' + usPct(pt, total) + ' · 输出 ' + usPct(ct, total),
       '<div class="kbar"><i style="width:' + pctW(pt) + ';background:var(--accent)"></i>' +
       '<i style="width:' + pctW(ct) + ';background:var(--ok)"></i></div>',
       'data-unit-toggle="1" title="点击切换数量单位（k/m/b ⇄ 万/亿）"') +
