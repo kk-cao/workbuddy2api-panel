@@ -27,6 +27,7 @@ const searchToolLabel = "WorkBuddy搜索工具"
 
 // searchFailure 轮转全部失败后的出口状态（由调用方渲染成对应协议的错误形态）。
 type searchFailure struct {
+	stop   *upstream.Error
 	status int
 	msg    string
 	hint   string
@@ -66,6 +67,15 @@ func (h *Handler) runSearch(ctx context.Context, query string, maxResults int, m
 			break
 		}
 		tried[acct.UID] = true
+		if wait, paused := h.restrict.paused(acct.Realm()); paused {
+			return nil, &searchFailure{status: 503, msg: "search temporarily paused for this region", stop: &upstream.Error{RetryAfter: wait}}
+		}
+		if h.wafIP.active() {
+			return nil, &searchFailure{status: 503, msg: "upstream firewall hold", stop: &upstream.Error{NoRetry: true}}
+		}
+		if wait := h.OperationWait(acct, upstream.OpSearch); wait > 0 {
+			return nil, &searchFailure{status: 429, msg: "search temporarily paused", stop: &upstream.Error{RetryAfter: wait}}
+		}
 		// 在途租约：与 chat 共用同一名额池。搜索也是真实上游调用，不占名额会让
 		// 搜索流量绕过 MaxInFlight 限流。
 		if !h.cfg.Pool.Acquire(acct.UID) {
@@ -77,9 +87,10 @@ func (h *Handler) runSearch(ctx context.Context, query string, maxResults int, m
 		// token 临近过期先刷新：搜索与 chat 共用同一 accessToken，把过期 token
 		// 打到搜索端点会换回 401，被 applyErrorPolicy 当账号故障处置、误伤健康号。
 		credGen := h.cfg.Pool.CredGen(acct.UID)
-		didRefresh, rerr := h.cfg.Upstream.RefreshTokenIfNeeded(acct, h.cfg.RefreshSkew)
-		if rerr != nil {
-			h.cfg.Upstream.ObserveMaintenanceError(acct, rerr)
+		didRefresh, rerr, denied := h.refreshForDispatch(acct)
+		if denied != nil {
+			h.cfg.Pool.Release(acct.UID)
+			return nil, &searchFailure{status: denied.Status, msg: denied.Msg, stop: denied}
 		}
 		if !h.cfg.Pool.DispatchStillAllowed(acct) {
 			h.cfg.Pool.Release(acct.UID)
@@ -136,6 +147,13 @@ func (h *Handler) runSearch(ctx context.Context, query string, maxResults int, m
 		if serr == nil {
 			return out, nil
 		}
+		if stop := h.stopOnRefusal(acct, upstream.OpSearch, serr); stop != nil {
+			if stop.Kind == upstream.ErrWafBlock {
+				h.wafIP.noteWaf(acct.UID)
+				h.applyErrorPolicy(acct.UID, stop.Kind, stop.Msg, "", stop)
+			}
+			return nil, &searchFailure{status: stop.Status, msg: stop.Msg, stop: stop}
+		}
 		lastErr = serr
 		var ue *upstream.Error
 		if errors.As(serr, &ue) {
@@ -160,7 +178,12 @@ func (h *Handler) runSearch(ctx context.Context, query string, maxResults int, m
 	// 让运维在一个字段里就能分清「池子没号」和「上游报错」。
 	hint := upstream.NoHealthyAccountHint()
 	if lastErr == nil {
+		var stop *upstream.Error
+		if wait := h.cfg.Pool.RetryAfter("", ""); wait > 0 {
+			stop = &upstream.Error{RetryAfter: wait}
+		}
 		return nil, &searchFailure{
+			stop:   stop,
 			status: http.StatusServiceUnavailable,
 			msg:    "all accounts are temporarily unavailable, please retry later",
 			hint:   hint,

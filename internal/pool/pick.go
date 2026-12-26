@@ -1,4 +1,4 @@
-// 选号：Pick 簇（healthy 成本分层 + 快过期虚拟实例权重 + 全冷却兜底 + 在途占满过滤）。
+// 选号只使用已恢复且有空余名额的账号。
 package pool
 
 import (
@@ -83,12 +83,8 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
 		cands = exclusiveHeld
 	}
 	if len(cands) == 0 {
-		// 全冷却兜底：无 healthy 候选时，从冷却账号里选 until 最早到期的一个
-		// （熔断/冷却共用 expiry 口径，取较早截止者）。禁用的账号永不参与兜底。
-		if p.strategyForRealmLocked(realm) != WeightedRandom {
-			return nil // 有序策略等待恢复，不提前试探仍在冷却中的账号。
-		}
-		return p.pickEarliestExpiryLocked(tried, now, realm, reqModel)
+		// Never probe a rate limit, breaker or degraded account with a user request.
+		return nil
 	}
 	// top5 短名单按权重降序截断（而非 credits 单纯降序）：否则闲置补偿根本进不了
 	// 短名单决策，低 credits 但久置的账号会永远排不进 top5。
@@ -334,58 +330,6 @@ func (p *Pool) exclusiveBlockedForRealmModel(e *entry, model, realm string) bool
 	}
 	paid, known := p.exclusivePaidOf(e.a.UID)
 	return known && !paid
-}
-
-// pickEarliestExpiryLocked 全冷却兜底：在非禁用的软冷却/熔断账号中选截止最早的一个。
-// 分级：disabled 永不参与；CoolHard（余额耗尽，等签到的号）同样排除——调了必 402，浪费轮换并产生噪音日志；
-// CoolSoft 与熔断号允许参与（可能已恢复，失败成本仅一轮换）。
-// 被 tried 排除、在途占满的账号同样跳过（维持请求级轮换 + 租约语义）。无任何可用返回 nil。
-//
-// 积分保底同样在此生效（model 非空时）：floor 把健康号全部拦掉后 cands 为空会走到
-// 这里，若兜底不看保底，触底号会被「捞回来」继续接收费模型——表现为同一条
-// floor WARN 反复刷同一个号（实测：credits=1 < floor=150 仍持续中选）。
-// 兜底是**最后一道**选号路径，保底在它之前挡不住就等于没挡。
-func (p *Pool) pickEarliestExpiryLocked(tried map[string]bool, now time.Time, realm, model string) *auth.Auth {
-	var best *entry
-	for uid, e := range p.byUID {
-		if tried != nil && tried[uid] {
-			continue
-		}
-		if realm != "" && e.a.Realm() != realm {
-			continue // 域过滤：池内跨 realm 的冷却账号不参与本 realm 兜底
-		}
-		if e.disabled || e.paused {
-			continue // 禁用/暂停选号的账号永不参与兜底
-		}
-		if e.coolKind == CoolHard && !e.until.IsZero() && now.Before(e.until) {
-			continue // 余额耗尽号（处于有效 hard 冷却期）不参与兜底：等签到恢复，调了必 402
-		}
-		if p.floorBlockedForRealmModel(e, model, realm, now) {
-			continue // 积分保底：触底号不接收费模型（兜底路径同判据）
-		}
-		if p.inFlightFull(e) {
-			continue
-		}
-		exp := e.expiry(now)
-		if exp.IsZero() {
-			continue
-		}
-		if best == nil || exp.Before(best.expiry(now)) {
-			best = e
-		}
-	}
-	if best == nil {
-		return nil
-	}
-	log.Printf("WARN: [pool] fallback_earliest_expiry acct=%s until=%s kind=%s", logfmt.Label(best.a.UID, best.a.Nickname), best.expiry(now).Format(time.RFC3339), best.fallbackKind(now))
-	best.lastUsed = time.Now()
-	// 兜底同样是「选中」，必须与 pick() 正常路径、粘性命中路径（PickByUIDForModel）
-	// 一样推进 usedSeq/pickSeq：否则被兜底反复选中的账号 usedSeq 恒为 0，在 pick 的
-	// LRU 兜底（按 usedSeq 取最旧）眼里永远是「最旧」，刚被用过就被立刻再选——
-	// 防集中/防惊群失效（entry.usedSeq 契约：每次被选中时取 p.pickSeq 自增值）。
-	p.pickSeq++
-	best.usedSeq = p.pickSeq
-	return best.a
 }
 
 // inFlightFull 报告账号是否已占满在途名额（上限按 realm 分档，见 inFlightLimit；

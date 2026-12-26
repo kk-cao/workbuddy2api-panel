@@ -54,6 +54,7 @@ func TestMaintenanceRefusalStopsFollowups(t *testing.T) {
 			{"business-429", 200, `{"code":429,"msg":"busy"}`, "", "", false},
 			{"business-403", 200, `{"code":403,"msg":"denied"}`, "", "", false},
 			{"nested-account", 200, `{"error":{"code":11140,"message":"unusual activity"}}`, "", "", true},
+			{"data-account", 200, `{"code":0,"data":{"error":{"code":"11140","message":"unusual activity"}}}`, "", "", true},
 			{"text-code", 200, `{"code":"429","retry_policy":{"retry":false}}`, "", "", false},
 			{"nested-wait", 200, `{"error":{"code":"429","retry_after":7200}}`, "", "", false},
 		} {
@@ -68,6 +69,14 @@ func TestMaintenanceRefusalStopsFollowups(t *testing.T) {
 					fmt.Fprint(w, tc.body)
 				})
 				s.RunBalanceRefreshNow()
+				if tc.name == "forbidden" || tc.name == "business-403" {
+					s.RunBalanceRefreshNow()
+					_, _, _, _ = h.cfg.Upstream.CreditPackages(a)
+					if hits.Load() != 1 || !h.AllowMaintenance(a) || h.OperationWait(a, upstream.OpBalance) < 5*time.Hour {
+						t.Fatal("permission refusal must pause only the affected service")
+					}
+					return
+				}
 				s.RunCheckinNow()
 				s.RunKeepaliveNow()
 				s.RunBalanceRefreshNow()
@@ -91,13 +100,13 @@ func TestMaintenanceRefusalStopsFollowups(t *testing.T) {
 func TestMaintenanceRechecksBeforeNextRPC(t *testing.T) {
 	for _, global := range []bool{false, true} {
 		var hits atomic.Int32
-		var pl *pool.Pool
+		var pl atomic.Pointer[pool.Pool]
 		h, s, a := maintenanceFixture(t, global, func(w http.ResponseWriter, r *http.Request) {
 			hits.Add(1)
-			pl.Pause("fixture")
+			pl.Load().Pause("fixture")
 			fmt.Fprint(w, `{"code":0,"data":{"active":true,"today_checked_in":false}}`)
 		})
-		pl = h.cfg.Pool
+		pl.Store(h.cfg.Pool)
 		s.RunCheckinNow()
 		s.RunKeepaliveNow()
 		if h.AllowMaintenance(a) || hits.Load() != 1 {
@@ -122,21 +131,22 @@ func TestMaintenanceRealmAndDisabledUS(t *testing.T) {
 		t.Fatalf("CN gate did not isolate a restriction wave, requests=%d", n.Load())
 	}
 	h.cfg.GlobalEnabled = false
+	previous := auth.GlobalEnabled()
 	auth.SetGlobalEnabled(false)
-	defer auth.SetGlobalEnabled(true)
+	defer auth.SetGlobalEnabled(previous)
 	_, _, _ = h.cfg.Upstream.UserResource(us)
 	if n.Load() != 2 || h.AllowMaintenance(us) {
 		t.Fatal("disabled US leaked to CN")
 	}
 }
 
-func TestChatRefusalAlsoStopsBackground(t *testing.T) {
+func TestChatFirewallAndAccountRateStopBackground(t *testing.T) {
 	for _, status := range []int{403, 429} {
 		var hits atomic.Int32
 		h, s, a := maintenanceFixture(t, false, func(w http.ResponseWriter, r *http.Request) {
 			hits.Add(1)
 			w.WriteHeader(status)
-			fmt.Fprint(w, `{"msg":"denied"}`)
+			fmt.Fprint(w, "access denied")
 		})
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.2","messages":[{"role":"user","content":"hi"}]}`)))
@@ -202,15 +212,20 @@ func TestKeepaliveRefusalWithTruncatedBody(t *testing.T) {
 	var hits atomic.Int32
 	h, s, a := maintenanceFixture(t, false, func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)
+		if !strings.HasSuffix(r.URL.Path, "/token/refresh") {
+			fmt.Fprint(w, `{"code":0,"data":{"Response":{"Data":{"Accounts":[]}}}}`)
+			return
+		}
 		w.Header().Set("Content-Length", "100")
 		w.Header().Set("Retry-After", "7200")
 		w.WriteHeader(429)
 		fmt.Fprint(w, `{"code":11140,"msg":"unusual activity"`)
 	})
 	s.RunKeepaliveNow()
+	s.RunKeepaliveNow()
 	s.RunBalanceRefreshNow()
 	st, _ := h.cfg.Pool.Status(a.UID)
-	if hits.Load() != 1 || st.Disabled || h.AllowMaintenance(a) {
+	if hits.Load() != 2 || st.Disabled || !h.AllowMaintenance(a) || h.OperationWait(a, upstream.OpRefresh) < 119*time.Minute {
 		t.Fatalf("truncated body: calls=%d disabled=%v", hits.Load(), st.Disabled)
 	}
 }

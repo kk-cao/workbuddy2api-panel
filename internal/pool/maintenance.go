@@ -42,12 +42,84 @@ func (p *Pool) CanMaintain(a *auth.Auth) bool {
 		(e.coolKind != CoolHard && now.Before(e.until)) {
 		return false
 	}
-	for _, m := range e.modelCooldowns {
-		if !m.AuditOnly && m.Hits == 0 && now.Before(m.Until) {
-			return false
+	// A model-specific rejection is not a refusal to reconcile the account.
+	return true
+}
+
+// Only fixed operation names are stored, never URLs, model names, or request data.
+func activeHolds(holds map[string]time.Time, now time.Time) map[string]time.Time {
+	var out map[string]time.Time
+	for op, until := range holds {
+		if now.Before(until) {
+			if out == nil {
+				out = make(map[string]time.Time)
+			}
+			out[op] = until
 		}
 	}
-	return true
+	return out
+}
+
+func (p *Pool) HoldOperation(a *auth.Auth, op string, wait time.Duration) {
+	if a == nil || op == "" || wait <= 0 {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e := p.byUID[a.UID]
+	if e == nil || e.a != a || e.disabled {
+		return
+	}
+	until := time.Now().Add(wait)
+	if until.After(e.operationHolds[op]) {
+		if e.operationHolds == nil {
+			e.operationHolds = make(map[string]time.Time)
+		}
+		e.operationHolds[op] = until
+		p.dirty.Store(true)
+	}
+}
+
+func (p *Pool) OperationWait(a *auth.Auth, op string) time.Duration {
+	if a == nil || op == "" {
+		return 0
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if e := p.byUID[a.UID]; e != nil && e.a == a {
+		return max(0, time.Until(e.operationHolds[op]))
+	}
+	return 0
+}
+
+// RetryAfter returns the first actual recovery time when all active accounts
+// are cooling. An account can only be used after ALL its applicable waits.
+func (p *Pool) RetryAfter(realm, model string) time.Duration {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	now := time.Now()
+	var earliest time.Time
+	for _, e := range p.byUID {
+		if e.disabled || e.paused || realm != "" && e.a.Realm() != realm {
+			continue
+		}
+		until := e.until
+		for _, t := range []time.Time{e.breakerUntil, e.degradeUntil} {
+			if t.After(until) {
+				until = t
+			}
+		}
+		if m := e.modelCooldowns[model]; !m.AuditOnly && m.Until.After(until) {
+			until = m.Until
+		}
+		if !now.Before(until) {
+			return 0
+		}
+		if earliest.IsZero() || until.Before(earliest) {
+			earliest = until
+		}
+	}
+	return max(0, earliest.Sub(now))
 }
 
 // StopMaintenance never shortens a wait or marks a replacement login as

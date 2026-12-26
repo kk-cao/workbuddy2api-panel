@@ -34,25 +34,25 @@ import (
 type ErrKind int
 
 const (
-	ErrNone           ErrKind = iota // 成功
-	ErrHardCredit                    // 余额不足（402 或 body 关键词）→ 长冷却
-	ErrSoftRate                      // 429 软限流 → 短冷却
-	ErrSessionDead                   // 401 + 12153 offline session 失效 → 禁用
-	ErrNotFound                      // 404 上游偶发 → 短冷却，不累计错误计数（防雪崩）
-	ErrServer                        // 5xx 上游故障
-	ErrContentBlocked                // 内容策略拦截（400 + 审核文案）→ 不罚账号，走降级重试
-	ErrBadParams                     // 请求体解析失败（400 + Unmarshal chat params failed / 11101 / 11129 / 11152）→ 请求级错误：不罚号、不轮转，末端 400 透传原文
-	ErrEmptyContent                  // 11151「a message has empty content」→ 请求级错误：不罚号、不轮转，末端 400
-	ErrToolMismatch                  // 11148「tool_call_sequence_broken / tool calls and tool results do not match」→ 请求级错误：不罚号、不轮转，末端 400
-	ErrModelParamInvalid             // 11133「model_param_invalid」→ 请求级错误：不罚号、不轮转，末端 400
-	ErrAccountFault                  // 账号级授权/配额故障（11140 request illegal / 14017 trial not activated）→ 冷却轮换或停手禁用
-	ErrChannelRefused                // 11128 request illegal 通道校验失败（上游认为请求不是官方客户端发的）→ 不罚账号，请求级快速失败
-	ErrModelBlocked                  // 11102「该后端无此模型」/ 11158「该账号类型无此模型权限」→ (账号,模型) 负缓存避让
-	ErrWafBlock                      // 403 + 非业务信封体（APISIX WAF 拦截页/空体）→ 账号软冷却 + 抖动退避
-	ErrPromptTooLong                 // 11115「prompt is too long」→ 请求级错误（上下文超限是请求的问题非账号的问题）：不罚号、不轮转，末端透传原文
-	ErrImageInvalid                  // 图片请求格式/数据无效 → 请求级错误：不罚号、不轮转，末端透传原文
-	ErrUpstreamBusy                  // 6021「queue.full.title」渠道级容量满载（非账号问题）→ 不罚号、不轮转，末端 503 + upstream_busy
-	ErrClient                        // 其他 4xx / 业务错误
+	ErrNone              ErrKind = iota // 成功
+	ErrHardCredit                       // 余额不足（402 或 body 关键词）→ 长冷却
+	ErrSoftRate                         // 429 软限流 → 短冷却
+	ErrSessionDead                      // 401 + 12153 offline session 失效 → 禁用
+	ErrNotFound                         // 404 上游偶发 → 短冷却，不累计错误计数（防雪崩）
+	ErrServer                           // 5xx 上游故障
+	ErrContentBlocked                   // 内容策略拦截（400 + 审核文案）→ 不罚账号，走降级重试
+	ErrBadParams                        // 请求体解析失败（400 + Unmarshal chat params failed / 11101 / 11129 / 11152）→ 请求级错误：不罚号、不轮转，末端 400 透传原文
+	ErrEmptyContent                     // 11151「a message has empty content」→ 请求级错误：不罚号、不轮转，末端 400
+	ErrToolMismatch                     // 11148「tool_call_sequence_broken / tool calls and tool results do not match」→ 请求级错误：不罚号、不轮转，末端 400
+	ErrModelParamInvalid                // 11133「model_param_invalid」→ 请求级错误：不罚号、不轮转，末端 400
+	ErrAccountFault                     // 账号级授权/配额故障（11140 request illegal / 14017 trial not activated）→ 冷却轮换或停手禁用
+	ErrChannelRefused                   // 11128 request illegal 通道校验失败（上游认为请求不是官方客户端发的）→ 不罚账号，请求级快速失败
+	ErrModelBlocked                     // 11102「该后端无此模型」/ 11158「该账号类型无此模型权限」→ (账号,模型) 负缓存避让
+	ErrWafBlock                         // 403 + 非业务信封体（APISIX WAF 拦截页/空体）→ 账号软冷却 + 抖动退避
+	ErrPromptTooLong                    // 11115「prompt is too long」→ 请求级错误（上下文超限是请求的问题非账号的问题）：不罚号、不轮转，末端透传原文
+	ErrImageInvalid                     // 图片请求格式/数据无效 → 请求级错误：不罚号、不轮转，末端透传原文
+	ErrUpstreamBusy                     // 6021「queue.full.title」渠道级容量满载（非账号问题）→ 不罚号、不轮转，末端 503 + upstream_busy
+	ErrClient                           // 其他 4xx / 业务错误
 )
 
 func (k ErrKind) String() string {
@@ -111,7 +111,9 @@ type Error struct {
 	// 冷却时长回落调用方计算值。挂载点选在 Error 信封：Kind 决定「罚不罚」，
 	// RetryAfter 决定「罚多久」，同为上游响应的一等公民。
 	RetryAfter time.Duration
-	NoRetry    bool // explicit upstream prohibition, independent of error class
+	NoRetry    bool   // explicit upstream prohibition, independent of error class
+	Operation  string // fixed maintenance family, never a request path
+	restricted bool   // confirmed from the complete error, before truncating Msg
 }
 
 func (e *Error) Unwrap() error { return e.err }
@@ -447,14 +449,34 @@ func hasBusinessCode(body, want string) bool {
 	return false
 }
 
-// hasBusinessEnvelope 报告错误 body 是否携带上游业务信封形态（JSON 且含
-// `"code":` 或 `"msg":` 字段）。WAF 403 判定（IsWafBlocked）用「无业务信封」
-// 区分 APISIX WAF 拦截页（HTML/空体/纯文本）与上游业务层 403（带 code/msg
-// 信封，正常走既有分类）。JSON 解析不做：信封存在性只需字段名命中——
-// 畸形 JSON 但含 `"msg":` 字样仍按业务响应保守处理（宁漏判 WAF 也不误罚
-// 业务 403，后者有各自的权威分类）。
+// Use structured fields, regardless of whitespace around a JSON colon.
+// An HTML, plain-text, or empty firewall response has no business envelope.
 func hasBusinessEnvelope(body string) bool {
-	return strings.Contains(body, `"code":`) || strings.Contains(body, `"msg":`)
+	// Some denial codes are strings containing a hyphen, not numbers.
+	type fields struct {
+		Code  json.RawMessage `json:"code"`
+		Msg   json.RawMessage `json:"msg"`
+		Error json.RawMessage `json:"error"`
+		Data  json.RawMessage `json:"data"`
+	}
+	var root fields
+	if json.Unmarshal([]byte(body), &root) != nil {
+		return false
+	}
+	if len(root.Code) > 0 || len(root.Msg) > 0 {
+		return true
+	}
+	var data fields
+	if len(root.Data) > 0 {
+		_ = json.Unmarshal(root.Data, &data)
+	}
+	for _, raw := range []json.RawMessage{root.Error, data.Error} {
+		var child fields
+		if len(raw) > 0 && json.Unmarshal(raw, &child) == nil && (len(child.Code) > 0 || len(child.Msg) > 0) {
+			return true
+		}
+	}
+	return false
 }
 
 // IsWafBlocked 报告 403 响应是否为 WAF 拦截形态：HTTP 403 且 body 无业务信封
@@ -793,14 +815,15 @@ func Classify(status int, body string) ErrKind {
 
 // apiEnvelope 上游统一信封。
 type apiEnvelope struct {
-	Code int             `json:"code"`
-	Msg  string          `json:"msg"`
-	Data json.RawMessage `json:"data"`
+	hasCode bool
+	Code    int             `json:"code"`
+	Msg     string          `json:"msg"`
+	Data    json.RawMessage `json:"data"`
 }
 
 // Client 上游 HTTP 客户端。Base 字段可覆盖便于测试。
 type Client struct {
-	HTTP *http.Client
+	HTTP        *http.Client
 	Maintenance MaintenancePolicy
 
 	// ChatHTTP 聊天 SSE 专用 client：无总时长上限（Timeout=0），首字节由
@@ -1283,35 +1306,12 @@ func (c *Client) doJSONAttempt(req *http.Request, trackPreSend bool) (json.RawMe
 		}
 		return nil, cause
 	}
-	if resp.StatusCode >= 400 {
-		kind := Classify(resp.StatusCode, string(raw))
-		ue := &Error{Kind: kind, Status: resp.StatusCode, Msg: truncate(string(raw), 200)}
-		ue.readChatPolicy(resp.Header, raw)
-		var env apiEnvelope
-		if json.Unmarshal(raw, &env) == nil {
-			ue.Code = env.Code
-			ue.businessMsg = env.Msg
-		}
-		return nil, ue
+	env, failed, parseErr := decodeMaintenanceEnvelope(raw)
+	if resp.StatusCode >= 400 || failed {
+		return nil, rpcFailure(resp, raw, nil, env)
 	}
-	var env apiEnvelope
-	if err := json.Unmarshal(raw, &env); err != nil {
-		return nil, fmt.Errorf("parse failed: %w (body: %s)", err, truncate(string(raw), 120))
-	}
-	if env.Code != 0 {
-		kind := Classify(resp.StatusCode, env.Msg)
-		if kind == ErrNone {
-			kind = ErrClient
-		}
-		ue := &Error{
-			Kind:        kind,
-			Status:      resp.StatusCode,
-			Code:        env.Code,
-			Msg:         fmt.Sprintf("code=%d msg=%s", env.Code, truncate(env.Msg, 160)),
-			businessMsg: env.Msg,
-		}
-		ue.readChatPolicy(resp.Header, raw)
-		return nil, ue
+	if parseErr != nil {
+		return nil, fmt.Errorf("parse failed: %w", parseErr)
 	}
 	return env.Data, nil
 }
@@ -1372,6 +1372,7 @@ const refreshTokenExpiresInMax = 10 * 365 * 24 * time.Hour
 //     写回；写回前若发现另一刷新已完成（两 token 同时变化）则直接采用。
 //   - 12153 兜底：若磁盘 auth 文件已被其他进程（server + signin 双进程部署）刷新
 //     过，则采纳磁盘 token 重试一次——进程内单飞挡不住跨进程竞态。
+//
 // SessionDeadButUsable 判断「refresh token 已被判死但 access token 尚未过期」的态。
 // 上游可提前失效 refresh session 而现有 AT 仍可正常聊天（#83 / #296），此时不应误杀账号，
 // 仅标记不可续期并交由调用方结合 SessionDeadFails 判断是否真已 401。
@@ -1752,12 +1753,13 @@ func (c *Client) refreshTokenOnce(a *auth.Auth) error {
 func (c *Client) ChatStream(a *auth.Auth, body []byte, clientIP string, meta ChatMeta) (rc io.ReadCloser, status int, respBody []byte, err error) {
 	// Auxiliary task chats use this entry point. User chats have their own
 	// request context and per-model dispatch policy.
-	if !c.AllowMaintenance(a) {
+	if !c.AllowMaintenance(a) || c.OperationWait(a, "tasks") > 0 {
 		return nil, 0, nil, maintenancePaused()
 	}
 	rc, status, respBody, err = c.ChatStreamContext(context.Background(), a, body, clientIP, meta)
-	if err != nil {
-		c.ObserveMaintenanceError(a, err)
+	if e := Refusal(err); e != nil && c.Maintenance != nil {
+		e.Operation = "tasks"
+		c.Maintenance.MaintenanceRefused(a, e, e.restricted)
 	}
 	return
 }
@@ -2851,13 +2853,8 @@ func decodeCreditPackages(data json.RawMessage) ([]CreditPackage, int64, int64, 
 		Response struct {
 			Data struct {
 				Accounts []struct {
-					PackageName         string `json:"PackageName"`
-					CapacityRemain      int64  `json:"CapacityRemain"`
-					CapacityUsed        int64  `json:"CapacityUsed"`
-					CapacitySize        int64  `json:"CapacitySize"`
-					CycleCapacityRemain int64  `json:"CycleCapacityRemain"`
-					CycleCapacityUsed   int64  `json:"CycleCapacityUsed"`
-					CycleCapacitySize   int64  `json:"CycleCapacitySize"`
+					PackageName string `json:"PackageName"`
+					resourceAmounts
 					// 到期时间字段名在上游存在三种口径：ExpiredTime / PackageEndTime
 					// 在 CN/global 实测字段全集里均恒 miss（见 UserResourceDetailed
 					// 处注释），真实下发的是 CycleEndTime——三者都读，谁有值用谁。
@@ -2884,6 +2881,9 @@ func decodeCreditPackages(data json.RawMessage) ([]CreditPackage, int64, int64, 
 		return nil, 0, 0, fmt.Errorf("packages parse: %w", err)
 	}
 	packs := resp.Response.Data.Accounts
+	if packs == nil {
+		return nil, 0, 0, errors.New("missing resource accounts")
+	}
 	out := make([]CreditPackage, 0, len(packs))
 	var sumRemain, sumSize int64
 	for _, p := range packs {
@@ -2914,23 +2914,12 @@ func decodeCreditPackages(data json.RawMessage) ([]CreditPackage, int64, int64, 
 		if p.CreateTime > 0 {
 			cp.CreatedAt = time.UnixMilli(p.CreateTime).Format(time.RFC3339)
 		}
-		if p.CycleCapacitySize > 0 {
-			cp.Cycle = true
-			cp.Remain, cp.Size = p.CycleCapacityRemain, p.CycleCapacitySize
-			cp.Used = cp.Size - cp.Remain
-			if p.CycleCapacityUsed > cp.Used {
-				cp.Used = p.CycleCapacityUsed
-				cp.Remain = cp.Size - cp.Used
-			}
-			if cp.Remain < 0 {
-				cp.Remain = 0
-			}
-		} else {
-			cp.Remain, cp.Used, cp.Size = p.CapacityRemain, p.CapacityUsed, p.CapacitySize
-			if cp.Used == 0 && cp.Size > cp.Remain {
-				cp.Used = cp.Size - cp.Remain
-			}
+		amounts, ok := p.confirmedAmounts()
+		if !ok {
+			return nil, 0, 0, errors.New("missing package balance")
 		}
+		cp.Cycle = p.CycleCapacitySize > 0
+		cp.Remain, cp.Used, cp.Size = packageRemainUsed(amounts)
 		sumRemain += cp.Remain
 		sumSize += cp.Size
 		out = append(out, cp)
@@ -3026,8 +3015,8 @@ func (c *Client) enterpriseResource(a *auth.Auth, soon time.Duration) (remain, t
 	// 兼容上游两套字段命名（桌面端两条解析路径分别读 camelCase 与 snake_case）。
 	var resp struct {
 		Credit         float64 `json:"credit"`
-		LimitNum       int64   `json:"limitNum"`
-		LimitNumSnake  int64   `json:"limit_num"`
+		LimitNum       *int64  `json:"limitNum"`
+		LimitNumSnake  *int64  `json:"limit_num"`
 		UsedNum        float64 `json:"used_num"`
 		CycleEndTime   string  `json:"cycleEndTime"`
 		CycleResetTime string  `json:"cycleResetTime"`
@@ -3035,9 +3024,15 @@ func (c *Client) enterpriseResource(a *auth.Auth, soon time.Duration) (remain, t
 	if uerr := json.Unmarshal(data, &resp); uerr != nil {
 		return 0, 0, 0, time.Time{}, 0, fmt.Errorf("enterprise resource parse: %w", uerr)
 	}
-	limit := resp.LimitNum
-	if limit == 0 && resp.LimitNumSnake != 0 {
-		limit = resp.LimitNumSnake
+	if resp.LimitNum == nil && resp.LimitNumSnake == nil {
+		return 0, 0, 0, time.Time{}, 0, errors.New("missing enterprise resource limit")
+	}
+	var limit int64
+	if resp.LimitNum != nil {
+		limit = *resp.LimitNum
+	}
+	if limit == 0 && resp.LimitNumSnake != nil {
+		limit = *resp.LimitNumSnake
 	}
 	used := resp.Credit
 	if used == 0 && resp.UsedNum != 0 {
@@ -3149,18 +3144,13 @@ func (c *Client) UserResourceSnapshot(a *auth.Auth, soon time.Duration) (remain,
 		Response struct {
 			Data struct {
 				Accounts []struct {
-					PackageName         string `json:"PackageName"`
-					CycleEndTime        string `json:"CycleEndTime"` // "2006-01-02 15:04:05"，缺省/空 = 无到期
-					ExpiredTime         string `json:"ExpiredTime"`
-					PackageEndTime      string `json:"PackageEndTime"`
-					DeductionEndTime    int64  `json:"DeductionEndTime"` // 可抵扣窗口结束（epoch 毫秒），真失效时刻
-					CapacitySize        int64  `json:"CapacitySize"`
-					CapacityRemain      int64  `json:"CapacityRemain"`
-					CapacityUsed        int64  `json:"CapacityUsed"`
-					CycleCapacitySize   int64  `json:"CycleCapacitySize"`
-					CycleCapacityRemain int64  `json:"CycleCapacityRemain"`
-					CycleCapacityUsed   int64  `json:"CycleCapacityUsed"`
-					CapacityUnit        string `json:"CapacityUnit"`
+					PackageName      string `json:"PackageName"`
+					CycleEndTime     string `json:"CycleEndTime"` // "2006-01-02 15:04:05"，缺省/空 = 无到期
+					ExpiredTime      string `json:"ExpiredTime"`
+					PackageEndTime   string `json:"PackageEndTime"`
+					DeductionEndTime int64  `json:"DeductionEndTime"` // 可抵扣窗口结束（epoch 毫秒），真失效时刻
+					resourceAmounts
+					CapacityUnit string `json:"CapacityUnit"`
 				} `json:"Accounts"`
 			} `json:"Data"`
 		} `json:"Response"`
@@ -3168,19 +3158,19 @@ func (c *Client) UserResourceSnapshot(a *auth.Auth, soon time.Duration) (remain,
 	if err := json.Unmarshal(data, &resp); err != nil {
 		return 0, 0, 0, time.Time{}, 0, nil, fmt.Errorf("resource parse: %w", err)
 	}
+	if resp.Response.Data.Accounts == nil {
+		return 0, 0, 0, time.Time{}, 0, nil, errors.New("missing resource accounts")
+	}
 	byDate := make(map[string]*ExpiryBucket)
 	for _, acct := range resp.Response.Data.Accounts {
 		if !isCreditUnit(acct.CapacityUnit) {
 			continue
 		}
-		r, _, size := packageRemainUsed(respAccount{
-			CapacityRemain:      acct.CapacityRemain,
-			CapacityUsed:        acct.CapacityUsed,
-			CapacitySize:        acct.CapacitySize,
-			CycleCapacityRemain: acct.CycleCapacityRemain,
-			CycleCapacityUsed:   acct.CycleCapacityUsed,
-			CycleCapacitySize:   acct.CycleCapacitySize,
-		})
+		amounts, confirmed := acct.confirmedAmounts()
+		if !confirmed {
+			return 0, 0, 0, time.Time{}, 0, nil, errors.New("missing package balance")
+		}
+		r, _, size := packageRemainUsed(amounts)
 		if r < 0 {
 			r = 0
 		}
@@ -3264,7 +3254,37 @@ func (c *Client) notifyCredits(a *auth.Auth, credits int64, err error) {
 	(*fn)(a.UID, credits)
 }
 
-// respAccount 供 packageRemainUsed 解析的套餐字段（CreditPackages 的逐包结构同构）。
+// Resource replies may supply remaining directly or only size and used.
+// Missing amounts never imply a zero balance. An explicit zero is valid.
+type resourceAmounts struct {
+	CapacitySize                           int64
+	CapacityRemain, CapacityUsed           *int64
+	CycleCapacitySize                      int64
+	CycleCapacityRemain, CycleCapacityUsed *int64
+}
+
+func (r resourceAmounts) confirmedAmounts() (respAccount, bool) {
+	size, remaining, used := r.CapacitySize, r.CapacityRemain, r.CapacityUsed
+	if r.CycleCapacitySize > 0 {
+		size, remaining, used = r.CycleCapacitySize, r.CycleCapacityRemain, r.CycleCapacityUsed
+	}
+	var left, spent int64
+	if used != nil {
+		spent = *used
+	}
+	if remaining != nil {
+		left = *remaining
+	} else if size > 0 && used != nil && spent >= 0 && spent <= size {
+		left = size - spent
+	} else {
+		return respAccount{}, false
+	}
+	if r.CycleCapacitySize > 0 {
+		return respAccount{CycleCapacitySize: size, CycleCapacityRemain: left, CycleCapacityUsed: spent}, true
+	}
+	return respAccount{CapacitySize: size, CapacityRemain: left, CapacityUsed: spent}, true
+}
+
 type respAccount struct {
 	CapacityRemain      int64
 	CapacityUsed        int64

@@ -70,11 +70,11 @@ func (f *flexFloat) UnmarshalJSON(raw []byte) error {
 }
 
 type summaryPackage struct {
-	PackageCode         string    `json:"PackageCode"`
-	CycleTotalCapacity  flexFloat `json:"CycleTotalCapacity"`
-	CycleRemainCapacity flexFloat `json:"CycleRemainCapacity"`
-	CycleUsedCapacity   flexFloat `json:"CycleUsedCapacity"`
-	CapacityUnit        string    `json:"CapacityUnit"`
+	PackageCode         string      `json:"PackageCode"`
+	CycleTotalCapacity  flexFloat   `json:"CycleTotalCapacity"`
+	CycleRemainCapacity json.Number `json:"CycleRemainCapacity"`
+	CycleUsedCapacity   json.Number `json:"CycleUsedCapacity"`
+	CapacityUnit        string      `json:"CapacityUnit"`
 }
 
 type packageDetail struct {
@@ -151,7 +151,16 @@ func (c *Client) globalCreditPackages(a *auth.Auth, now time.Time) ([]CreditPack
 		if !isCreditUnit(p.CapacityUnit) {
 			continue
 		}
-		available, capacity := max(int64(p.CycleRemainCapacity), 0), max(int64(p.CycleTotalCapacity), 0)
+		value, err := p.CycleRemainCapacity.Float64()
+		if p.CycleRemainCapacity == "" && p.CycleTotalCapacity > 0 {
+			if used, parseErr := p.CycleUsedCapacity.Float64(); parseErr == nil && used >= 0 && used <= float64(p.CycleTotalCapacity) {
+				value, err = float64(p.CycleTotalCapacity)-used, nil
+			}
+		}
+		if err != nil || value < 0 {
+			return nil, 0, 0, fmt.Errorf("invalid US remaining balance")
+		}
+		available, capacity := int64(value), max(int64(p.CycleTotalCapacity), 0)
 		if capacity > 0 {
 			available = min(available, capacity)
 		}

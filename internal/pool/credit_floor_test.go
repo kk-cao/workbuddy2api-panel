@@ -316,12 +316,7 @@ func TestCreditFloorLocalLedgerFreeBeatsCatalogPaid(t *testing.T) {
 	}
 }
 
-// TestCreditFloorBlocksFallbackPath 全冷却兜底路径同样受保底约束。
-// 背景：floor 把健康号全拦掉 → cands 为空 → 走
-// pickEarliestExpiryLocked 兜底，而兜底原本不看保底 → 触底号被「捞回来」继续接
-// 收费模型，表现为同一条 floor WARN 反复刷同一个号（credits=1 < floor=150 仍持续
-// 中选）。兜底是最后一道选号路径，保底在它之前挡不住就等于没挡。
-func TestCreditFloorBlocksFallbackPath(t *testing.T) {
+func TestCreditFloorStillBlocksPaidModelAfterCooldown(t *testing.T) {
 	withNoPickGap(t)
 	p := New("")
 	p.SetCostExploreInterval(0)
@@ -332,17 +327,18 @@ func TestCreditFloorBlocksFallbackPath(t *testing.T) {
 	auth.BackfillRealmFor(poor, "global")
 	p.Add(poor)
 	p.SetCredits("poor", 1, 0)
-	// 置入软冷却：让 healthy 候选为空，强制走兜底路径。
 	p.Cooldown("poor", CoolSoft, 2*time.Minute, "test")
 
 	if a := p.PickExcludingForRealm(nil, "kimi-k3", "global"); a != nil {
-		t.Fatalf("兜底路径应受保底约束：触底号 credits=1 < floor=150 不得被捞出，got %v", a)
+		t.Fatal("picked a cooling account", a)
+	}
+	p.byUID["poor"].until = time.Now().Add(-time.Second)
+	if a := p.PickExcludingForRealm(nil, "kimi-k3", "global"); a != nil {
+		t.Fatal("paid model ignored credit floor after cooldown", a)
 	}
 }
 
-// TestCreditFloorFallbackAllowsFreeModel 兜底路径对**免费**模型照常放行：保底只拦
-// 收费，不得让触底号连免费模型也接不到（那等于变相禁用）。
-func TestCreditFloorFallbackAllowsFreeModel(t *testing.T) {
+func TestCreditFloorAllowsFreeModelAfterCooldown(t *testing.T) {
 	withNoPickGap(t)
 	p := New("")
 	p.SetCostExploreInterval(0)
@@ -355,8 +351,12 @@ func TestCreditFloorFallbackAllowsFreeModel(t *testing.T) {
 	p.SetCredits("poor", 1, 0)
 	p.Cooldown("poor", CoolSoft, 2*time.Minute, "test")
 
+	if a := p.PickExcludingForRealm(nil, "hy3", "global"); a != nil {
+		t.Fatal("free model must also respect cooldown")
+	}
+	p.byUID["poor"].until = time.Now().Add(-time.Second)
 	if a := p.PickExcludingForRealm(nil, "hy3", "global"); a == nil {
-		t.Fatal("兜底路径对免费模型应放行触底号，got nil")
+		t.Fatal("credit floor must not block a free model after cooldown")
 	}
 }
 

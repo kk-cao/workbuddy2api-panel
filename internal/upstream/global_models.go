@@ -11,6 +11,7 @@ package upstream
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -186,7 +187,9 @@ func (c *Client) fetchGlobalCatalog(a *auth.Auth, force bool) (names []string, i
 	if err != nil || len(names) == 0 {
 		// 失败不能清空上一份目录，不能延长旧快照寿命。
 		c.globalModels.Lock()
-		c.globalModels.lastFail = time.Now()
+		if !errors.Is(err, ErrMaintenancePaused) {
+			c.globalModels.lastFail = time.Now()
+		}
 		names, infos = c.globalModels.snapshotLocked()
 		c.globalModels.Unlock()
 		return names, infos

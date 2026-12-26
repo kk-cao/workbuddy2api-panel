@@ -549,11 +549,11 @@ func TestHealthyForModelPriorityViaPick(t *testing.T) {
 	if got := p.PickExcludingForModel(nil, "other"); got == nil || got.UID != "exempt" {
 		t.Fatalf("other 模型请求应豁免 exempt（全账号冷却的 cooled 仍拦截），got %+v", got)
 	}
-	// 请求 glm-5.3：cooled 全账号冷却拦截；exempt 自身 6004 拦截 → 无健康候选 →
-	// 全冷却兜底只认账号级冷却（exempt 无 until/breakerUntil,expiry 零值被排除），
-	// 选 cooled（软冷却参与兜底）。
-	if got := p.PickExcludingForModel(nil, "glm-5.3"); got == nil || got.UID != "cooled" {
-		t.Fatalf("glm-5.3 请求：exempt 被自身 6004 拦截，兜底应选全账号冷却的 cooled，got %+v", got)
+	if got := p.PickExcludingForModel(nil, "glm-5.3"); got != nil {
+		t.Fatal("neither a model cooldown nor a whole-account wait may be probed", got)
+	}
+	if delay := p.RetryAfter("cn", "glm-5.3"); delay < 4*time.Minute || delay > 5*time.Minute {
+		t.Fatal("wrong model recovery window", delay)
 	}
 }
 

@@ -723,12 +723,12 @@ func (s *Scheduler) runKeepalive(ctx context.Context, spread bool) {
 		if !plan.wait(ctx, st.UID) {
 			return
 		}
-		if ctx.Err() != nil || !s.canMaintain(a) {
+		if ctx.Err() != nil || !s.canMaintain(a) || s.cfg.Upstream.OperationWait(a, upstream.OpRefresh) > 0 {
 			continue
 		}
 		credGen := s.cfg.Pool.CredGen(st.UID)
 		if err := s.cfg.Upstream.RefreshToken(a); err != nil {
-			s.cfg.Upstream.ObserveMaintenanceError(a, err)
+			s.cfg.Upstream.ObserveRefreshError(a, err)
 			var ue *upstream.Error
 			// 错峰等待期间账号状态可能已变化（如 chat 确认 401 记了 SessionDeadFails），重读最新快照。
 			curSt, ok := s.cfg.Pool.Status(st.UID)
@@ -854,6 +854,9 @@ func (s *Scheduler) beginBalance(ctx context.Context, a *auth.Auth, write bool) 
 }
 
 func (s *Scheduler) readBalance(a *auth.Auth, heal bool) bool {
+	if s.cfg.Upstream.OperationWait(a, upstream.OpBalance) > 0 {
+		return false
+	}
 	remain, total, expiring, at, earliest, buckets, err := s.cfg.Upstream.UserResourceSnapshot(a, s.ExpiringSoonWindow())
 	if err != nil {
 		log.Printf("balance %s: %v", logfmt.Label(a.UID, a.Nickname), err)

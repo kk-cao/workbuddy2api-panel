@@ -53,7 +53,7 @@ func (f *healFake) server(t *testing.T) *httptest.Server {
 		f.probe++
 		if f.probeOK {
 			w.Header().Set("Content-Type", "application/json")
-			fmt.Fprint(w, `{"code":0,"data":{"packageList":[]}}`)
+			fmt.Fprint(w, `{"code":0,"data":{"Response":{"Data":{"Accounts":[]}}}}`)
 			return
 		}
 		w.WriteHeader(http.StatusUnauthorized)

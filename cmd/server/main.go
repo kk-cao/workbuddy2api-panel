@@ -34,7 +34,7 @@ import (
 )
 
 // appVersion 网关版本（fork 版：面板 + 任务体系），透出到 /panel/api/overview。
-const appVersion = "1.14.0-rc.6"
+const appVersion = "1.14.0-rc.7"
 
 // usagePathFor 由 state 文件路径推出用量文件路径：同目录、文件名 usage.json。
 // 这样 config 里改 state_file 时用量数据跟着走，不需要额外配置项。
@@ -209,13 +209,13 @@ func main() {
 		BlackcatHours:  cfg.Schedule.BlackcatHours,
 		GrowthHours:    cfg.Schedule.GrowthHours,
 		// 快过期积分优先消耗：签到/余额刷新按此窗口分桶（issue:积分过期）。
-		ExpiringSoonWindow: cfg.ExpiringSoonDur,
-		CheckinDisabled:    !cfg.Schedule.CheckinEnabled,
-		TravelDisabled:     !cfg.Schedule.TravelEnabled,
-		ActivityDisabled:   !cfg.Schedule.ActivityEnabled,
-		KeepaliveDisabled:  !cfg.Schedule.KeepaliveEnabled,
-		BlackcatDisabled:   !cfg.Schedule.BlackcatEnabled,
-		GrowthDisabled:     !cfg.Schedule.GrowthEnabled,
+		ExpiringSoonWindow:         cfg.ExpiringSoonDur,
+		CheckinDisabled:            !cfg.Schedule.CheckinEnabled,
+		TravelDisabled:             !cfg.Schedule.TravelEnabled,
+		ActivityDisabled:           !cfg.Schedule.ActivityEnabled,
+		KeepaliveDisabled:          !cfg.Schedule.KeepaliveEnabled,
+		BlackcatDisabled:           !cfg.Schedule.BlackcatEnabled,
+		GrowthDisabled:             !cfg.Schedule.GrowthEnabled,
 		JitterMinutes:              cfg.Schedule.JitterMinutes,
 		AccountSpreadMinutes:       cfg.Schedule.AccountSpreadMinutes,
 		AccountSpreadMinGapSeconds: cfg.Schedule.AccountSpreadMinGapSeconds,
@@ -457,16 +457,8 @@ func warmModelRates(ctx context.Context, up *upstream.Client, p *pool.Pool) {
 	}
 	// global：独立目录端点（workbuddy.ai），倍率按 "global" 域键存储。
 	if up.GlobalEnabled && ctx.Err() == nil {
-		if uids := p.AvailableUIDsForRealm("global"); len(uids) > 0 {
-			if a := p.AuthByUID(uids[0]); a != nil {
-				// FetchGlobalModelInfos 无错误返回（内部负缓存自行节流），
-				// 仅按结果条数判断是否拿到目录。
-				if infos := up.FetchGlobalModelInfos(a); len(infos) == 0 {
-					log.Printf("WARN: [upstream] warm model rates (global): empty model list")
-				} else {
-					log.Printf("[upstream] warm model rates: global ok (%d models)", len(infos))
-				}
-			}
+		if infos, _ := server.GlobalModels(p, up, false); len(infos) > 0 {
+			log.Printf("[upstream] warm model rates: global ok (%d models)", len(infos))
 		}
 	}
 }

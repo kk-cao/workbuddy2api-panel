@@ -8,6 +8,8 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"strings"
+	"time"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
 )
@@ -16,15 +18,63 @@ import (
 // maintenance must never select another account or probe a cooldown.
 type MaintenancePolicy interface {
 	AllowMaintenance(*auth.Auth) bool
+	OperationWait(*auth.Auth, string) time.Duration
 	MaintenanceRefused(*auth.Auth, *Error, bool)
+}
+
+// Store only stable endpoint families. User-controlled path components never
+// become state keys. A v2 alias must not bypass the original endpoint's wait.
+const (
+	OpCatalog      = "models"
+	OpCatalogExtra = "models_extra"
+	OpBalance      = "balance"
+	OpRefresh      = "refresh"
+	OpSearch       = "search"
+)
+
+func maintenanceOperation(path string) string {
+	switch strings.TrimPrefix(path, "/v2") {
+	case "/v3/config":
+		return OpCatalog
+	case "/enterprises/personal/models", "/console/enterprises/personal/models":
+		return OpCatalogExtra
+	case billingMeterPath, billingSummaryPath, "/billing/meter/get-enterprise-user-usage":
+		return OpBalance
+	case billingPaidPath, billingFreePath:
+		return "package_details"
+	case dailyCheckinPath, checkinActivityPath:
+		return "checkin"
+	case "/billing/meter/claim-gift":
+		return "gift"
+	case "/billing/meter/compensation-status", "/billing/meter/claim-compensation":
+		return "compensation"
+	case "/console/account":
+		return "profile"
+	case "/report":
+		return "activity"
+	}
+	return "tasks"
+}
+
+func (c *Client) OperationWait(a *auth.Auth, op string) time.Duration {
+	if c.Maintenance == nil {
+		return 0
+	}
+	return c.Maintenance.OperationWait(a, op)
+}
+
+func (c *Client) CanFetchCatalog(a *auth.Auth) bool {
+	return a != nil && c.AllowMaintenance(a) && c.OperationWait(a, OpCatalog) == 0
 }
 
 func (c *Client) AllowMaintenance(a *auth.Auth) bool {
 	return c.Maintenance == nil || c.Maintenance.AllowMaintenance(a)
 }
 
+var ErrMaintenancePaused = errors.New("account maintenance paused")
+
 func maintenancePaused() *Error {
-	return &Error{Kind: ErrClient, NoRetry: true, Msg: "account maintenance paused"}
+	return &Error{Kind: ErrClient, NoRetry: true, Msg: ErrMaintenancePaused.Error(), err: ErrMaintenancePaused}
 }
 
 // Keep token exchange transport failures distinct from a complete response.
@@ -45,22 +95,33 @@ func MaintenanceStopped(err error) bool {
 		e.Status == 429 || e.Code == 403 || e.Code == 429 || e.Kind == ErrSoftRate || e.Kind == ErrWafBlock)
 }
 
-// ObserveMaintenanceError is also used by the scheduler for keepalive. It
-// does not modify the sign-in or token exchange protocol.
-func (c *Client) ObserveMaintenanceError(a *auth.Auth, err error) {
+// Refusal returns a private copy, since refresh callers can share one response.
+// An interrupted exchange can carry a wait even when replay is unsafe.
+func Refusal(err error) *Error {
 	var interrupted *interruptedResponse
 	if errors.As(err, &interrupted) {
 		err = interrupted.policy
 	}
 	var ue *Error
-	if c.Maintenance != nil && errors.As(err, &ue) {
-		restricted := IsAccountRestriction(ue.Msg)
-		if ue.Code == 11140 && !restricted {
-			restricted = IsAccountRestriction(fmt.Sprintf(`{"code":11140,"msg":%q}`, ue.businessMsg))
-		}
-		if restricted || MaintenanceStopped(ue) {
-			c.Maintenance.MaintenanceRefused(a, ue, restricted)
-		}
+	if !errors.As(err, &ue) || errors.Is(err, ErrMaintenancePaused) {
+		return nil
+	}
+	e := *ue
+	if e.restricted || IsAccountRestriction(e.Msg) || e.Code == 11140 && IsAccountRestriction(fmt.Sprintf(`{"code":11140,"msg":%q}`, e.businessMsg)) {
+		e.Kind, e.NoRetry, e.restricted = ErrAccountFault, true, true
+	}
+	if !MaintenanceStopped(&e) {
+		return nil
+	}
+	return &e
+}
+
+func (e *Error) AccountRestricted() bool { return e.restricted }
+
+func (c *Client) ObserveRefreshError(a *auth.Auth, err error) {
+	if e := Refusal(err); e != nil && c.Maintenance != nil {
+		e.Operation = OpRefresh
+		c.Maintenance.MaintenanceRefused(a, e, e.restricted)
 	}
 }
 
@@ -76,8 +137,19 @@ func decodeMaintenanceEnvelope(raw []byte) (apiEnvelope, bool, error) {
 	if err := json.Unmarshal(raw, &wire); err != nil {
 		return apiEnvelope{}, false, err
 	}
-	env := apiEnvelope{Msg: wire.Msg, Data: wire.Data}
-	nested := len(wire.Error) > 0 && !bytes.Equal(wire.Error, []byte("null")) && !bytes.Equal(wire.Error, []byte("false")) && !bytes.Equal(wire.Error, []byte(`""`))
+	env := apiEnvelope{Msg: wire.Msg, Data: wire.Data, hasCode: wire.Code != ""}
+	// Only inspect documented error containers, not fields inside arbitrary
+	// successful packages, model descriptions, or other nested user data.
+	if !hasErrorField(wire.Error) && len(wire.Data) > 0 && wire.Data[0] == '{' &&
+		(bytes.Contains(wire.Data, []byte(`"error"`)) || bytes.Contains(wire.Data, []byte(`\u`))) {
+		var data struct {
+			Error json.RawMessage `json:"error"`
+		}
+		if json.Unmarshal(wire.Data, &data) == nil {
+			wire.Error = data.Error
+		}
+	}
+	nested := hasErrorField(wire.Error)
 	if nested {
 		var detail struct {
 			Code    json.Number `json:"code"`
@@ -102,8 +174,16 @@ func decodeMaintenanceEnvelope(raw []byte) (apiEnvelope, bool, error) {
 	return env, nested || env.Code != 0, nil
 }
 
+func hasErrorField(raw json.RawMessage) bool {
+	switch string(raw) {
+	case "", "null", "false", "0", `""`, "{}", "[]":
+		return false
+	}
+	return true
+}
+
 func (c *Client) maintenanceRequest(a *auth.Auth, req *http.Request) (*http.Response, error) {
-	if !c.AllowMaintenance(a) {
+	if !c.AllowMaintenance(a) || c.OperationWait(a, maintenanceOperation(req.URL.Path)) > 0 {
 		return nil, maintenancePaused()
 	}
 	return c.httpClientFor(authUID(a)).Do(req)
@@ -111,7 +191,7 @@ func (c *Client) maintenanceRequest(a *auth.Auth, req *http.Request) (*http.Resp
 
 // Inspect the complete error before shortening it for diagnostics. With a
 // broken body only trust status and headers, never a partial restriction.
-func (c *Client) maintenanceError(a *auth.Auth, resp *http.Response, raw []byte, readErr error, env apiEnvelope) error {
+func rpcFailure(resp *http.Response, raw []byte, readErr error, env apiEnvelope) error {
 	if readErr != nil {
 		raw, env = nil, apiEnvelope{}
 	}
@@ -135,13 +215,21 @@ func (c *Client) maintenanceError(a *auth.Auth, resp *http.Response, raw []byte,
 	}
 	restricted := IsAccountRestriction(body)
 	if restricted {
-		ue.Kind, ue.NoRetry = ErrAccountFault, true
+		ue.Kind, ue.NoRetry, ue.restricted = ErrAccountFault, true, true
 	}
-	if MaintenanceStopped(ue) {
-		ue.NoRetry = true
-		if c.Maintenance != nil {
-			c.Maintenance.MaintenanceRefused(a, ue, restricted)
-		}
+	return ue
+}
+
+func (c *Client) maintenanceError(a *auth.Auth, req *http.Request, resp *http.Response, raw []byte, readErr error, env apiEnvelope) error {
+	err := rpcFailure(resp, raw, readErr, env)
+	ue := Refusal(err)
+	if ue == nil {
+		return err
+	}
+	ue.Operation = maintenanceOperation(req.URL.Path)
+	ue.NoRetry = true
+	if c.Maintenance != nil {
+		c.Maintenance.MaintenanceRefused(a, ue, ue.restricted)
 	}
 	return ue
 }
@@ -160,7 +248,7 @@ func (c *Client) readMaintenance(a *auth.Auth, req *http.Request, limit int64, e
 	}
 	env, failed, parseErr := decodeMaintenanceEnvelope(raw)
 	if readErr != nil || resp.StatusCode >= 400 || failed || (parseErr != nil && envelope) {
-		err := c.maintenanceError(a, resp, raw, readErr, env)
+		err := c.maintenanceError(a, req, resp, raw, readErr, env)
 		if !envelope {
 			return nil, fmt.Errorf("models status %d: %w", resp.StatusCode, err)
 		}
@@ -168,6 +256,9 @@ func (c *Client) readMaintenance(a *auth.Auth, req *http.Request, limit int64, e
 	}
 	if !envelope {
 		return raw, nil
+	}
+	if strings.TrimPrefix(req.URL.Path, "/v2") == dailyCheckinPath && !env.hasCode {
+		return nil, &Error{Kind: ErrClient, NoRetry: true, Msg: "check-in result unconfirmed"}
 	}
 	return env.Data, nil
 }

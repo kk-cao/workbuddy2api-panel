@@ -67,9 +67,13 @@ func (e *Error) readChatPolicy(h http.Header, raw []byte) {
 			note(n, time.Second)
 		}
 	}
-	for depth := 0; depth < 3 && root != nil; depth++ {
-		data, _ := root["data"].(map[string]any)
-		for _, env := range []map[string]any{root, data} {
+	var visit func(map[string]any, int)
+	visit = func(node map[string]any, depth int) {
+		if node == nil || depth >= 3 {
+			return
+		}
+		data, _ := node["data"].(map[string]any)
+		for _, env := range []map[string]any{node, data} {
 			policy, _ := env["retry_policy"].(map[string]any)
 			switch v := policy["retry"].(type) {
 			case bool:
@@ -83,9 +87,12 @@ func (e *Error) readChatPolicy(h http.Header, raw []byte) {
 			}
 			readWait(policy["retry_after"])
 			readWait(env["retry_after"])
+			if nested, ok := env["error"].(map[string]any); ok {
+				visit(nested, depth+1)
+			}
 		}
-		root, _ = root["error"].(map[string]any)
 	}
+	visit(root, 0)
 }
 
 // A full queue is not an invitation to resubmit a job. Only the explicit

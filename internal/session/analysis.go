@@ -130,11 +130,11 @@ func AnalyzeRequest(body []byte) (Analysis, error) {
 				if len(c.Function.Arguments) > 256<<10 || json.Unmarshal(c.Function.Arguments, &args) != nil {
 					continue
 				}
-				if fp, ok := ToolFingerprint(c.Function.Name, []byte(args)); ok {
+				if fp, reorderable, ok := toolFingerprint(c.Function.Name, []byte(args)); ok {
 					if a.Completed == nil {
 						a.Completed = ToolReceipts{}
 					}
-					a.Completed[c.ID] = makeReceipt(c.Function.Name, args, fp, state)
+					a.Completed[c.ID] = makeReceipt(c.Function.Name, args, fp, state, reorderable)
 				}
 			}
 		}

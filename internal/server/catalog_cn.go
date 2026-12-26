@@ -1,11 +1,13 @@
 package server
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"sync"
 	"time"
 
+	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/upstream"
 )
@@ -13,6 +15,16 @@ import (
 // The admin list and the client list share a single read-through directory.
 // Public visibility filters remain in modelList, outside this cache.
 var catalogFetch sync.Mutex
+
+// Filter locally before any I/O. A real upstream refusal never causes rotation.
+func catalogAccount(p *pool.Pool, c *upstream.Client, ids []string) *auth.Auth {
+	for _, id := range ids {
+		if a := p.AuthByUID(id); c.CanFetchCatalog(a) {
+			return a
+		}
+	}
+	return nil
+}
 
 func CNModels(p *pool.Pool, c *upstream.Client, refresh bool) ([]upstream.ModelInfo, upstream.CatalogStatus) {
 	catalogFetch.Lock()
@@ -37,11 +49,14 @@ func CNModels(p *pool.Pool, c *upstream.Client, refresh bool) ([]upstream.ModelI
 	if fresh && !canRefresh {
 		return cnSnapshot("cache")
 	}
-	a := p.AuthByUID(ids[0])
+	a := catalogAccount(p, c, ids)
 	if a == nil {
-		return nil, upstream.CatalogStatus{Source: "unavailable"}
+		return cnSnapshot("busy")
 	}
 	infos, err := c.FetchModels(a)
+	if errors.Is(err, upstream.ErrMaintenancePaused) {
+		return cnSnapshot("busy")
+	}
 	if err != nil || len(infos) == 0 {
 		if err == nil {
 			err = fmt.Errorf("models api returned empty list")

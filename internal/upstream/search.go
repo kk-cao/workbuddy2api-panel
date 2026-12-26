@@ -162,32 +162,21 @@ func (c *Client) doSearch(req *http.Request) (*SearchOutcome, error) {
 		return nil, err
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return nil, fmt.Errorf("read body: %w", err)
+	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, (1<<20)+1))
+	if len(raw) > 1<<20 {
+		readErr = fmt.Errorf("response too large")
 	}
-	if resp.StatusCode >= 400 {
-		kind := Classify(resp.StatusCode, string(raw))
-		return nil, &Error{Kind: kind, Status: resp.StatusCode, Msg: truncate(string(raw), 200)}
+	env, failed, parseErr := decodeMaintenanceEnvelope(raw)
+	if readErr != nil || resp.StatusCode >= 400 || failed {
+		return nil, rpcFailure(resp, raw, readErr, env)
 	}
-	// 成功响应没有 data 包裹：code/msg 与结果字段同级，用嵌入结构一次性解出。
-	var parsed struct {
-		Code int    `json:"code"`
-		Msg  string `json:"msg"`
-		SearchOutcome
+	if parseErr != nil {
+		return nil, fmt.Errorf("search response: %w", parseErr)
 	}
-	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return nil, fmt.Errorf("parse failed: %w (body: %s)", err, truncate(string(raw), 120))
+	var out SearchOutcome
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, fmt.Errorf("search response: %w", err)
 	}
-	if parsed.Code != 0 {
-		kind := Classify(resp.StatusCode, parsed.Msg)
-		if kind == ErrNone {
-			kind = ErrClient
-		}
-		return nil, &Error{Kind: kind, Status: resp.StatusCode,
-			Msg: fmt.Sprintf("code=%d msg=%s", parsed.Code, truncate(parsed.Msg, 160))}
-	}
-	out := parsed.SearchOutcome
 	// results 恒输出为数组（nil 会让 JSON 变成 null，调用方还要判空）。
 	if out.Results == nil {
 		out.Results = []SearchResult{}

@@ -15,6 +15,8 @@ func TestMaintenanceWaitSurvivesRestart(t *testing.T) {
 	p.Add(a)
 	start := time.Now()
 	p.StopMaintenance(a, 5*time.Hour, false)
+	p.HoldOperation(a, "balance", 8*time.Hour)
+	p.HoldOperation(a, "balance", time.Second)
 	p.StopMaintenance(a, time.Second, false)
 	p.NoteSuccess(a.UID)
 	p.Pause(a.UID)
@@ -24,6 +26,9 @@ func TestMaintenanceWaitSurvivesRestart(t *testing.T) {
 	q := New(path)
 	defer q.Close()
 	q.Add(a)
+	if q.OperationWait(a, "balance") < 7*time.Hour || q.OperationWait(a, "refresh") > 0 {
+		t.Fatal("a scoped wait was lost or applied to an unrelated operation")
+	}
 	if q.CanMaintain(a) || q.byUID[a.UID].maintenanceUntil.Before(start.Add(5*time.Hour)) {
 		t.Fatal("lost server wait on success, reload or restart")
 	}

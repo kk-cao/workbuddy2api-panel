@@ -262,6 +262,8 @@ func (d *dispatchState) success(realm, model string, now time.Time) {
 
 func (d *dispatchState) noteOverload(realm, model string, ue *upstream.Error) {
 	switch {
+	case ue.Status == 403 && ue.RetryAfter > 0:
+		d.loadFailure(realm, model, 403, ue.RetryAfter, time.Now())
 	case ue.Kind == upstream.ErrSoftRate || ue.Status == 429 && ue.Kind == upstream.ErrClient && ue.RetryAfter > 0:
 		d.loadFailure(realm, model, 429, ue.RetryAfter, time.Now())
 	case ue.Kind == upstream.ErrUpstreamBusy || ue.Status == 503 && (ue.Kind == upstream.ErrServer || ue.RetryAfter > 0):
@@ -326,7 +328,7 @@ func (i *incidents) note(d *dispatchState, realm, model string, ue *upstream.Err
 	d.noteOverload(realm, model, ue)
 }
 func isOverload(ue *upstream.Error) bool {
-	return ue.Kind == upstream.ErrSoftRate || ue.Kind == upstream.ErrUpstreamBusy || ue.Kind == upstream.ErrServer && ue.Status == 503 || ue.RetryAfter > 0 && (ue.Status == 429 || ue.Status == 503)
+	return ue.Kind == upstream.ErrSoftRate || ue.Kind == upstream.ErrUpstreamBusy || ue.Kind == upstream.ErrServer && ue.Status == 503 || ue.RetryAfter > 0 && (ue.Status == 403 || ue.Status == 429 || ue.Status == 503)
 }
 
 func toolConflictCode(err error) string {

@@ -546,7 +546,7 @@ func (c *Client) DesktopChatWithExpert(a *auth.Auth, expertID string) (conversat
 	}
 	if resp.StatusCode != 200 {
 		b, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-		return "", "", c.maintenanceError(a, resp, b, readErr, apiEnvelope{})
+		return "", "", c.maintenanceError(a, req, resp, b, readErr, apiEnvelope{})
 	}
 	// 从 SSE 流抓第一个 data.id 作为服务端 requestId（读干流避免残留连接）。
 	buf := make([]byte, 0, 1<<20)

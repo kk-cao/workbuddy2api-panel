@@ -187,6 +187,7 @@ func (p *Pool) applyAccountsLocked(accounts map[string]stateAccount) {
 		}
 		// 熔断器持久化恢复：breakerUntil 未过期才恢复（过期不复活），retryCount 仅在
 		// 熔断仍有效时保留（否则归零，不保留无用退避指数）。
+		e.operationHolds = activeHolds(s.OperationHolds, now)
 		if s.MaintenanceUntil != nil && now.Before(*s.MaintenanceUntil) {
 			e.maintenanceUntil = *s.MaintenanceUntil
 		}
@@ -314,6 +315,7 @@ func (p *Pool) stateOverviewLocked() stateFile {
 			CreditsExpiryBuckets:     append([]ExpiryBucket(nil), e.expiryBuckets...),
 		}
 		// 熔断截止：仅未过期才落盘（指针 nil 才能被 omitempty 真省略）。
+		s.OperationHolds = activeHolds(e.operationHolds, now)
 		if now.Before(e.maintenanceUntil) {
 			u := e.maintenanceUntil
 			s.MaintenanceUntil = &u

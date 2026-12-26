@@ -1278,28 +1278,36 @@ func TestBreakerExponentialBackoffCapped(t *testing.T) {
 	}
 }
 
-func TestFallbackPicksEarliestExpiry(t *testing.T) {
+func TestAllCoolingWaitsUntilFirstRecovery(t *testing.T) {
 	p := New("")
 	p.Add(&auth.Auth{UID: "late"})
 	p.Add(&auth.Auth{UID: "early"})
-	// 两个都软冷却；early 更早到期 → 兜底选 early。
 	p.Cooldown("late", CoolSoft, 2*time.Hour, "x")
 	p.Cooldown("early", CoolSoft, time.Hour, "x")
-	got := p.Pick()
-	if got == nil || got.UID != "early" {
-		t.Fatalf("fallback should pick earliest expiry (early), got %+v", got)
+	if got := p.Pick(); got != nil {
+		t.Fatal("picked a cooling account", got)
+	}
+	if delay := p.RetryAfter("cn", ""); delay < 59*time.Minute || delay > time.Hour {
+		t.Fatal("wrong recovery window", delay)
+	}
+	p.byUID["early"].until = time.Now().Add(-time.Second)
+	if got := p.Pick(); got == nil || got.UID != "early" {
+		t.Fatal("first eligible account not restored", got)
 	}
 }
 
-func TestFallbackSkipsDisabled(t *testing.T) {
+func TestNoFallbackToDisabledOrCooling(t *testing.T) {
 	p := New("")
 	p.Add(&auth.Auth{UID: "cooled"})
 	p.Add(&auth.Auth{UID: "dead"})
 	p.Cooldown("cooled", CoolSoft, time.Hour, "x")
 	p.Disable("dead", "session dead") // 禁用不参与兜底
-	got := p.Pick()
-	if got == nil || got.UID != "cooled" {
-		t.Fatalf("fallback should skip disabled, got %+v", got)
+	if p.Pick() != nil {
+		t.Fatal("unexpected pick during cooldown")
+	}
+	p.byUID["cooled"].until = time.Now().Add(-time.Second)
+	if got := p.Pick(); got == nil || got.UID != "cooled" {
+		t.Fatalf("disabled account must stay excluded, got %+v", got)
 	}
 }
 
@@ -1325,8 +1333,7 @@ func TestFallbackAllHardReturnsNil(t *testing.T) {
 	}
 }
 
-func TestFallbackSoftAndBreakerParticipate(t *testing.T) {
-	// D3：soft 与 breaker 冷却号允许参与兜底，取最早到期者。
+func TestSoftAndBreakerWaitForRecovery(t *testing.T) {
 	p := New("")
 	p.Add(&auth.Auth{UID: "soft"})
 	p.Add(&auth.Auth{UID: "brk"})
@@ -1334,12 +1341,14 @@ func TestFallbackSoftAndBreakerParticipate(t *testing.T) {
 	p.SetBreaker(2, 5*time.Minute, 5*time.Minute)       // 阈值 2：soft 的 1 次失败不熔断
 	p.NoteError("brk")                                  // brk: fails=1
 	p.NoteError("brk")                                  // brk: 熔断，breakerUntil=5m
-	got := p.Pick()
-	if got == nil {
-		t.Fatal("fallback should pick breaker (earliest) account")
+	if got := p.Pick(); got != nil {
+		t.Fatal("breaker or cooldown probed early", got)
 	}
-	if got.UID != "brk" {
-		t.Fatalf("fallback should pick earliest expiry brk (5m < soft 10m), got %+v", got)
+	p.mu.Lock()
+	p.byUID["brk"].breakerUntil = time.Now().Add(-time.Second)
+	p.mu.Unlock()
+	if got := p.Pick(); got == nil || got.UID != "brk" {
+		t.Fatal("breaker did not restore after expiry", got)
 	}
 }
 

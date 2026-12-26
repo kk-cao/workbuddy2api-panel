@@ -507,13 +507,11 @@ func GlobalModels(p *pool.Pool, c *upstream.Client, force bool) ([]upstream.Mode
 		return nil, upstream.CatalogStatus{Source: "unavailable"}
 	}
 	ids := p.AvailableUIDsForRealm("global")
-	if len(ids) > 0 {
-		if acct := p.AuthByUID(ids[0]); acct != nil {
-			return c.GlobalDirectory(acct, force)
-		}
+	if acct := catalogAccount(p, c, ids); acct != nil {
+		return c.GlobalDirectory(acct, force)
 	}
 	_, healthy, _, _, busy := p.CountsDetailedForRealm("global")
-	if healthy > 0 && healthy == busy {
+	if len(ids) > 0 || healthy > 0 && healthy == busy {
 		return c.GlobalDirectory(nil, false)
 	}
 	return nil, upstream.CatalogStatus{Source: "unavailable"}
@@ -1120,9 +1118,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 
 		// token 临近过期 → 先 refresh（失败冷却换号；RT 判死但 AT 仍有效且未确认 401 时标不可续期继续本次请求）
 		credGen := h.cfg.Pool.CredGen(acct.UID)
-		didRefresh, refreshErr := h.cfg.Upstream.RefreshTokenIfNeeded(acct, h.cfg.RefreshSkew)
-		if refreshErr != nil {
-			h.cfg.Upstream.ObserveMaintenanceError(acct, refreshErr)
+		didRefresh, refreshErr, denied := h.refreshForDispatch(acct)
+		if denied != nil {
+			ticket.rememberRefusal(denied.Status, denied)
+			dispatchRefusal{denied.Status, "refresh_refused", denied.Msg, denied.RetryAfter}.reply(w, st)
+			return
 		}
 		if !h.cfg.Pool.DispatchStillAllowed(acct) {
 			w.Header().Set("X-Should-Retry", "false")
@@ -1955,6 +1955,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Retry-After", "5")
 			log.Printf("WARN: [server] chat pick failed model=%s realm=%q: 全池在途占满，账号本身没有故障 (in_flight_full=%d, retry_after=5s)",
 				bareModel, realm, fullCount)
+		} else if wait := h.cfg.Pool.RetryAfter(realm, bareModel); wait > 0 {
+			writeRetryAfter(w, &upstream.Error{RetryAfter: wait})
 		}
 	}
 	if status == http.StatusTooManyRequests || status == http.StatusServiceUnavailable {
