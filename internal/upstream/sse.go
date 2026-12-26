@@ -524,6 +524,7 @@ func Stream(w http.ResponseWriter, r io.Reader) error {
 type StreamOption func(*streamOptions)
 
 type streamOptions struct {
+	continuation *continuationGuard
 	onErrorFrame func(payload string)
 	report       *StreamReport
 	markup       *MarkupRepair
@@ -794,6 +795,14 @@ func streamHintImpl(w io.Writer, r io.Reader, hintFn func(string) string, o stre
 		return out
 	}
 
+	// The normal path passes frames straight through. A Hermes recovery may
+	// briefly hold only the opening text while checking for an exact replay.
+	flushContinuation := func() error {
+		if o.continuation != nil {
+			return o.continuation.flush(0, writeChunk)
+		}
+		return nil
+	}
 	// writeFrame 把 payload 按规范白名单重建后以 data: 帧写出并 flush。
 	// 仅 JSON 解析成功时计数记为一次有效转发（JSON 解析失败照常降级原样写出，但不计数）。
 	var writeFrame func(string) (int, error)
@@ -816,6 +825,9 @@ func streamHintImpl(w io.Writer, r io.Reader, hintFn func(string) string, o stre
 			if looksLikeJSON(payload) {
 				log.Printf("WARN: [upstream] data 帧不是合法 JSON → 原样透传 %.160q", truncate(payload, 160))
 			}
+			if err := flushContinuation(); err != nil {
+				return 0, err
+			}
 			// 非 JSON 帧：原样降级写出，不计数（与修复前一致）。
 			if werr := writeSSE(payload); werr != nil {
 				return 0, werr
@@ -827,6 +839,9 @@ func streamHintImpl(w io.Writer, r io.Reader, hintFn func(string) string, o stre
 		// code/msg/requestId。error.message 即上游原文（如 6004 限流、审核拦截），
 		// 计入有效帧（避免误判空流补写 "empty upstream stream"）。
 		if _, hasErr := obj["error"]; hasErr {
+			if err := flushContinuation(); err != nil {
+				return 0, err
+			}
 			sawErrorFrame = true
 			// 旁路通知（账号处置用）：原始 payload 交给观察者，透传字节不变。
 			if onErrorFrame != nil {
@@ -838,6 +853,12 @@ func streamHintImpl(w io.Writer, r io.Reader, hintFn func(string) string, o stre
 			return 1, nil
 		}
 		for _, ch := range repairFrame(obj) {
+			if o.continuation != nil && len(o.continuation.candidates) > 0 {
+				if err := o.continuation.forward(ch, payload, writeChunk); err != nil {
+					return 0, err
+				}
+				continue
+			}
 			if werr := writeChunk(ch, payload); werr != nil {
 				return 0, werr
 			}
@@ -877,11 +898,17 @@ readLoop:
 			if err == io.EOF {
 				break
 			}
+			if e := flushContinuation(); e != nil {
+				return e
+			}
 			if o.report != nil && o.report.ExplicitErrors {
 				return fmt.Errorf("%w: %w", ErrStreamRead, err)
 			}
 			return err
 		}
+	}
+	if err := flushContinuation(); err != nil {
+		return err
 	}
 	// 标记修复的尾部收尾：流结束时仍未判定的字节一律原文回吐（绝不吞字节，未闭合
 	// 的块连起始标记一起交还）；若本流还原过调用、但上游从未给出收尾帧，补一帧

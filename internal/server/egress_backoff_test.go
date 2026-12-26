@@ -154,6 +154,7 @@ func TestChatQueueWaiting6020WaitsOnceThenRescuesAndReleasesSlot(t *testing.T) {
 		return 200, sseOK, true
 	})
 
+	setQueueWaitHint(up, "100")
 	p := testPoolWith(&auth.Auth{UID: "q1", AccessToken: "at-q1", ExpiresAt: 9999999999})
 	p.SetMaxInFlight(1)
 	sess := session.New(session.Config{
@@ -212,6 +213,7 @@ func TestChatQueueWaiting6020FallsThroughTo503AfterSecondBusy(t *testing.T) {
 		calls++
 		return 429, body6020, false
 	})
+	setQueueWaitHint(up, "5")
 	p := testPoolWith(
 		&auth.Auth{UID: "q1", AccessToken: "at-q1", ExpiresAt: 9999999999},
 		&auth.Auth{UID: "q2", AccessToken: "at-q2", ExpiresAt: 9999999999},
@@ -237,4 +239,17 @@ func TestChatQueueWaiting6020FallsThroughTo503AfterSecondBusy(t *testing.T) {
 			t.Errorf("account %s must not be penalized for 6020: %+v", uid, st)
 		}
 	}
+}
+
+// Supply the real delay in milliseconds instead of relying on the gateway
+// to truncate the fixture's 40-second queue delay for a fast test.
+func setQueueWaitHint(c *upstream.Client, ms string) {
+	next := c.HTTP.Transport
+	c.HTTP.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		resp, err := next.RoundTrip(r)
+		if resp != nil && (resp.StatusCode == 429 || resp.StatusCode == 503) {
+			resp.Header.Set("Retry-After-Ms", ms)
+		}
+		return resp, err
+	})
 }

@@ -141,6 +141,7 @@ type Recorder struct {
 	httpSuccess int64
 	durationSum int64
 	recent      []Event
+	recentNext  int
 	archive     *archiveWriter
 }
 
@@ -200,10 +201,13 @@ func (r *Recorder) RecordWithContext(e Event, session, uid string, ttl time.Dura
 		r.httpSuccess++
 	}
 	r.durationSum += e.DurationMs
-	r.recent = append([]Event{e}, r.recent...)
-	if len(r.recent) > recentLimit {
-		r.recent = r.recent[:recentLimit]
+	// Hot path: overwrite one slot. Only a snapshot reader needs a sorted copy.
+	if len(r.recent) < recentLimit {
+		r.recent = append(r.recent, e)
+	} else {
+		r.recent[r.recentNext] = e
 	}
+	r.recentNext = (r.recentNext + 1) % recentLimit
 	r.mu.Unlock()
 	if r.archive != nil {
 		r.archive.enqueue(e)
@@ -221,7 +225,12 @@ func (r *Recorder) Snapshot() Snapshot {
 		Completed: r.completed,
 		InFlight:  r.inFlight,
 		Succeeded: r.succeeded,
-		Recent:    append([]Event(nil), r.recent...),
+	}
+	if n := len(r.recent); n > 0 {
+		s.Recent = make([]Event, n)
+		for i := range s.Recent {
+			s.Recent[i] = r.recent[(r.recentNext+n-1-i)%n]
+		}
 	}
 	if r.completed > 0 {
 		s.Failed = r.completed - r.succeeded

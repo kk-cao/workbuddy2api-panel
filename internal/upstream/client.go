@@ -474,22 +474,31 @@ var retryAfterHeaderCandidates = []string{"Retry-After", "Retry-After-Ms", "X-Ra
 const retryAfterSanity = 2 * time.Hour
 
 // ParseRetryAfter 从限流/拦截响应头解析上游明示的等待时长：
-// 依次尝试 Retry-After（整数秒）→ retry-after-ms（整数毫秒）→
-// x-ratelimit-reset（纯数字按 epoch 秒/毫秒推断；HTTP-Date 形态不支持——
-// 上游族实践发的是数字）。任一头缺失/非法/非正/超上限则尝试下一头；
-// 全部不可用返回 false（调用方回落既有计算值，绝不臆造等待时长）。
+// 依次解析 Retry-After（整数秒或 HTTP 日期）、Retry-After-Ms 及
+// X-Ratelimit-Reset（epoch 秒或毫秒）。过期、非法或超限时继续尝试下一项。
 func ParseRetryAfter(h http.Header) (time.Duration, bool) {
+	return retryAfterAt(h, time.Now())
+}
+
+func retryAfterAt(h http.Header, now time.Time) (time.Duration, bool) {
 	for _, name := range retryAfterHeaderCandidates {
 		v := strings.TrimSpace(h.Get(name))
 		if v == "" {
 			continue
 		}
-		if !isAllDigits(v) {
-			continue // 非纯数字（如 HTTP-Date）不解析，宁缺毋滥
-		}
-		n, ok := parseRetryNumber(v, name)
-		if !ok {
-			continue
+		var n time.Duration
+		if isAllDigits(v) {
+			d, ok := parseRetryNumber(v, name, now)
+			if !ok {
+				continue
+			}
+			n = d
+		} else if name == "Retry-After" {
+			at, err := http.ParseTime(v)
+			if err != nil {
+				continue
+			}
+			n = at.Sub(now)
 		}
 		if n <= 0 || n > retryAfterSanity {
 			continue // 非正/异常大：丢弃（回落本地计算）
@@ -516,7 +525,7 @@ func isAllDigits(s string) bool {
 // epoch 时刻而非时长：秒口径（10 位）与毫秒口径（13 位）都按「now+ 该时刻
 // 的剩余量」折算，已在过去则不可用。位数不足（8 位以下）无法判定 epoch
 // 语义的丢弃（宁缺毋滥：短串多半是序号之类的误用头）。
-func parseRetryNumber(v, headerName string) (time.Duration, bool) {
+func parseRetryNumber(v, headerName string, now time.Time) (time.Duration, bool) {
 	// 上限 16 位防 int64 溢出（超过 epoch 毫秒的现实量级必非法）。
 	if len(v) > 16 {
 		return 0, false
@@ -539,12 +548,10 @@ func parseRetryNumber(v, headerName string) (time.Duration, bool) {
 		}
 		return time.Duration(n) * time.Millisecond, true
 	default: // X-Ratelimit-Reset：epoch → 剩余量
-		sec := n
-		if len(v) >= 12 { // 毫秒口径（13 位）；11 位边界按秒（误判代价是多算 1000 倍）
-			sec = n / 1000
+		if len(v) >= 12 {
+			return time.UnixMilli(n).Sub(now), true
 		}
-		remain := time.Until(time.Unix(sec, 0))
-		return remain, true
+		return time.Unix(n, 0).Sub(now), true
 	}
 }
 

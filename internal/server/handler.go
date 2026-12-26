@@ -940,6 +940,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	var pinnedBody []byte
 	var pinnedUErr *upstream.Error
 	for i := 0; i < h.cfg.MaxRotate; i++ {
+		if r.Context().Err() != nil {
+			break
+		}
 		// 选号：11133 重试钉死同号优先（绝不换号），其次粘性号，否则普通轮换。
 		var acct *auth.Auth
 		isPinnedAttempt := false
@@ -1266,12 +1269,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// 无 retry_after（6021）或重试后仍撞排队则直接透传 503 + upstream_busy。
 			if kind == upstream.ErrUpstreamBusy {
 				h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel, uerr)
-				if !queueWaited && busyWaitMax > 0 && uerr != nil && uerr.RetryAfter > 0 {
+				// A local wait budget is not permission to retry before the server's deadline.
+				if !queueWaited && uerr != nil && uerr.RetryAfter > 0 && uerr.RetryAfter <= busyWaitMax {
 					releaseHeld()
 					d := uerr.RetryAfter
-					if d > busyWaitMax {
-						d = busyWaitMax
-					}
 					log.Printf("queue-wait: model=%s realm=%q upstream 6020 queued (retry_after=%s), waiting %s then retry once",
 						bareModel, realm, uerr.RetryAfter.Round(time.Millisecond), d.Round(time.Millisecond))
 					if !sleepCtx(r.Context(), d) {
@@ -1283,7 +1284,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					i--
 					continue
 				}
-				fail(acct.UID)
+				releaseHeld()
+				writeRetryAfter(w, uerr)
 				msg := string(respBody)
 				if strings.TrimSpace(msg) == "" {
 					msg = "upstream capacity is full (queue.full); retry after a short wait"
@@ -1403,6 +1405,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			if kind == upstream.ErrWafBlock && h.wafIP.noteWaf(acct.UID) {
 				break
 			}
+			// Respect explicit upstream backoff for this request.
+			// Do not immediately forward the same payload through another account.
+			if (kind == upstream.ErrSoftRate || kind == upstream.ErrWafBlock || status == http.StatusServiceUnavailable) && uerr.RetryAfter > 0 {
+				break
+			}
 			if !rotateBackoff(i, r.Context()) {
 				break // ctx 取消：终止轮转（分类错误换号退避）
 			}
@@ -1437,6 +1444,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			}), upstream.WithErrorFrameObserver(func(payload string) { errFrame = payload }),
 				upstream.WithMarkupRepair(repair),
 				upstream.WithStreamReport(&report),
+				upstream.WithContinuationTail(peek.InterruptedTail),
 				upstream.WithExtraFieldsTap(sigTap),
 				upstream.WithToolNameMap(toolNames),
 				upstream.WithRedactScope(redactScope))
@@ -1661,6 +1669,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			log.Printf("WARN: [server] non-stream model=%s: saw %d native tool call block(s) but repaired none (tool names known=%d)",
 				bareModel, m, len(declaredTools))
 		}
+		upstream.TrimContinuation(resp, peek.InterruptedTail)
 		st.finishReason = responseFinishReason(resp)
 		st.outcome = reqlog.OutcomeSuccess
 		if abnormalFinishReason(st.finishReason) {
@@ -1701,6 +1710,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		if hasCredit && st.totalTokens > 0 {
 			h.cfg.Pool.NoteModelCost(acct.UID, bareModel, credit, int(st.totalTokens))
 		}
+		return
+	}
+	// A cancellation during a queue or transport backoff is not a server failure.
+	if r.Context().Err() != nil {
+		st.status, st.outcome = 499, reqlog.OutcomeInterrupted
+		w.WriteHeader(499)
 		return
 	}
 	// 末端错误透传（error-passthrough）：上游返回的错误原样透传，不再规范化成固定文案。
@@ -1795,12 +1810,23 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				bareModel, realm, fullCount)
 		}
 	}
+	if status == http.StatusTooManyRequests || status == http.StatusServiceUnavailable {
+		writeRetryAfter(w, ue)
+	}
 	writeOpenAIErrorHint(w, status, code, msg, hint)
 	if code == "no_healthy_account" && ue != nil {
 		noteProblem(w, ue.Kind.String())
 	}
 	st.status = status
 	st.outcome = reqlog.OutcomeHTTPError
+}
+
+// Retry-After uses whole seconds. Round up so millisecond hints are never shortened.
+func writeRetryAfter(w http.ResponseWriter, ue *upstream.Error) {
+	if ue == nil || ue.RetryAfter <= 0 {
+		return
+	}
+	w.Header().Set("Retry-After", strconv.FormatInt(1+int64((ue.RetryAfter-1)/time.Second), 10))
 }
 
 // tokensPerSecond 计算吐字速率（token/s），返回 (速率, 是否有意义)。

@@ -3,14 +3,16 @@ package session
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 )
 
-// Analysis contains derived fields only. It never retains the request body or a
-// decoded copy of the message history after analysis.
+// Analysis never retains the full request body or message history. The only
+// optional text excerpt is a bounded, request-local Hermes continuation tail.
 type Analysis struct {
 	Model, Conversation, Key, Turn string
 	Stream, HasImage, IncludeUsage bool
 	Tools                          map[string]bool
+	InterruptedTail                string // bounded, request-local, never logged or persisted
 }
 
 type namedFunction struct {
@@ -63,6 +65,12 @@ func AnalyzeRequest(body []byte) (Analysis, error) {
 		if v != "" {
 			a.Conversation = v
 			break
+		}
+	}
+	if n := len(envelope.Messages); n >= 2 {
+		prev, last := envelope.Messages[n-2], envelope.Messages[n-1]
+		if last.Role == "user" && prev.Role == "assistant" && len(prev.Calls) == 0 && prev.FunctionCall == nil {
+			a.InterruptedTail = hermesInterruptedTail(prev.Content, last.Content)
 		}
 	}
 	a.Key = a.Conversation
@@ -127,4 +135,38 @@ func AnalyzeRequest(body []byte) (Analysis, error) {
 		a.Key = deriveTextKey(system, first, envelope.User)
 	}
 	return a, nil
+}
+
+// Identify the exact network-continuation turn sent by Hermes. Normal follow-ups,
+// output-length nudges, dropped-tool retries and user-supplied "continue" never match.
+// Never send this marker or store response text across requests.
+const hermesNetworkNudge = "[System: The previous response was cut off by a network error mid-stream — a transport " +
+	"interruption, NOT a change in your capabilities. Your tools are still fully available; call " +
+	"them as normal and ignore any earlier claim that you lack tool access. Continue the task " +
+	"from where you left off. Do not restart or repeat prior text.]"
+
+func hermesInterruptedTail(prior, nudge json.RawMessage) string {
+	if len(nudge) < len(hermesNetworkNudge)+2 || len(nudge) > 512 || len(prior) > 64<<10 {
+		return ""
+	}
+	var marker, body string
+	if json.Unmarshal(nudge, &marker) != nil || marker != hermesNetworkNudge || json.Unmarshal(prior, &body) != nil {
+		return ""
+	}
+	if strings.Contains(body, "```") || strings.Contains(body, "~~~") {
+		return ""
+	}
+	// Only inspect a bounded final line. Never cut in the middle of a rune or word.
+	if i := strings.LastIndexByte(body, '\n'); i >= 0 {
+		body = body[i+1:]
+	}
+	if len(body) > 1024 {
+		body = body[len(body)-1024:]
+		i := strings.IndexAny(body, "。！？.!?")
+		if i < 0 {
+			return ""
+		}
+		body = strings.TrimLeft(body[i:], "。！？.!? ")
+	}
+	return strings.Clone(body)
 }
