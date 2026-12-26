@@ -89,8 +89,10 @@ func repackToolResultBlocks(messages []any) ([]any, bool) {
 				i++
 				continue
 			}
-			if len(results) == 0 {
-				break // assistant 后没有结果：交由 cleanupOrphanToolCalls 处理
+			// 首条结果之前也可能有系统或开发者提示。只让这两类消息越过
+			// 首条结果，不能跨用户轮次或把下一条 assistant 移进当前调用。
+			if len(results) == 0 && role != "system" && role != "developer" {
+				break
 			}
 			// 下一组 assistant.tool_calls 是新的组头，绝不能当插入物吞掉：一旦被收进
 			// between，它永远不再被外层循环当作组头处理，它自己那批结果也就永远得不

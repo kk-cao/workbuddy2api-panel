@@ -24,6 +24,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/linguo2625469/workbuddy2api-panel/internal/safefile"
 )
 
 // hourlyKeep 小时桶的保留时长；超出后折叠为日桶。
@@ -79,6 +81,7 @@ type file struct {
 
 // Recorder 并发安全的用量记录器。
 type Recorder struct {
+	flushMu sync.Mutex // 序列化快照和落盘。先拿 flushMu，再拿 mu，写盘时释放 mu。
 	mu      sync.Mutex
 	path    string
 	buckets map[string]*bucket // key: scope|realm|uid|model|rate
@@ -149,13 +152,13 @@ type Delta struct {
 	HasCredit        bool
 	ModelRate        string
 	// CacheHitTokens / CacheMissTokens 前缀缓存命中/未命中观测（issue #92）。
-	HasCacheTokens   bool
-	CacheHitTokens   int64
-	CacheMissTokens  int64
-	LatencyMs        int64
-	HasLatency       bool
-	TokensPerSecond  float64
-	HasTPS           bool
+	HasCacheTokens  bool
+	CacheHitTokens  int64
+	CacheMissTokens int64
+	LatencyMs       int64
+	HasLatency      bool
+	TokensPerSecond float64
+	HasTPS          bool
 }
 
 // Add 记录一次请求尝试。
@@ -287,7 +290,7 @@ func (r *Recorder) Rollup(now time.Time) {
 // ---------------------------------------------------------------- 持久化 ----
 
 func (r *Recorder) load() error {
-	raw, err := os.ReadFile(r.path)
+	raw, err := safefile.Read(r.path, nil)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil
@@ -310,6 +313,8 @@ func (r *Recorder) flush(force bool) {
 	if r == nil || r.path == "" {
 		return
 	}
+	r.flushMu.Lock()
+	defer r.flushMu.Unlock()
 	r.mu.Lock()
 	if !r.dirty && !force {
 		r.mu.Unlock()
@@ -323,21 +328,17 @@ func (r *Recorder) flush(force bool) {
 	r.mu.Unlock()
 
 	raw, err := json.Marshal(snap)
+	if err == nil {
+		err = os.MkdirAll(filepath.Dir(r.path), 0o755)
+	}
+	if err == nil {
+		err = safefile.WriteKeep(r.path, raw, 0o600)
+	}
 	if err != nil {
-		log.Printf("[usage] 序列化失败: %v", err)
-		return
-	}
-	if err := os.MkdirAll(filepath.Dir(r.path), 0o755); err != nil {
-		log.Printf("[usage] 建目录失败: %v", err)
-		return
-	}
-	tmp := r.path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
-		log.Printf("[usage] 写临时文件失败: %v", err)
-		return
-	}
-	if err := os.Rename(tmp, r.path); err != nil {
-		log.Printf("[usage] 原子替换失败: %v", err)
+		r.mu.Lock()
+		r.dirty = true
+		r.mu.Unlock()
+		log.Printf("[usage] 落盘失败，将在下个周期重试: %v", err)
 	}
 }
 

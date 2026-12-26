@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img alt="Go" src="https://img.shields.io/badge/Go-1.22.5-00ADD8?logo=go&logoColor=white&style=flat-square">
+  <img alt="Go" src="https://img.shields.io/badge/Go-1.26%2B-00ADD8?logo=go&logoColor=white&style=flat-square">
   <img alt="API" src="https://img.shields.io/badge/API-OpenAI_Compatible-412991?style=flat-square">
   <img alt="Deploy" src="https://img.shields.io/badge/Deploy-Single_Binary%20%7C%20Docker-2496ED?style=flat-square">
   <img alt="Transport" src="https://img.shields.io/badge/Transport-SSE%20%2F%20Streaming-0DBD8B?style=flat-square">
@@ -18,8 +18,12 @@
 
 ---
 
+> 本分支维护版 **1.13.8-panel**（2026-12-27）使用 Go 1.27.5 构建，容器运行环境为 Alpine 3.25.1。对话监控按实际结束原因计数，模型目录短时不可用时可展示最近 24 小时内的成功快照。用量文件写入失败会重试，损坏时可读取上一份备份。
+>
+> 上述改动选取并适配了 [misakano7545 社区分支](https://github.com/misakano7545/workbuddy2api-panel) 的部分修复。下方为原维护者的历史声明。
+
 > [!IMPORTANT]
-> **项目已停止维护（2026-10-21）**：后续不再更新代码、不跟进上游变化、不再处理新的 issue / PR。
+> **原上游已停止维护（2026-10-21）**：后续不再更新代码、不跟进上游变化、不再处理新的 issue / PR。
 >
 > 原因有三：
 > 1. **上游已开始禁用反代**——WorkBuddy 对非官方客户端的识别与拦截正在收紧（通道校验、账号限制等），反代通道的稳定性与存活周期已不可控，继续做适配意义有限；

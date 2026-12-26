@@ -331,10 +331,11 @@ const (
 	// /v1/models 最多滞后一个 TTL。再短就不值得——每次失效都是 2 次上游探测。
 	dynamicModelsTTL        = 10 * time.Minute
 	modelsFetchFailCooldown = 5 * time.Minute
+	// 仅列表展示可回退。旧目录不得刷新时间戳、改变选号或作为模型权限依据。
+	modelsMaxAge = 24 * time.Hour
 )
 
-// models 返回模型列表：纯动态（缓存 10min），失败/无号返回空列表（无静态兜底——
-// 拉不出目录即意味着上游不可用，假名单只会让客户端选到 11102 的模型）。
+// models 只返回实测的动态目录。短暂拉取失败时保留最近成功的快照。
 func (h *Handler) models(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"object": "list",
@@ -415,7 +416,7 @@ func applyModelInfoFields(entry map[string]any, mi upstream.ModelInfo) map[strin
 
 // modelList 模型列表：CN 模型输出统一加 "cn:" 前缀（gateway 路由协议，与 resolveModel
 // 对称）；global.enabled=true 时追加 global: 前缀的国际版名单。
-// 纯动态：动态拉取失败/无号 → 该域空列表，无静态兜底。
+// 首次拉取失败、快照过旧或该域无可用账号时，返回该域空列表。
 func (h *Handler) modelList() []map[string]any {
 	out := make([]map[string]any, 0)
 	// models.hidden 黑名单：快照外提，避免逐条目重复 Load。
@@ -453,7 +454,7 @@ func (h *Handler) modelList() []map[string]any {
 		out = append(out, entry)
 	}
 	// global 模型名单：仅 GlobalEnabled=true 时列出（逃生门）。
-	// 名单 = 纯动态探测结果（fetchGlobalModels，失败/无号 → 空）。
+	// 名单只取真实探测结果。
 	if h.cfg.GlobalEnabled {
 		// global 域 effort 能力三级查找：探测下发桶（权威）→ 静态兜底表 → 省略。
 		// 先 fetchGlobalModels（内部探测并落 effort 桶），再按 id 取快照。
@@ -522,23 +523,24 @@ func (h *Handler) fetchGlobalModels() ([]string, *auth.Auth) {
 // 无冷却窗口，客户端重试即放大请求量——负缓存正是为此设计（见 handler_test 吸收
 // 上游 9832283 的注释）；且 cachedModelsSnapshot（gateway_hint 判定）依赖缓存写入。
 func (h *Handler) fetchDynamicModels() []upstream.ModelInfo {
+	uids := h.cfg.Pool.AvailableUIDsForRealm("cn")
+	if len(uids) == 0 {
+		// 健康账号都在处理请求时不能发新探测，但仍可展示最近的目录。
+		_, healthy, _, _, busy := h.cfg.Pool.CountsDetailedForRealm("cn")
+		if healthy == 0 || busy != healthy {
+			return nil
+		}
+	}
 	dynamicModelsCache.RLock()
-	if len(dynamicModelsCache.ids) > 0 && time.Since(dynamicModelsCache.fetched) < dynamicModelsTTL {
-		out := dynamicModelsCache.ids
+	age := time.Since(dynamicModelsCache.fetched)
+	if len(uids) == 0 || (len(dynamicModelsCache.ids) > 0 && age < dynamicModelsTTL) ||
+		time.Since(dynamicModelsCache.lastFail) < modelsFetchFailCooldown {
+		out := catalogSnapshotLocked()
 		dynamicModelsCache.RUnlock()
 		return out
 	}
-	// 失败负缓存：冷却期内不再请求上游。
-	if !dynamicModelsCache.lastFail.IsZero() && time.Since(dynamicModelsCache.lastFail) < modelsFetchFailCooldown {
-		dynamicModelsCache.RUnlock()
-		return nil
-	}
 	dynamicModelsCache.RUnlock()
 
-	uids := h.cfg.Pool.AvailableUIDsForRealm("cn")
-	if len(uids) == 0 {
-		return nil
-	}
 	acct := h.cfg.Pool.AuthByUID(uids[0])
 	if acct == nil {
 		return nil
@@ -553,12 +555,13 @@ func (h *Handler) fetchDynamicModels() []upstream.ModelInfo {
 		if err == nil {
 			err = fmt.Errorf("models api returned empty list")
 		}
-		log.Printf("WARN: [server] /v1/models: CN 模型目录拉取失败（%s 内不再重试，cn: 模型暂不列出）: %v",
-			modelsFetchFailCooldown, err)
 		dynamicModelsCache.Lock()
 		dynamicModelsCache.lastFail = time.Now()
+		out := catalogSnapshotLocked()
 		dynamicModelsCache.Unlock()
-		return nil
+		log.Printf("WARN: [server] /v1/models: CN 模型目录拉取失败（%s 后重试，沿用 %d 个目录条目）: %v",
+			modelsFetchFailCooldown, len(out), err)
+		return out
 	}
 	dynamicModelsCache.Lock()
 	dynamicModelsCache.ids = infos
@@ -566,6 +569,14 @@ func (h *Handler) fetchDynamicModels() []upstream.ModelInfo {
 	dynamicModelsCache.lastFail = time.Time{} // 成功则清空负缓存
 	dynamicModelsCache.Unlock()
 	return infos
+}
+
+// catalogSnapshotLocked 仅供目录展示，调用方持有 dynamicModelsCache 的读锁或写锁。
+func catalogSnapshotLocked() []upstream.ModelInfo {
+	if time.Since(dynamicModelsCache.fetched) >= modelsMaxAge {
+		return nil
+	}
+	return dynamicModelsCache.ids
 }
 
 // cachedModelsSnapshot 只读模型目录缓存（TTL 内快照）；缓存冷/空 → nil。
@@ -635,6 +646,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	st := newChatStat(time.Now(), body, peek.Stream)
 	if tr := requestTraceFrom(r); tr != nil {
 		tr.stat = st
+		st.requestID = tr.id
 		// 来源在 ServeHTTP 入口采集（此时才知道开关与请求头），此处转交给统计对象，
 		// 让 stdout 流水行与归档事件共用同一份来源值，两处不会漂移。
 		st.clientIP, st.userAgent = tr.clientIP, tr.userAgent
@@ -753,7 +765,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 		h.cfg.Pool.RecordTokenUsage(uid, delta)
 
-		// 用量时序记录。ok 以「上游是否给了 usage」判定：空 delta 意味着这次尝试
+		// 用量时序记录。异常终态即使有 usage 也记失败。空 delta 意味着这次尝试
 		// 没拿到任何 token 统计（传输错误 / >=400 / 解析失败），计为失败尝试。
 		// 失败也计入请求数——否则重试放大在「用量」视图里看不见。
 		if h.cfg.Usage != nil {
@@ -778,7 +790,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				HasLatency:       delta.HasLatencyMs,
 				TokensPerSecond:  delta.TokensPerSecond,
 				HasTPS:           delta.HasTokensPerSecond,
-			}, delta.HasTotalTokens || delta.HasCompletionTokens || delta.HasPromptTokens)
+			}, (st.outcome == "" || st.outcome == reqlog.OutcomeSuccess) &&
+				(delta.HasTotalTokens || delta.HasCompletionTokens || delta.HasPromptTokens))
 		}
 	}
 
@@ -1441,6 +1454,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// 流式：透传结束后立即关闭上游 body，避免 defer 在轮转场景下堆积 fd。
 			st.status = http.StatusOK
 			stats := newChatStatsReaderSince(rc, st.start)
+			var report upstream.StreamReport
 			// gateway_hint（SSE）：成功状态 200 已开流，中途 error 帧透传时附加
 			// hint 字段（hintFn 惰性求值——正常流零开销，只有真撞到 error 帧才
 			// 组装请求上下文做判定）。
@@ -1459,6 +1473,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				return h.hintContext(bareModel, reqHasImage)
 			}), upstream.WithErrorFrameObserver(func(payload string) { errFrame = payload }),
 				upstream.WithMarkupRepair(repair),
+				upstream.WithStreamReport(&report),
 				upstream.WithExtraFieldsTap(sigTap),
 				upstream.WithToolNameMap(toolNames),
 				upstream.WithRedactScope(redactScope))
@@ -1516,8 +1531,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 						logfmt.Label(acct.UID, acct.Nickname), bareModel, sErr)
 				}
 			default:
-				// abort/aborted 提前判定：避免把异常中止轮次写入签名缓存或成功抢救记忆。
-				if fr := stats.FinishReason(); fr == "abort" || fr == "aborted" {
+				// 不把异常中止的轮次写入签名和成功缓存。
+				if fr := stats.FinishReason(); abnormalFinishReason(fr) {
 					if r.Context().Err() != nil {
 						st.outcome = reqlog.OutcomeInterrupted
 					} else {
@@ -1525,6 +1540,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					}
 					log.Printf("WARN: [server] stream acct=%s model=%s: upstream ended with finish_reason=%s (outcome=%s, account not penalized)",
 						logfmt.Label(acct.UID, acct.Nickname), bareModel, fr, st.outcome)
+					break
+				}
+				if report.IncompleteTools || report.MissingTerminal {
+					st.outcome = reqlog.OutcomeInterrupted
+					log.Printf("WARN: [server] incomplete stream: tool_arguments=%t missing_terminal=%t", report.IncompleteTools, report.MissingTerminal)
 					break
 				}
 				// 读完且上游没有报错帧：
@@ -1623,9 +1643,6 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			st.outcome = reqlog.OutcomeHTTPError
 			return
 		}
-		if sigTap != nil {
-			sigTap.Finish()
-		}
 		// 标记修复（非流式）：把正文里的原生工具调用标记还原成 message.tool_calls。
 		// 只在「没有结构化 tool_calls」且「finish_reason 为 stop」时生效（见 dsml.go）；
 		// 名单为空时走弱判定（tools 声明在中转环节丢失是常态）。
@@ -1649,6 +1666,14 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			log.Printf("WARN: [server] non-stream model=%s: saw %d native tool call block(s) but repaired none (tool names known=%d)",
 				bareModel, m, len(declaredTools))
 		}
+		st.finishReason = responseFinishReason(resp)
+		st.outcome = reqlog.OutcomeSuccess
+		if abnormalFinishReason(st.finishReason) {
+			st.outcome = reqlog.OutcomeStreamError
+			if r.Context().Err() != nil {
+				st.outcome = reqlog.OutcomeInterrupted
+			}
+		}
 		credit, total, hasCredit := usageCreditTotal(resp)
 		if usage, ok := resp["usage"].(map[string]any); ok {
 			if hit, miss, okC := cacheTokensFromUsage(usage); okC {
@@ -1659,11 +1684,17 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		if st.hasCache {
 			cacheMissWarn.noteCacheTokens(bareModel, st.promptTokens, st.cacheHit, st.cacheMiss)
 		}
-		learnRescue(acct.Realm())
 		writeJSON(w, http.StatusOK, resp)
 		st.status = http.StatusOK
-		st.outcome = reqlog.OutcomeSuccess
 		st.toks = completionTokens(resp)
+		if st.outcome != reqlog.OutcomeSuccess {
+			log.Printf("WARN: [server] non-stream ended with finish_reason=%q (outcome=%s)", st.finishReason, st.outcome)
+			return
+		}
+		if sigTap != nil {
+			sigTap.Finish()
+		}
+		learnRescue(acct.Realm())
 		// 非流式同理：聚合成功（无 error 帧、非空流）才算这一跳成功，事后才记成功/绑粘性。
 		h.cfg.Pool.NoteSuccess(acct.UID)
 		h.cfg.Pool.BlockModelClear(acct.UID, bareModel)

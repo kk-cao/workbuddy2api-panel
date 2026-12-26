@@ -370,7 +370,7 @@ func mergeToolCallDelta(merged, delta map[string]any) {
 }
 
 // stripToolCallNames 收敛流式 tool_calls 的 name 语义为「每个 index 只出现一次」：
-// 首片保留 function.name，同一 index 后续分片里的 name 键一律删除（无论上游是
+// 首次非空时保留 function.name，同一 index 后续分片里的 name 键一律删除（无论上游是
 // 空串还是重复非空串）。这是 OpenAI 官方流的真实形态——首帧带 name，后续帧只带
 // arguments 片段、不再出现 name 键——因此是累加型与覆盖型客户端的共同祖先行为。
 //
@@ -382,11 +382,11 @@ func mergeToolCallDelta(merged, delta map[string]any) {
 //     键缺失是比空串更安全的形态：`??` 与 truthy 守卫对缺失键必然保留旧值，
 //     而对空串，`??` 会误判为重设并清空工具名。
 //
-// seen 记录每个 index 是否已发过首片（与 name 是否非空无关）；删除是幂等的。
+// seen 记录每个 index 是否已发过非空工具名，允许名字迟于首片到达。
 // 只动 function.name 键，id/type/arguments 原样透传。
-func stripToolCallNames(obj map[string]any, seen map[int]bool) {
+func stripToolCallNames(obj map[string]any, seen *toolStream) {
 	choices, _ := obj["choices"].([]any)
-	for _, ci := range choices {
+	for pos, ci := range choices {
 		c, _ := ci.(map[string]any)
 		if c == nil {
 			continue
@@ -395,26 +395,16 @@ func stripToolCallNames(obj map[string]any, seen map[int]bool) {
 		if delta == nil {
 			continue
 		}
+		if v, ok := c["index"].(float64); ok {
+			pos = int(v)
+		}
 		tcs, _ := delta["tool_calls"].([]any)
 		for _, tci := range tcs {
 			tc, _ := tci.(map[string]any)
 			if tc == nil {
 				continue
 			}
-			idx := 0
-			if v, ok := tc["index"].(float64); ok {
-				idx = int(v)
-			}
-			if seen[idx] {
-				// 已发过首片：删除本分片的 name 键（存在即删，幂等）。
-				if fn, _ := tc["function"].(map[string]any); fn != nil {
-					delete(fn, "name")
-				}
-				continue
-			}
-			// 首现：保留 name 键原样（上游首片通常带非空 name；空 name 也照发，
-			// 与 OpenAI 对「首帧无 name」的容忍一致），随后分片统一删除。
-			seen[idx] = true
+			seen.observe(pos, tc)
 		}
 	}
 }
@@ -519,6 +509,7 @@ type StreamOption func(*streamOptions)
 
 type streamOptions struct {
 	onErrorFrame func(payload string)
+	report       *StreamReport
 	markup       *MarkupRepair
 	extraTap     *ExtraFieldsTap
 	toolNames    *ToolNameMap
@@ -571,15 +562,16 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 			f(&o)
 		}
 	}
-	return streamHintImpl(w, r, "", o.markup, hintFn, o.extraTap, o.toolNames, o.redact, o.onErrorFrame)
+	return streamHintImpl(w, r, hintFn, o)
 }
 
 // StreamHintWithRedact 显式携带请求级 RedactScope 与各扩展开关的流式转发入口。
 func StreamHintWithRedact(w io.Writer, r io.Reader, model string, repair *MarkupRepair, hintFn func(errFrame string) string, tap *ExtraFieldsTap, toolNames *ToolNameMap, redact *RedactScope) error {
-	return streamHintImpl(w, r, model, repair, hintFn, tap, toolNames, redact, nil)
+	return streamHintImpl(w, r, hintFn, streamOptions{markup: repair, extraTap: tap, toolNames: toolNames, redact: redact})
 }
 
-func streamHintImpl(w io.Writer, r io.Reader, _ string, repair *MarkupRepair, hintFn func(string) string, extraTap *ExtraFieldsTap, toolNames *ToolNameMap, redact *RedactScope, onErrorFrame func(string)) error {
+func streamHintImpl(w io.Writer, r io.Reader, hintFn func(string) string, o streamOptions) error {
+	repair, extraTap, toolNames, redact, onErrorFrame := o.markup, o.extraTap, o.toolNames, o.redact, o.onErrorFrame
 	if rw, ok := w.(http.ResponseWriter); ok {
 		h := rw.Header()
 		h.Set("Content-Type", "text/event-stream")
@@ -589,9 +581,8 @@ func streamHintImpl(w io.Writer, r io.Reader, _ string, repair *MarkupRepair, hi
 	}
 	fl, _ := w.(http.Flusher)
 
-	// toolCallSeen 跨帧记录 delta.tool_calls 里已发过首片的 index，
-	// 供逐 chunk 透传时收敛 name 为「每 index 一次」（对齐 OpenAI 官方流）。
-	toolCallSeen := map[int]bool{}
+	var tools toolStream
+	var sawDone, sawFinish bool
 
 	// firstID 透传流的消息级 id 基准：缓存首个非空上游 id，后续帧缺失/空串时复用
 	// （issue #35：同一条 SSE 消息所有帧共用一个真实 id，后台按 id 归并；此前中间帧
@@ -639,8 +630,8 @@ func streamHintImpl(w io.Writer, r io.Reader, _ string, repair *MarkupRepair, hi
 		if extraTap != nil {
 			extraTap.FeedChunk(obj)
 		}
-		// 先按 index 收敛 tool_calls name（每 index 仅首片保留，后续分片删 name 键），再规范化透传。
-		stripToolCallNames(obj, toolCallSeen)
+		stripToolCallNames(obj, &tools)
+		sawFinish = sawFinish || hasAnyFinishReason(obj)
 		if toolNames != nil {
 			toolNames.RestoreFrame(obj)
 		}
@@ -848,6 +839,7 @@ readLoop:
 		case strings.HasPrefix(trimmed, "data: [DONE]"):
 			// 上游显式结束：停止读取，DONE 之后的任何数据（含垃圾帧）一律不再透传。
 			// [DONE] 统一在循环结束后写出，保证恰好一个。
+			sawDone = true
 			break readLoop
 		case strings.HasPrefix(trimmed, "data: "):
 			n, werr := writeFrame(strings.TrimPrefix(trimmed, "data: "))
@@ -938,6 +930,10 @@ readLoop:
 	}
 	if validFrames == 0 {
 		return errEmptyStream
+	}
+	if o.report != nil {
+		o.report.IncompleteTools = tools.incomplete()
+		o.report.MissingTerminal = !sawDone && !sawFinish && !sawErrorFrame
 	}
 	return nil
 }

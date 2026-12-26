@@ -268,6 +268,25 @@ func (s *chatStatsReader) SawToolCalls() bool { return s.sawToolCalls }
 // FinishReason 返回流中观测到的非空 finish_reason（缺失为空串）。
 func (s *chatStatsReader) FinishReason() string { return s.finishReason }
 
+func abnormalFinishReason(reason string) bool {
+	switch strings.ToLower(strings.TrimSpace(reason)) {
+	case "abort", "aborted", "error", "network_error":
+		return true
+	}
+	return false
+}
+
+func responseFinishReason(resp map[string]any) string {
+	choices, _ := resp["choices"].([]any)
+	for _, v := range choices {
+		choice, _ := v.(map[string]any)
+		if reason, _ := choice["finish_reason"].(string); strings.TrimSpace(reason) != "" {
+			return strings.TrimSpace(reason)
+		}
+	}
+	return ""
+}
+
 // HasUsage 报告流中是否观测到任意 token usage 字段。
 func (s *chatStatsReader) HasUsage() bool {
 	return s.hasPromptTokens || s.hasCompletionTokens || s.hasTotalTokens
@@ -416,7 +435,7 @@ type requestTrace struct {
 	// model 非 chat 路径的模型标识（搜索写 "WorkBuddy搜索工具"）。chat 路径由
 	// chatStat.model 覆盖，二者不会同时生效。
 	model string
-	stat    *chatStat
+	stat  *chatStat
 	// 调用来源，进入 handler 时一次性采集（见 ServeHTTP / captureClientInfo）。
 	clientIP  string
 	userAgent string
@@ -501,6 +520,10 @@ func (t *requestTrace) event(status int) reqlog.Event {
 	}
 	if t.stat != nil {
 		s := t.stat
+		// 保活帧可能已经发出 200，归档仍记录处理结束时的逻辑状态。
+		if s.status != 0 {
+			e.Status = s.status
+		}
 		e.Account = logfmt.Label(s.uid, s.nick)
 		// chat 路径以 stat 的模型为准（覆盖 trace.model）。
 		e.Model = s.model
@@ -519,13 +542,13 @@ func (t *requestTrace) event(status int) reqlog.Event {
 	e.ClientIP = t.clientIP
 	e.UserAgent = t.userAgent
 	if e.Outcome == "" {
-		if status >= 200 && status < 300 {
+		if e.Status >= 200 && e.Status < 300 {
 			e.Outcome = reqlog.OutcomeSuccess
 		} else {
 			e.Outcome = reqlog.OutcomeHTTPError
 		}
 	}
-	e.OK = status >= 200 && status < 300 && e.Outcome == reqlog.OutcomeSuccess
+	e.OK = e.Status >= 200 && e.Status < 300 && e.Outcome == reqlog.OutcomeSuccess
 	return e
 }
 

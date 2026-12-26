@@ -986,9 +986,13 @@ function mdAvailabilityOf(m, locks, recent) {
   if (ev) {
     const status = Number(ev.status || 0);
     const when = ev.time ? new Date(ev.time).toLocaleString('zh-CN', { hour12: false }) : '';
-    if (ev.outcome === 'success' || (status >= 200 && status < 300)) {
+    if (status >= 200 && status < 300 && ev.ok !== false && (!ev.outcome || ev.outcome === 'success')) {
       return { key: 'ok', label: '可用', cls: 'ok',
         tip: '最近一次真实请求成功' + (when ? ' · ' + when : '') };
+    }
+    if (ev.outcome === 'interrupted' || ev.outcome === 'stream_error') {
+      return { key: 'interrupted', label: '回复中断', cls: 'warn',
+        tip: '最近一次回复未正常结束' + (when ? ' · ' + when : '') };
     }
     if (status === 429) {
       return { key: 'rate', label: '限流', cls: 'warn',

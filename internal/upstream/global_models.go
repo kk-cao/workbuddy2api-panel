@@ -65,6 +65,7 @@ type fetchGlobalModelsCache struct {
 const (
 	globalModelsTTL          = time.Hour
 	globalModelsFailCooldown = 5 * time.Minute
+	globalModelsMaxAge       = 24 * time.Hour
 )
 
 // globalModelsProbePaths global 企业模型目录端点候选序列（按 realm 切 base，路径"家族"）：
@@ -79,7 +80,7 @@ var globalModelsProbePaths = []string{
 // FetchGlobalModels 探测 global 账号的模型名目录并返回**模型名列表**（无元数据）。
 //
 // 纯动态：成功返回并集结果（去重），缓存 1h；失败（两路全非 2xx / 解析失败 /
-// 空列表）记 5min 负缓存，返回 nil（无静态回落）。缓存/负缓存命中：直接返回，零上游调用。
+// 空列表）记 5min 负缓存，沿用 24 小时内最后一次成功结果，不生成静态列表。
 //
 // 调用方负责：仅在有 global 账号时调用（无则不探测）；GlobalEnabled 关闭时（逃生门）
 // 不得调用——本方法由 globalOn(a) 内部兜底，若账号因开关回落 cn 则返回 nil。
@@ -90,7 +91,7 @@ func (c *Client) FetchGlobalModels(a *auth.Auth) []string {
 
 // FetchGlobalModelInfos 探测 global 账号的模型目录并返回全字段 ModelInfo 列表。
 // 与 FetchGlobalModels 共享同一次探测与缓存（names + infos 一体落缓存）：
-// 对象形态 200 → 全字段条目；窄表形态 / 探测失败 / 负缓存 / 非 global 路由账号
+// 对象形态 200 → 全字段条目；窄表形态 / 无可用快照 / 非 global 路由账号
 // → nil（调用方按 ID 名单输出裸条目，不编造字段）。
 // 账号因 GlobalEnabled 开关回落 cn 时不探测（globalOn 兜底，零上游调用）。
 func (c *Client) FetchGlobalModelInfos(a *auth.Auth) []ModelInfo {
@@ -98,8 +99,15 @@ func (c *Client) FetchGlobalModelInfos(a *auth.Auth) []ModelInfo {
 	return infos
 }
 
+// snapshotLocked 保证名称和详情来自同一份真实目录，过期后同时失效。
+func (m *fetchGlobalModelsCache) snapshotLocked() ([]string, []ModelInfo) {
+	if time.Since(m.fetched) >= globalModelsMaxAge {
+		return nil, nil
+	}
+	return m.names, m.infos
+}
+
 // fetchGlobalModelsOnce 单次探测决策（缓存命中/负缓存/触发探测），返回 (names, infos)。
-// 纯动态：成功 = 并集结果去重；一切失败 = nil（不回落静态）。
 // infos 仅对象形态成功探测时非 nil。
 func (c *Client) fetchGlobalModelsOnce(a *auth.Auth) (names []string, infos []ModelInfo) {
 	if !c.globalOn(a) {
@@ -114,21 +122,20 @@ func (c *Client) fetchGlobalModelsOnce(a *auth.Auth) (names []string, infos []Mo
 		return names, infos
 	}
 	if !c.globalModels.lastFail.IsZero() && time.Since(c.globalModels.lastFail) < globalModelsFailCooldown {
-		// 负缓存冷却期内：避免反复打上游，直接按失败处理（无静态回落）。
+		names, infos = c.globalModels.snapshotLocked()
 		c.globalModels.Unlock()
-		return nil, nil
+		return names, infos
 	}
 	c.globalModels.Unlock()
 
 	names, infos, efforts, defaults, err := c.probeGlobalModels(a)
 	if err != nil || len(names) == 0 {
-		// 探测失败：负缓存 + 返回 nil（effort 桶不写，prepareBody 走 globalEffortMap 静态兜底）。
+		// 失败不能清空上一份目录，不能延长旧快照寿命。
 		c.globalModels.Lock()
 		c.globalModels.lastFail = time.Now()
-		c.globalModels.names = nil
-		c.globalModels.infos = nil
+		names, infos = c.globalModels.snapshotLocked()
 		c.globalModels.Unlock()
-		return nil, nil
+		return names, infos
 	}
 	// global 域 effort 能力：探测下发的 supportedEfforts/defaultEffort 权威写入 global 桶
 	// （raw remote，不并入静态表——静态兜底在 prepareBody 的 globalEffortMap 与
@@ -204,7 +211,7 @@ func (c *Client) probeGlobalModels(a *auth.Auth) (names []string, infos []ModelI
 	}
 	// 桌面端 UA（主路）：项目 chat 路径实际使用的 UA，与官方客户端看到的目录同源。
 	// 按账号 realm 生成（平台段两个 realm 同为 `WorkBuddy`，仅版本段随 realm 变），
-// 故必须传 a 而非用常量。
+	// 故必须传 a 而非用常量。
 	// 只探桌面端一路：与 chat 同身份。
 	// 此前并发 IDE/CLI 两路取并集（多拿 auto-chat / deep-model / o4-mini /
 	// enhance-1.0 等 4 个 chat 模型），代价是同一账号秒级出现三种客户端身份。
