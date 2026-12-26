@@ -12,13 +12,16 @@ type Analysis struct {
 	Model, Conversation, Key, Turn string
 	Stream, HasImage, IncludeUsage bool
 	Tools                          map[string]bool
-	InterruptedTail                string // bounded, request-local, never logged or persisted
+	Completed                      ToolReceipts // acknowledged calls from this turn, only digests of arguments
+	InterruptedTail                string       // bounded, request-local, never logged or persisted
 }
 
 type namedFunction struct {
-	Name string `json:"name"`
+	Arguments json.RawMessage `json:"arguments"`
+	Name      string          `json:"name"`
 }
 type declaredTool struct {
+	ID       string         `json:"id"`
 	Name     string         `json:"name"`
 	Function *namedFunction `json:"function"`
 }
@@ -51,6 +54,7 @@ func AnalyzeRequest(body []byte) (Analysis, error) {
 		Tools             []declaredTool  `json:"tools"`
 		Functions         []namedFunction `json:"functions"`
 		Messages          []struct {
+			ToolID       string          `json:"tool_call_id"`
 			Role         string          `json:"role"`
 			Content      json.RawMessage `json:"content"`
 			Calls        []declaredTool  `json:"tool_calls"`
@@ -87,6 +91,42 @@ func AnalyzeRequest(body []byte) (Analysis, error) {
 	}
 	for _, f := range envelope.Functions {
 		a.addTool(f.Name)
+	}
+	// Search only the current turn. A normal new user message is a hard
+	// boundary, while a confirmed network continuation belongs to the old turn.
+	var results map[string]bool
+	for i := len(envelope.Messages) - 1; i >= 0; i-- {
+		m := envelope.Messages[i]
+		if m.Role == "user" {
+			if i > 0 && envelope.Messages[i-1].Role == "assistant" && isHermesNetworkNudge(m.Content) {
+				continue
+			}
+			break
+		}
+		if m.Role == "tool" && m.ToolID != "" && len(m.ToolID) <= 256 && len(results) < 64 {
+			if results == nil {
+				results = map[string]bool{}
+			}
+			results[m.ToolID] = true
+		}
+		if m.Role == "assistant" && len(results) > 0 {
+			for _, c := range m.Calls {
+				if !results[c.ID] || c.Function == nil || len(a.Completed) >= 64 {
+					continue
+				}
+				delete(results, c.ID)
+				var args string
+				if len(c.Function.Arguments) > 256<<10 || json.Unmarshal(c.Function.Arguments, &args) != nil {
+					continue
+				}
+				if fp, ok := ToolFingerprint(c.Function.Name, []byte(args)); ok {
+					if a.Completed == nil {
+						a.Completed = ToolReceipts{}
+					}
+					a.Completed[c.ID] = fp
+				}
+			}
+		}
 	}
 	lastUser := -1
 	system, first := "", ""
@@ -145,12 +185,17 @@ const hermesNetworkNudge = "[System: The previous response was cut off by a netw
 	"them as normal and ignore any earlier claim that you lack tool access. Continue the task " +
 	"from where you left off. Do not restart or repeat prior text.]"
 
-func hermesInterruptedTail(prior, nudge json.RawMessage) string {
-	if len(nudge) < len(hermesNetworkNudge)+2 || len(nudge) > 512 || len(prior) > 64<<10 {
-		return ""
+func isHermesNetworkNudge(raw json.RawMessage) bool {
+	if len(raw) < len(hermesNetworkNudge)+2 || len(raw) > 512 {
+		return false
 	}
-	var marker, body string
-	if json.Unmarshal(nudge, &marker) != nil || marker != hermesNetworkNudge || json.Unmarshal(prior, &body) != nil {
+	var marker string
+	return json.Unmarshal(raw, &marker) == nil && marker == hermesNetworkNudge
+}
+
+func hermesInterruptedTail(prior, nudge json.RawMessage) string {
+	var body string
+	if !isHermesNetworkNudge(nudge) || len(prior) > 64<<10 || json.Unmarshal(prior, &body) != nil {
 		return ""
 	}
 	if strings.Contains(body, "```") || strings.Contains(body, "~~~") {

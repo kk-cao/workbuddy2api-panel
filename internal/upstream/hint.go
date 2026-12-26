@@ -173,3 +173,31 @@ func codeMarker(lower, code string) bool {
 	}
 	return false
 }
+
+// FrameError classifies errors embedded in an otherwise successful HTTP 200.
+// Keep body-provided queue delays available for both stream modes.
+func FrameError(payload string) *Error {
+	kind := FrameKind(payload)
+	ue := &Error{Kind: kind, Status: http.StatusBadGateway, Msg: payload}
+	switch kind {
+	case ErrSoftRate, ErrUpstreamBusy:
+		ue.Status = http.StatusTooManyRequests
+		if kind == ErrUpstreamBusy {
+			ue.Status = http.StatusServiceUnavailable
+		}
+		var frame struct {
+			Error json.RawMessage `json:"error"`
+		}
+		if json.Unmarshal([]byte(payload), &frame) == nil {
+			ue.RetryAfter, _ = parseQueueRetryAfter(frame.Error)
+		}
+		if ue.RetryAfter == 0 {
+			ue.RetryAfter, _ = parseQueueRetryAfter([]byte(payload))
+		}
+	case ErrAccountFault:
+		if IsAccountRestriction(payload) {
+			ue.Status = http.StatusForbidden
+		}
+	}
+	return ue
+}

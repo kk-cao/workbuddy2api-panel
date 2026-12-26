@@ -1765,14 +1765,21 @@ func (c *Client) ChatStream(a *auth.Auth, body []byte, clientIP string, meta Cha
 // 反证，删了无回滚路径）。
 const gzipMinChatBody = 1024
 
+// Reuse compression state only. The result buffer belongs to this request.
+var chatCompressors = sync.Pool{New: func() any {
+	zw, _ := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
+	return zw
+}}
+
 func gzipBody(src []byte) ([]byte, error) {
 	var buf bytes.Buffer
-	zw, err := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
-	if err != nil {
-		return nil, err
-	}
+	zw := chatCompressors.Get().(*gzip.Writer)
+	zw.Reset(&buf)
+	defer func() {
+		zw.Reset(io.Discard)
+		chatCompressors.Put(zw)
+	}()
 	if _, err := zw.Write(src); err != nil {
-		zw.Close()
 		return nil, err
 	}
 	if err := zw.Close(); err != nil {
@@ -1808,9 +1815,15 @@ func (c *Client) ChatStreamContextWithRedact(ctx context.Context, a *auth.Auth, 
 		prepared = ensureConsoleSystem(prepared)
 	}
 	prepared = injectConversationFields(prepared, meta.ConversationRequestID)
-	reqModel := extractModelFromBody(prepared)
-	if reqModel == "" {
-		reqModel = extractModelFromBody(body)
+	c.headerPolicyMu.RLock()
+	needModel := len(c.modelHeaderTimeout) > 0
+	c.headerPolicyMu.RUnlock()
+	var reqModel string
+	if needModel {
+		reqModel = extractModelFromBody(prepared)
+		if reqModel == "" {
+			reqModel = extractModelFromBody(body)
+		}
 	}
 	hdrTimeout := c.HeaderTimeoutFor(realm, reqModel)
 	chatCl := c.chatClientFor(uid)
@@ -1871,13 +1884,17 @@ func (c *Client) ChatStreamContextWithRedact(ctx context.Context, a *auth.Auth, 
 			// 传输层失败 → 清空该账号连接池的空闲连接（连接层加固）：失败连接可能仍
 			// 留在空闲池里，下一个请求会继续捡到它——仅靠 IdleConnTimeout 等过期
 			// 不够，主动清池才断根，且不误伤其他账号的健康连接。
-			roundTripCloseIdle(chatCl.Transport)
+			// Cancellation and the independent header deadline do not imply
+			// that unrelated idle connections in this account are bad.
+			if ctx.Err() == nil && !timedOut {
+				roundTripCloseIdle(chatCl.Transport)
+			}
 			return nil, 0, nil, nil, err
 		}
 		if resp.StatusCode >= 400 {
-			raw, rerr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-			resp.Body.Close()
-			cancel()
+			// An error response can stall after its headers. Bound the whole
+			// diagnostic read, including a peer that only trickles bytes.
+			raw, rerr := readChatError(resp.Body, c.IdleTimeout, cancel)
 			// body 读失败（掐流/截断）→ 传输层错误：半截 raw 不交回调用方进 Classify，
 			// 否则 handler 侧 applyErrorPolicy 会按误判分类罚号。
 			if rerr != nil {
@@ -1904,9 +1921,10 @@ func (c *Client) ChatStreamContextWithRedact(ctx context.Context, a *auth.Auth, 
 			}
 			return nil, resp.StatusCode, raw, nil, ue
 		}
-		// 成功分支：cancel 所有权交给 monitorBody（其 Close 会 cancel）；
-		// IdleTimeout<=0 时 monitorBody 原样返回底流、无人调 cancel——可接受：
-		// 取消传播由 http.Transport 在 body Close / 父 ctx 取消时处理，连接正常清理。
+		// Always release the child request context, even with idle monitoring disabled.
+		if c.IdleTimeout <= 0 {
+			return &cancelBody{ReadCloser: resp.Body, cancel: cancel}, resp.StatusCode, nil, redactScope, nil
+		}
 		return monitorBody(resp.Body, c.IdleTimeout, cancel), resp.StatusCode, nil, redactScope, nil
 	}
 	panic("unreachable: chatPaths is never empty") // for range 空集时编译器仍要求兜底 return；chatPaths 恒非空（构造保证），永不触达

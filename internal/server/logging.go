@@ -182,36 +182,39 @@ func (s *chatStatsReader) parseSSELine(line string) {
 }
 
 func (s *chatStatsReader) parseSSEChunk(raw string) bool {
-	var chunk struct {
-		Error   json.RawMessage `json:"error"`
-		Choices []struct {
-			Delta *struct {
-				ToolCalls []json.RawMessage `json:"tool_calls"`
-			} `json:"delta"`
-			FinishReason *string `json:"finish_reason"`
-		} `json:"choices"`
-		Usage map[string]any `json:"usage"`
-	}
-	if json.Unmarshal([]byte(raw), &chunk) != nil {
+	var obj map[string]any
+	if json.Unmarshal([]byte(raw), &obj) != nil {
 		return false
 	}
-	if len(chunk.Error) > 0 && strings.TrimSpace(string(chunk.Error)) != "null" {
+	s.observeChunk(obj)
+	return true
+}
+
+// Share the decoded SSE frame with the forwarding path. No second parser,
+// 64 KiB reader or line copies in production.
+func (s *chatStatsReader) observeChunk(obj map[string]any) {
+	if !s.seen {
+		s.seen = true
+		s.ttfb = time.Since(s.start)
+	}
+	if obj["error"] != nil {
 		s.errorFrame = true
 	}
-	for _, ch := range chunk.Choices {
-		if ch.Delta != nil && len(ch.Delta.ToolCalls) > 0 {
+	choices, _ := obj["choices"].([]any)
+	for _, v := range choices {
+		ch, _ := v.(map[string]any)
+		d, _ := ch["delta"].(map[string]any)
+		if calls, _ := d["tool_calls"].([]any); len(calls) > 0 {
 			s.sawToolCalls = true
 		}
-		if ch.FinishReason != nil && *ch.FinishReason != "" {
-			s.finishReason = *ch.FinishReason
+		if reason, _ := ch["finish_reason"].(string); reason != "" {
+			s.finishReason = reason
 		}
 	}
-	if chunk.Usage == nil {
-		return true
+	u, _ := obj["usage"].(map[string]any)
+	if u == nil {
+		return
 	}
-	// Use the same alias priority as aggregated replies. Retain only numeric
-	// observations if the upstream splits the usage across multiple frames.
-	u := chunk.Usage
 	if n, ok := usageToken(u["prompt_tokens"]); ok {
 		s.hasPromptTokens, s.promptTokens = true, int(n)
 	}
@@ -232,7 +235,6 @@ func (s *chatStatsReader) parseSSEChunk(raw string) bool {
 	if n, ok := usageToken(u["prompt_cache_miss_tokens"]); ok {
 		s.hasCacheMiss, s.cacheMiss = true, int(n)
 	}
-	return true
 }
 
 // CacheTokens 返回末帧 usage 的缓存命中 / 未命中 token 数。miss 缺失时按
@@ -567,6 +569,8 @@ func (t *requestTrace) event(status int) reqlog.Event {
 // responseObserver 捕获 handler 实际写出的 HTTP 状态，同时保留 Flusher/Unwrap，
 // 避免破坏 SSE 逐帧刷新。
 type responseObserver struct {
+	writeWait   time.Duration
+	writeErr    error
 	problemCode string
 	http.ResponseWriter
 	status int
@@ -583,13 +587,42 @@ func (o *responseObserver) Write(p []byte) (int, error) {
 	if o.status == 0 {
 		o.status = http.StatusOK
 	}
-	return o.ResponseWriter.Write(p)
+	if o.writeErr != nil {
+		return 0, o.writeErr
+	}
+	if o.writeWait > 0 {
+		// Bound each write plus its flush. Clear the deadline during upstream
+		// work so a long-running but healthy reply has no overall time limit.
+		if err := http.NewResponseController(o.ResponseWriter).SetWriteDeadline(time.Now().Add(o.writeWait)); err != nil {
+			o.writeWait = 0
+		}
+	}
+	n, err := o.ResponseWriter.Write(p)
+	if err != nil && o.writeWait > 0 {
+		o.writeErr = err
+		o.clearWriteWait()
+	}
+	return n, err
+}
+
+func (o *responseObserver) clearWriteWait() {
+	if o.writeWait > 0 {
+		_ = http.NewResponseController(o.ResponseWriter).SetWriteDeadline(time.Time{})
+	}
+}
+func (o *responseObserver) FlushError() error {
+	err := http.NewResponseController(o.ResponseWriter).Flush()
+	if o.writeWait > 0 {
+		o.clearWriteWait()
+		if err != nil {
+			o.writeErr = err
+		}
+	}
+	return err
 }
 
 func (o *responseObserver) Flush() {
-	if f, ok := o.ResponseWriter.(http.Flusher); ok {
-		f.Flush()
-	}
+	_ = o.FlushError()
 }
 
 func (o *responseObserver) Unwrap() http.ResponseWriter { return o.ResponseWriter }

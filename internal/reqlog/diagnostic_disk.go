@@ -1,8 +1,11 @@
 package reqlog
 
 import (
+	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"errors"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -94,7 +97,7 @@ func (r *Recorder) restoreDiagnostics() {
 	var snap diagnosticSnapshot
 	_, err := safefile.Read(d.path, func(raw []byte) bool {
 		var decoded diagnosticSnapshot
-		if len(raw) > 16<<20 || json.Unmarshal(raw, &decoded) != nil || decoded.Version != 1 || decoded.Since <= 0 || decoded.Saved < decoded.Since || len(decoded.Rows) > maxSamples {
+		if !decodeHistory(raw, &decoded) || decoded.Since <= 0 || decoded.Saved < decoded.Since || len(decoded.Rows) > maxSamples {
 			return false
 		}
 		for _, v := range decoded.Rows {
@@ -189,7 +192,7 @@ func (r *Recorder) flushDiagnostics(force bool) {
 			Reason: v.reason, Count: v.n, CreditN: v.creditN, CacheN: v.cacheN, Credit: v.credit, Hit: v.hits, Miss: v.misses,
 			Gap: v.hitGap, PricedCredit: v.pricedCredit, PricedTokens: v.pricedTokens})
 	}
-	raw, err := json.Marshal(snap)
+	raw, err := encodeHistory(snap)
 	if err == nil {
 		err = os.MkdirAll(filepath.Dir(d.path), 0700)
 	}
@@ -256,4 +259,59 @@ func (h *history) trimExpired(cutoff time.Time) {
 	h.samples = keep
 	h.next = 0
 	h.index = nil
+}
+
+// Keep small snapshots directly readable. Larger snapshots retain the same
+// validated payload inside a compressed envelope to reduce flash writes.
+const maxHistoryBytes = 16 << 20
+
+type compressedHistory struct {
+	Version int
+	Gzip    []byte
+}
+
+func encodeHistory(s diagnosticSnapshot) ([]byte, error) {
+	plain, err := json.Marshal(s)
+	if err != nil || len(plain) < 32<<10 {
+		return plain, err
+	}
+	var out bytes.Buffer
+	zw, err := gzip.NewWriterLevel(&out, gzip.BestSpeed)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := zw.Write(plain); err != nil {
+		return nil, err
+	}
+	if err := zw.Close(); err != nil {
+		return nil, err
+	}
+	if out.Len()*2 >= len(plain) {
+		return plain, nil
+	}
+	return json.Marshal(compressedHistory{Version: 2, Gzip: out.Bytes()})
+}
+
+func decodeHistory(raw []byte, s *diagnosticSnapshot) bool {
+	if len(raw) > maxHistoryBytes || json.Unmarshal(raw, s) != nil {
+		return false
+	}
+	if s.Version == 1 {
+		return true
+	}
+	var wrapper compressedHistory
+	if s.Version != 2 || json.Unmarshal(raw, &wrapper) != nil {
+		return false
+	}
+	zr, err := gzip.NewReader(bytes.NewReader(wrapper.Gzip))
+	if err != nil {
+		return false
+	}
+	defer zr.Close()
+	decoded, err := io.ReadAll(io.LimitReader(zr, maxHistoryBytes+1))
+	if err != nil || len(decoded) > maxHistoryBytes {
+		return false
+	}
+	*s = diagnosticSnapshot{}
+	return json.Unmarshal(decoded, s) == nil && s.Version == 1
 }

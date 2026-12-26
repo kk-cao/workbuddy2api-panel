@@ -50,32 +50,58 @@ func TestMonitorBodyDisabledWhenIdleZero(t *testing.T) {
 	}
 }
 
-// TestMonitorBodyCloseStopsGoroutine Close 停掉 goroutine，无泄漏（等效监控循环 + 短周期）。
-func TestMonitorBodyCloseStopsGoroutine(t *testing.T) {
-	m := &idleMonitoringBody{
-		rc:       &ctxBoundReader{ctx: context.Background()},
-		lastRead: time.Now(),
-		stopCh:   make(chan struct{}),
-		cancel:   func() {},
-	}
-	stopped := make(chan struct{})
-	go func() {
-		tk := time.NewTicker(idleTick(40 * time.Millisecond))
-		defer tk.Stop()
-		for {
-			select {
-			case <-m.stopCh:
-				close(stopped)
-				return
-			case <-tk.C:
-			}
+func TestMonitorBodyCloseStopsTimer(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	m := monitorBody(&ctxBoundReader{ctx: ctx}, time.Minute, cancel).(*idleMonitoringBody)
+	done := make(chan struct{})
+	go func() { defer close(done); _, _ = m.Read(make([]byte, 1)) }()
+	deadline := time.Now().Add(time.Second)
+	for {
+		m.mu.Lock()
+		armed := m.timer != nil
+		m.mu.Unlock()
+		if armed {
+			break
 		}
-	}()
-	m.Close()
+		if time.Now().After(deadline) {
+			t.Fatal("timer not armed")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
 	select {
-	case <-stopped:
+	case <-done:
 	case <-time.After(time.Second):
-		t.Fatal("goroutine not stopped after Close")
+		t.Fatal("read did not stop")
+	}
+	if m.timer.Stop() {
+		t.Fatal("close left timer running")
+	}
+}
+
+func TestMonitorBodyAllowsDownstreamPause(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	m := monitorBody(nopCloserBody{Reader: periodicReader{period: time.Millisecond}}, 40*time.Millisecond, cancel)
+	defer m.Close()
+	b := make([]byte, 1)
+	if _, err := m.Read(b); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(95 * time.Millisecond)
+	if _, err := m.Read(b); err != nil || ctx.Err() != nil {
+		t.Fatal("downstream work incorrectly expired upstream", err)
+	}
+}
+
+func TestChatErrorBodyDeadline(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	start := time.Now()
+	_, err := readChatError(&ctxBoundReader{ctx: ctx}, 40*time.Millisecond, cancel)
+	if err != context.DeadlineExceeded || time.Since(start) > time.Second {
+		t.Fatal("unbounded error read", err)
 	}
 }
 

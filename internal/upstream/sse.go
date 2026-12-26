@@ -12,6 +12,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/linguo2625469/workbuddy2api-panel/internal/session"
 )
 
 // errEmptyStream 上游返回 200 但没有有效 SSE 数据帧（空流/只有注释/[DONE]）。
@@ -192,6 +194,10 @@ func aggregateReply(r io.Reader, tap *ExtraFieldsTap, toolNames *ToolNameMap, re
 					}
 				}
 				for _, chunk := range chunks {
+					if requireTerminal && chunk["error"] != nil {
+						raw, _ := json.Marshal(map[string]any{"error": chunk["error"]})
+						return nil, FrameError(string(raw))
+					}
 					// 有效事件计数：仅 JSON 解析成功的数据帧计入（解析失败沿用静默 continue）。
 					validEvents++
 					if tap != nil {
@@ -524,6 +530,8 @@ func Stream(w http.ResponseWriter, r io.Reader) error {
 type StreamOption func(*streamOptions)
 
 type streamOptions struct {
+	receipts     session.ToolReceipts
+	onChunk      func(map[string]any)
 	continuation *continuationGuard
 	onErrorFrame func(payload string)
 	report       *StreamReport
@@ -557,6 +565,12 @@ func WithToolNameMap(m *ToolNameMap) StreamOption {
 // 传 nil、或传入未启用的修复器（客户端没声明过 tools）→ 与 Stream 行为逐字节一致。
 func WithMarkupRepair(r *MarkupRepair) StreamOption {
 	return func(o *streamOptions) { o.markup = r }
+}
+
+// WithChunkObserver reads a decoded upstream frame before any transformations.
+// Observers run synchronously and must not retain or mutate the frame.
+func WithChunkObserver(f func(map[string]any)) StreamOption {
+	return func(o *streamOptions) { o.onChunk = f }
 }
 
 // WithErrorFrameObserver 注册"上游以 error 帧报错"的观察者：透传该帧之前先用
@@ -598,7 +612,7 @@ func streamHintImpl(w io.Writer, r io.Reader, hintFn func(string) string, o stre
 	}
 	fl, _ := w.(http.Flusher)
 
-	var tools toolStream
+	tools := toolStream{history: o.receipts}
 	var sawDone, sawFinish bool
 
 	// firstID 透传流的消息级 id 基准：缓存首个非空上游 id，后续帧缺失/空串时复用
@@ -616,13 +630,29 @@ func streamHintImpl(w io.Writer, r io.Reader, hintFn func(string) string, o stre
 	unmask := newRedactStreamState(redact)
 
 	// writeSSE 原样写出一帧并 flush。
-	writeSSE := func(payload string) error {
+	sendSSE := func(payload string) error {
 		if _, werr := io.WriteString(w, "data: "+payload+"\n\n"); werr != nil {
 			return werr
 		}
 		if fl != nil {
 			fl.Flush()
 		}
+		return nil
+	}
+
+	// Hold only the ambiguous tool portion, not ordinary text or new IDs.
+	// Never deliver an unverified partial operation on a read/stream error.
+	var heldTools []string
+	heldBytes := 0
+	writeSSE := func(payload string) error {
+		if !tools.review {
+			return sendSSE(payload)
+		}
+		heldBytes += len(payload)
+		if heldBytes > 512<<10 || len(heldTools) >= 2048 {
+			return ErrToolReviewLimit
+		}
+		heldTools = append(heldTools, payload)
 		return nil
 	}
 
@@ -635,7 +665,7 @@ func streamHintImpl(w io.Writer, r io.Reader, hintFn func(string) string, o stre
 		if hint := frameGatewayHint(hintFn, payload); hint != "" {
 			payload = attachHintToErrorFrame(payload, hint)
 		}
-		return writeSSE(payload)
+		return sendSSE(payload)
 	}
 
 	// writeChunk 把一个 chunk 对象按规范白名单重建后写出并 flush，同时维护三件跨帧
@@ -647,11 +677,15 @@ func streamHintImpl(w io.Writer, r io.Reader, hintFn func(string) string, o stre
 		if extraTap != nil {
 			extraTap.FeedChunk(obj)
 		}
-		stripToolCallNames(obj, &tools)
-		sawFinish = sawFinish || hasAnyFinishReason(obj)
+
 		if toolNames != nil {
 			toolNames.RestoreFrame(obj)
 		}
+		stripToolCallNames(obj, &tools)
+		if !tools.review && o.report != nil && !o.report.ToolOutput && HasToolOutput(obj) {
+			o.report.ToolOutput = true
+		}
+		sawFinish = sawFinish || hasAnyFinishReason(obj)
 		// id 续传：首帧非空真实 id 缓存；后续帧缺 id / 空 id 一律用缓存值，
 		// 有自己 id 的帧保持原样（不同流分裂的帧允许各自 id）。
 		if firstID == "" {
@@ -834,11 +868,14 @@ func streamHintImpl(w io.Writer, r io.Reader, hintFn func(string) string, o stre
 			}
 			return 0, nil
 		}
+		if o.onChunk != nil {
+			o.onChunk(obj)
+		}
 		// 上游错误帧透传（error-passthrough）：带 error 键的帧**原样写出**，不走
 		// normalizeFrame 白名单——白名单会剥掉 error 字段，客户端就看不到上游
 		// code/msg/requestId。error.message 即上游原文（如 6004 限流、审核拦截），
 		// 计入有效帧（避免误判空流补写 "empty upstream stream"）。
-		if _, hasErr := obj["error"]; hasErr {
+		if obj["error"] != nil {
 			if err := flushContinuation(); err != nil {
 				return 0, err
 			}
@@ -948,6 +985,19 @@ readLoop:
 	if repair.Enabled() && synthIdx > 0 && !toolFinishSent {
 		if werr := writeChunk(finishOnlyFrame(map[string]any{}, "tool_calls"), ""); werr != nil {
 			return werr
+		}
+	}
+	if len(heldTools) > 0 && !sawErrorFrame && !orphanFail && (sawDone || sawFinish) && !tools.incomplete() {
+		if tools.repeatsTool() {
+			return ErrToolReplay
+		}
+		if o.report != nil {
+			o.report.ToolOutput = true
+		}
+		for _, payload := range heldTools {
+			if err := sendSSE(payload); err != nil {
+				return err
+			}
 		}
 	}
 	if orphanFail {

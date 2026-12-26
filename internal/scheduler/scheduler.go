@@ -116,6 +116,7 @@ type Scheduler struct {
 	// 供面板「到期提醒」标注数据年龄：卡片展示的是这份快照，必须让年龄可读，
 	// 否则界面 5 秒轮询会让人误以为数据也是 5 秒级新鲜。
 	lastBalanceRefresh atomic.Int64
+	balanceWork        sync.Map // uid -> completion channel, only while a balance query is in flight
 }
 
 // New 构建。
@@ -791,7 +792,12 @@ func poolExpiryBuckets(in []upstream.ExpiryBucket) []pool.ExpiryBucket {
 // 但不做签到、不刷新 token——只让"积分"这个观测量保持新鲜。
 // 供两类入口复用：后台周期任务（StartBalanceRefresh）与面板手动全量刷新。
 func (s *Scheduler) RunBalanceRefreshNow() {
+	s.refreshBalances(context.Background(), false)
+}
+
+func (s *Scheduler) refreshBalances(ctx context.Context, background bool) {
 	var wg sync.WaitGroup
+	var queried atomic.Bool
 	expiringSoon := s.ExpiringSoonWindow()
 	includeDisabled := s.includeDisabledInTasks()
 	var staggerWin time.Duration
@@ -811,8 +817,36 @@ func (s *Scheduler) RunBalanceRefreshNow() {
 		go func(a *auth.Auth, uid string, delay time.Duration) {
 			defer wg.Done()
 			if delay > 0 {
-				time.Sleep(delay)
+				timer := time.NewTimer(delay)
+				defer timer.Stop()
+				select {
+				case <-ctx.Done():
+					return
+				case <-timer.C:
+				}
 			}
+			if ctx.Err() != nil {
+				return
+			}
+			// Background polling must not compete with an active chat or
+			// query an account disabled during the stagger. Manual checks
+			// remain available and concurrent calls join a single request.
+			if background {
+				cur, ok := s.cfg.Pool.Status(uid)
+				if !ok || cur.InFlight > 0 || cur.Disabled && !includeDisabled {
+					return
+				}
+			}
+			done := make(chan struct{})
+			if running, loaded := s.balanceWork.LoadOrStore(uid, done); loaded {
+				select {
+				case <-ctx.Done():
+				case <-running.(chan struct{}):
+				}
+				return
+			}
+			defer func() { s.balanceWork.Delete(uid); close(done) }()
+			queried.Store(true)
 			remain, total, expiring, earliestAt, earliestRemaining, buckets, err := s.cfg.Upstream.UserResourceSnapshot(a, expiringSoon)
 			if err != nil {
 				log.Printf("balance %s: %v", logfmt.Label(uid, a.Nickname), err)
@@ -832,7 +866,9 @@ func (s *Scheduler) RunBalanceRefreshNow() {
 		}(a, st.UID, delay)
 	}
 	wg.Wait()
-	s.lastBalanceRefresh.Store(time.Now().UnixNano())
+	if !background || queried.Load() {
+		s.lastBalanceRefresh.Store(time.Now().UnixNano())
+	}
 }
 
 // StartBalanceRefresh 后台周期性余额刷新（独立 ticker goroutine，ctx 取消即停）。
@@ -848,7 +884,7 @@ func (s *Scheduler) StartBalanceRefresh(ctx context.Context, interval time.Durat
 		// 启动即刷一轮：进程重启（含升级到带按日批次的版本）后旧 state 可能没有
 		// credits_expiry_buckets；不等第一个 ticker，首页快照就能拿到与「检查」
 		// 同口径的完整数据，避免升级后前 5 分钟仍显示旧口径。
-		s.RunBalanceRefreshNow()
+		s.refreshBalances(ctx, true)
 		var logged time.Duration
 		for {
 			cur := time.Duration(s.balanceInterval.Load())
@@ -877,7 +913,7 @@ func (s *Scheduler) StartBalanceRefresh(ctx context.Context, interval time.Durat
 			case <-s.rearmBalance:
 				timer.Stop() // 间隔已变：立刻按新值重算
 			case <-timer.C:
-				s.RunBalanceRefreshNow()
+				s.refreshBalances(ctx, true)
 			}
 		}
 	}()

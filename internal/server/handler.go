@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"net"
 	"net/http"
@@ -125,6 +124,7 @@ const ServiceName = "workbuddy2api"
 
 // Handler 主路由。
 type Handler struct {
+	dispatch      dispatchState
 	cfg           Config
 	mux           *http.ServeMux
 	rescue        rescueMemory
@@ -552,7 +552,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 上游自然返回错误（其响应经既有错误分类链路透出，信息量更大）。#41 的截断
 	// 防御语义保留在读错误路径——移除预拦截后，截断只可能来自客户端自己断流，
 	// 读 body 出错就地 400，不把半截 JSON 喂上游 unmarshal 报 unexpected EOF 冤枉罚号。
-	body, err := io.ReadAll(r.Body)
+	body, err := readChatBody(r.Body, r.ContentLength)
 	if err != nil {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "read body: "+err.Error())
 		return
@@ -613,6 +613,26 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		st.status = http.StatusBadRequest
 		st.outcome = reqlog.OutcomeHTTPError
 		return
+	}
+
+	ticket, refusal := h.dispatch.begin(r.Header, body, time.Now())
+	if refusal != nil {
+		refusal.reply(w, st)
+		return
+	}
+	issuedTool := false
+	defer func() {
+		now := time.Now()
+		ticket.finish(st, issuedTool, now)
+		if st.outcome == reqlog.OutcomeSuccess {
+			h.dispatch.success(st.realm, bareModel, now)
+		}
+	}()
+	if !crossRealm {
+		if refusal := h.dispatch.paused(realm, bareModel, time.Now()); refusal != nil {
+			refusal.reply(w, st)
+			return
+		}
 	}
 
 	tried := map[string]bool{}
@@ -943,6 +963,13 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		if r.Context().Err() != nil {
 			break
 		}
+		if st.attempts+ticket.used >= maxChatAttempts {
+			if lastErr != nil {
+				break
+			}
+			budgetExceeded(retryWindow).reply(w, st)
+			return
+		}
 		// 选号：11133 重试钉死同号优先（绝不换号），其次粘性号，否则普通轮换。
 		var acct *auth.Auth
 		isPinnedAttempt := false
@@ -1032,6 +1059,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// 在这里取一次快照，供下方错误构造区分（issue #102 附带发现 1）。
 			modelBlock = h.cfg.Pool.ModelBlockedForRealm(bareModel, realm)
 			break
+		}
+		if refusal := h.dispatch.paused(acct.Realm(), bareModel, time.Now()); refusal != nil {
+			refusal.reply(w, st)
+			return
 		}
 		st.uid = acct.UID
 		st.realm = acct.Realm()
@@ -1156,7 +1187,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			}
 			streak := h.cfg.Pool.NoteEgressFailure(egressKey(acct), time.Now())
 			fail(acct.UID)
-			if streak >= egressGiveUpStreak {
+			if streak >= egressGiveUpStreak || i+1 >= h.cfg.MaxRotate || ticket.used+st.attempts >= maxChatAttempts {
 				break
 			}
 			if !sleepCtx(r.Context(), egressBackoff(streak, egressBackoffBase)) {
@@ -1173,6 +1204,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			} else {
 				kind = upstream.Classify(status, string(respBody))
 				uerr = &upstream.Error{Kind: kind, Status: status, Msg: string(respBody)}
+			}
+			if kind != upstream.ErrUpstreamBusy {
+				h.dispatch.noteOverload(st.realm, bareModel, uerr)
 			}
 			// 11128 unapproved channel：进入破坏性系统提示词拆分/降级前，先尝试最温和的开场白加逗号，
 			// 尽量保留原 system 槽位与 harness 语义；未命中开场白或逗号后仍被拒再无缝接回既有 3 级抢救。
@@ -1270,7 +1304,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			if kind == upstream.ErrUpstreamBusy {
 				h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel, uerr)
 				// A local wait budget is not permission to retry before the server's deadline.
-				if !queueWaited && uerr != nil && uerr.RetryAfter > 0 && uerr.RetryAfter <= busyWaitMax {
+				if !queueWaited && ticket.used+st.attempts < maxChatAttempts && uerr != nil && uerr.RetryAfter > 0 && uerr.RetryAfter <= busyWaitMax {
 					releaseHeld()
 					d := uerr.RetryAfter
 					log.Printf("queue-wait: model=%s realm=%q upstream 6020 queued (retry_after=%s), waiting %s then retry once",
@@ -1285,6 +1319,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					continue
 				}
 				releaseHeld()
+				h.dispatch.noteOverload(st.realm, bareModel, uerr)
 				writeRetryAfter(w, uerr)
 				msg := string(respBody)
 				if strings.TrimSpace(msg) == "" {
@@ -1410,6 +1445,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			if (kind == upstream.ErrSoftRate || kind == upstream.ErrWafBlock || status == http.StatusServiceUnavailable) && uerr.RetryAfter > 0 {
 				break
 			}
+			if i+1 >= h.cfg.MaxRotate || ticket.used+st.attempts >= maxChatAttempts {
+				break
+			}
 			if !rotateBackoff(i, r.Context()) {
 				break // ctx 取消：终止轮转（分类错误换号退避）
 			}
@@ -1422,9 +1460,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		if peek.Stream {
 			// 流式：透传结束后立即关闭上游 body，避免 defer 在轮转场景下堆积 fd。
 			st.status = http.StatusOK
-			stats := newChatStatsReaderSince(rc, st.start)
+			stats := &chatStatsReader{start: st.start}
 			report := upstream.StreamReport{ExplicitErrors: true}
-			wire := &responseObserver{ResponseWriter: w}
+			wire := &responseObserver{ResponseWriter: w, writeWait: 60 * time.Second}
 			// gateway_hint（SSE）：成功状态 200 已开流，中途 error 帧透传时附加
 			// hint 字段（hintFn 惰性求值——正常流零开销，只有真撞到 error 帧才
 			// 组装请求上下文做判定）。
@@ -1439,16 +1477,31 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			if h.extraFields != nil && sigScope != "" {
 				sigTap = upstream.NewExtraFieldsTap(h.extraFields, sigScope)
 			}
-			sErr := upstream.StreamHint(wire, stats, upstream.FrameHintFunc(func() upstream.HintContext {
+			sErr := upstream.StreamHint(wire, rc, upstream.FrameHintFunc(func() upstream.HintContext {
 				return h.hintContext(bareModel, reqHasImage)
 			}), upstream.WithErrorFrameObserver(func(payload string) { errFrame = payload }),
 				upstream.WithMarkupRepair(repair),
 				upstream.WithStreamReport(&report),
+				upstream.WithChunkObserver(stats.observeChunk),
+				upstream.WithToolReceipts(peek.Completed),
 				upstream.WithContinuationTail(peek.InterruptedTail),
 				upstream.WithExtraFieldsTap(sigTap),
 				upstream.WithToolNameMap(toolNames),
 				upstream.WithRedactScope(redactScope))
+			issuedTool = report.ToolOutput
 			switch {
+			case wire.writeErr != nil:
+				st.status, st.outcome = 499, reqlog.OutcomeInterrupted
+			case errors.Is(sErr, upstream.ErrToolReplay) || errors.Is(sErr, upstream.ErrToolReviewLimit):
+				st.status, st.outcome = 409, reqlog.OutcomeStreamError
+				if wire.status == 0 {
+					w.Header().Set("X-Should-Retry", "false")
+					writeOpenAIError(w, 409, "tool_replay_blocked", sErr.Error())
+				} else {
+					noteProblem(w, "tool_replay_blocked")
+					_, _ = fmt.Fprintf(w, "data: {\"error\":{\"type\":\"invalid_request_error\",\"code\":\"tool_replay_blocked\",\"message\":%q}}\n\ndata: [DONE]\n\n", sErr.Error())
+					wire.Flush()
+				}
 			case upstream.IsEmptyStreamError(sErr):
 				// 上游 200 但空流（0 有效帧）：StreamHint 已写 error 帧 + [DONE]
 				// 兜底（HTTP 头已发出只能 200），但这是上游缺陷不是成功——日志/
@@ -1462,7 +1515,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			case errFrame != "":
 				// 上游以 error 帧报错（6004 限流 / 11140 账号限制 / 内容拦截 / 审核）：按帧内容分类并
 				// 处置账号——**不记成功、不清 11102 负缓存、不绑粘性**。
-				kind := upstream.FrameKind(errFrame)
+				frameErr := upstream.FrameError(errFrame)
+				kind := frameErr.Kind
+				h.dispatch.noteOverload(st.realm, bareModel, frameErr)
 				noteProblem(w, kind.String())
 				if kind == upstream.ErrContentBlocked {
 					h.rescue.forget(rescueKeyOf())
@@ -1470,7 +1525,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					h.channelRescue.forget(rescueKeyOf())
 					chRescueInvalidated = true
 				}
-				h.applyErrorPolicy(acct.UID, kind, errFrame, bareModel, nil)
+				h.applyErrorPolicy(acct.UID, kind, errFrame, bareModel, frameErr)
 				if upstream.IsAccountRestriction(errFrame) {
 					h.noteAccountRestriction(acct.Realm(), acct.UID)
 				}
@@ -1627,6 +1682,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			}
 			var aggErr *upstream.Error
 			if errors.As(err, &aggErr) {
+				h.dispatch.noteOverload(st.realm, bareModel, aggErr)
 				h.applyErrorPolicy(acct.UID, aggErr.Kind, aggErr.Msg, bareModel, aggErr)
 				if upstream.IsAccountRestriction(aggErr.Msg) {
 					h.noteAccountRestriction(acct.Realm(), acct.UID)
@@ -1640,6 +1696,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				h.channelRescue.forget(rescueKeyOf())
 			}
 			recordAttempt(acct.UID, pool.TokenUsageDelta{}, 0, false, attemptStarted, 0)
+			if aggErr != nil {
+				st.status, st.outcome = aggErr.Status, reqlog.OutcomeStreamError
+				writeRetryAfter(w, aggErr)
+				writeOpenAIError(w, st.status, aggErr.Kind.String(), "Upstream returned an error in the response stream.")
+				return
+			}
 			// 上游流解析失败：客户端还没看到任何输出，回 502 并告知原因。
 			writeOpenAIError(w, http.StatusBadGateway, "upstream_parse", err.Error())
 			st.status = http.StatusBadGateway
@@ -1669,6 +1731,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			log.Printf("WARN: [server] non-stream model=%s: saw %d native tool call block(s) but repaired none (tool names known=%d)",
 				bareModel, m, len(declaredTools))
 		}
+		repeatedTool := upstream.RepeatsTool(resp, peek.Completed)
 		upstream.TrimContinuation(resp, peek.InterruptedTail)
 		st.finishReason = responseFinishReason(resp)
 		st.outcome = reqlog.OutcomeSuccess
@@ -1685,10 +1748,19 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				st.cacheHit, st.cacheMiss, st.hasCache = hit, miss, true
 			}
 		}
+		if repeatedTool {
+			st.outcome = reqlog.OutcomeHTTPError
+		}
 		recordAttempt(acct.UID, usageDeltaFromResponse(resp), credit, hasCredit, attemptStarted, 0)
+		if repeatedTool {
+			issuedTool = true
+			dispatchRefusal{409, "tool_replay_blocked", upstream.ErrToolReplay.Error(), 0}.reply(w, st)
+			return
+		}
 		if st.hasCache {
 			cacheMissWarn.noteCacheTokens(bareModel, st.promptTokens, st.cacheHit, st.cacheMiss)
 		}
+		issuedTool = upstream.HasToolOutput(resp)
 		writeJSON(w, http.StatusOK, resp)
 		st.status = http.StatusOK
 		st.toks = completionTokens(resp)
