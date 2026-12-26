@@ -1223,8 +1223,8 @@ func TestAPIKeyAuth(t *testing.T) {
 func TestStatusEndpoint(t *testing.T) {
 	p := testPoolWith(&auth.Auth{UID: "u1", Nickname: "nick", AccessToken: "at", ExpiresAt: 9999999999})
 	p.SetCredits("u1", 42, 0)
-	h := NewHandler(Config{Pool: p, Upstream: upstream.New()})
-	req := httptest.NewRequest("GET", "/status", nil)
+	h := NewHandler(Config{AdminKey: "fixture", Pool: p, Upstream: upstream.New()})
+	req := adminStatusRequest()
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != 200 {
@@ -1266,9 +1266,9 @@ func TestStatusInFlightFull(t *testing.T) {
 	p.Acquire("full")
 	defer p.Release("full")
 
-	h := NewHandler(Config{Pool: p, Upstream: upstream.New()})
+	h := NewHandler(Config{AdminKey: "fixture", Pool: p, Upstream: upstream.New()})
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest("GET", "/status", nil))
+	h.ServeHTTP(rec, adminStatusRequest())
 	if rec.Code != 200 {
 		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
 	}
@@ -1291,9 +1291,9 @@ func TestStatusPortraitFields(t *testing.T) {
 	p.NoteSuccess("u1")
 	p.NoteError("u1") // 记录 last_err + err_total（累计，不冷却）
 	p.Cooldown("u1", pool.CoolSoft, time.Hour, "429 rate limit")
-	h := NewHandler(Config{Pool: p, Upstream: upstream.New()})
+	h := NewHandler(Config{AdminKey: "fixture", Pool: p, Upstream: upstream.New()})
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest("GET", "/status", nil))
+	h.ServeHTTP(rec, adminStatusRequest())
 	if rec.Code != 200 {
 		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
 	}
@@ -1465,7 +1465,7 @@ func TestHealthzServiceIdentityWithoutAuth(t *testing.T) {
 
 func TestStatusRequiresAuth(t *testing.T) {
 	p := testPoolWith(&auth.Auth{UID: "u1", Nickname: "nick", AccessToken: "at", ExpiresAt: 9999999999})
-	h := NewHandler(Config{Pool: p, Upstream: upstream.New(), APIKey: "secret"})
+	h := NewHandler(Config{AdminKey: "fixture", Pool: p, Upstream: upstream.New(), APIKey: "secret"})
 
 	// 无 token → 401
 	rec := httptest.NewRecorder()
@@ -1476,8 +1476,14 @@ func TestStatusRequiresAuth(t *testing.T) {
 
 	// 带 token → 200
 	rec = httptest.NewRecorder()
-	req := httptest.NewRequest("GET", "/status", nil)
+	req := adminStatusRequest()
 	req.Header.Set("Authorization", "Bearer secret")
+	h.ServeHTTP(rec, req)
+	if rec.Code != 401 {
+		t.Fatalf("inference key accessed /status: %d", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	req = adminStatusRequest()
 	h.ServeHTTP(rec, req)
 	if rec.Code != 200 {
 		t.Errorf("with token: code=%d", rec.Code)
@@ -2066,4 +2072,10 @@ func TestModelsHiddenFiltered(t *testing.T) {
 	if ids["cn:deepseek-v3"] {
 		t.Errorf("hidden model leaked into /v1/models: ids=%v", ids)
 	}
+}
+
+func adminStatusRequest() *http.Request {
+	r := httptest.NewRequest("GET", "/status", nil)
+	r.Header.Set("Authorization", "Bearer fixture")
+	return r
 }

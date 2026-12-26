@@ -17,6 +17,8 @@ func (p *Panel) getConfig(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotImplemented, "config api not available")
 		return
 	}
+	p.configMu.Lock()
+	defer p.configMu.Unlock()
 	cfg, err := p.cfg.LoadConfig()
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "load config: "+err.Error())
@@ -41,6 +43,8 @@ func (p *Panel) saveConfig(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "read body: "+err.Error())
 		return
 	}
+	p.configMu.Lock()
+	defer p.configMu.Unlock()
 	restartRequired, err := p.cfg.SaveConfig(raw)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())

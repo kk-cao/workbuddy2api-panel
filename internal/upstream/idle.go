@@ -3,10 +3,14 @@ package upstream
 
 import (
 	"context"
+	"errors"
 	"io"
 	"sync"
 	"time"
 )
+
+// ErrStreamIdle marks a timeout inside the upstream stream, independent of client cancellation.
+var ErrStreamIdle = errors.New("upstream stream idle timeout")
 
 // idleMonitoringBody 包在聊天 SSE body 外层：
 // 每次读到底层数据（n>0）就刷新 lastRead；后台 goroutine 周期检查，
@@ -15,6 +19,7 @@ type idleMonitoringBody struct {
 	rc       io.ReadCloser
 	mu       sync.Mutex
 	lastRead time.Time
+	timedOut bool
 	stopOnce sync.Once
 	stopCh   chan struct{}
 	cancel   context.CancelFunc
@@ -22,10 +27,13 @@ type idleMonitoringBody struct {
 
 func (b *idleMonitoringBody) Read(p []byte) (int, error) {
 	n, err := b.rc.Read(p)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.timedOut {
+		return n, ErrStreamIdle
+	}
 	if n > 0 {
-		b.mu.Lock()
 		b.lastRead = time.Now()
-		b.mu.Unlock()
 	}
 	return n, err
 }
@@ -37,10 +45,11 @@ func (b *idleMonitoringBody) Close() error {
 	return b.rc.Close()
 }
 
-func (b *idleMonitoringBody) idleFor() time.Duration {
+func (b *idleMonitoringBody) expire(idle time.Duration) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return time.Since(b.lastRead)
+	b.timedOut = time.Since(b.lastRead) > idle
+	return b.timedOut
 }
 
 // monitorBody 若 idle<=0 直接返回原底流（禁用空闲监控）；
@@ -64,7 +73,7 @@ func monitorBody(rc io.ReadCloser, idle time.Duration, cancel context.CancelFunc
 			case <-b.stopCh:
 				return
 			case <-t.C:
-				if b.idleFor() > idle {
+				if b.expire(idle) {
 					cancel()
 					return
 				}

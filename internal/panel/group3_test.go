@@ -58,7 +58,8 @@ func TestPackagesSkipsDisabledKeepsPaused(t *testing.T) {
 	pl.Disable("u-dis", "manual")
 
 	p := New(Config{
-		Pool: pl,
+		AdminKey: "fixture",
+		Pool:     pl,
 		Upstream: &upstream.Client{
 			HTTP:          srv.Client(),
 			BillingBaseCN: srv.URL,
@@ -66,7 +67,9 @@ func TestPackagesSkipsDisabledKeepsPaused(t *testing.T) {
 		},
 	})
 	rec := httptest.NewRecorder()
-	p.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/panel/api/packages", nil))
+	req := httptest.NewRequest(http.MethodGet, "/panel/api/packages", nil)
+	req.Header.Set("Authorization", "Bearer fixture")
+	p.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("packages status=%d body=%s", rec.Code, rec.Body.String())
 	}

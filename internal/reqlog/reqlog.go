@@ -62,6 +62,9 @@ type Config struct {
 // 归档里不会出现来源字段）——来源信息比 token 计数敏感，运营可自行决定是否落盘。
 // 仍然不写提示词、响应正文、Authorization 或其它凭证。
 type Event struct {
+	Problem          string    `json:"problem,omitempty"`
+	CacheReason      string    `json:"cache_reason,omitempty"`
+	CacheGapSec      int64     `json:"cache_gap_sec,omitempty"`
 	Time             time.Time `json:"time"`
 	RequestID        string    `json:"request_id"`
 	Path             string    `json:"path"`
@@ -81,10 +84,10 @@ type Event struct {
 	HasCredit        bool      `json:"credit_known"`
 	// CacheHitTokens / CacheMissTokens 上游前缀缓存命中/未命中 token（issue #92）。
 	// 上游未回该维度时两者皆零值省略；hit=0 + miss>0 即整段未命中。
-	CacheHitTokens  int64 `json:"cache_hit_tokens,omitempty"`
-	CacheMissTokens int64 `json:"cache_miss_tokens,omitempty"`
-	ClientIP         string    `json:"client_ip,omitempty"`
-	UserAgent        string    `json:"user_agent,omitempty"`
+	CacheHitTokens  int64  `json:"cache_hit_tokens,omitempty"`
+	CacheMissTokens int64  `json:"cache_miss_tokens,omitempty"`
+	ClientIP        string `json:"client_ip,omitempty"`
+	UserAgent       string `json:"user_agent,omitempty"`
 }
 
 // Filter 用于从归档中筛选最近记录。字符串字段一律「包含」匹配（大小写不敏感），
@@ -126,6 +129,7 @@ type Snapshot struct {
 
 // Recorder 并发安全的有界请求指标与归档记录器。
 type Recorder struct {
+	history     history
 	mu          sync.Mutex
 	started     time.Time
 	inFlight    int64
@@ -161,7 +165,11 @@ func (r *Recorder) Begin() {
 }
 
 // Record 记录一个请求完成事件并写入归档队列。
-func (r *Recorder) Record(e Event) {
+func (r *Recorder) Record(e Event) { r.RecordWithContext(e, "", "", 0) }
+
+// RecordWithContext only uses the session/uid for in-memory correlation. Neither
+// raw value is added to the request metadata or written to the archive.
+func (r *Recorder) RecordWithContext(e Event, session, uid string, ttl time.Duration) {
 	if r == nil {
 		return
 	}
@@ -180,6 +188,7 @@ func (r *Recorder) Record(e Event) {
 		r.inFlight--
 	}
 	r.completed++
+	r.history.observe(&e, time.Now(), session, uid, ttl)
 	if e.OK {
 		r.succeeded++
 	}

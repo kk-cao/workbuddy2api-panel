@@ -628,6 +628,59 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
     color: var(--ink-2); font-size: 12.5px; }
   .rm-row input { flex: 1; }
 
+
+/* Diagnostics follows the panel theme and keeps all four windows keyboard-accessible. */
+.diag .note,.diag-help { color:var(--ink-2); font-size:12px; line-height:1.65; }
+.diag header,.diag-line,.diag-controls { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+.diag-controls { gap:3px; padding:3px; background:var(--surface-2); border-radius:9px; }
+.diag-controls button { border:0; padding:6px 11px; min-height:28px; font-size:12px; color:var(--ink-2); background:none; box-shadow:none; }
+.diag-controls button[aria-pressed="true"] { background:var(--accent); color:var(--accent-ink); }
+.diag-controls button:focus-visible,.diag-help summary:focus-visible {outline:2px solid var(--accent);outline-offset:2px}
+.diag-kpis { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:12px; margin:15px 0 12px; }
+.diag-kpis span { color:var(--ink-2); font-size:12px; display:block; }
+.diag-kpis strong { display:block; font-size:23px; line-height:1.45; font-weight:620; color:var(--ink); font-variant-numeric:tabular-nums; }
+.diag-kpis .attention {color:var(--warn)}
+.diag-plot { display:flex; gap:4px; height:74px; align-items:stretch; background:linear-gradient(to top, var(--line) 1px, transparent 1px) 0 0 / 100% 50%; }
+.diag-col { flex:1; display:flex; flex-direction:column; justify-content:flex-end; min-width:0; border-radius:3px 3px 0 0; overflow:hidden; }
+.diag-col b {background:var(--accent);opacity:.83}
+.diag-col i {background:var(--warn)}
+.diag-col.off {background:repeating-linear-gradient(135deg, transparent 0 4px, var(--line) 4px 6px)}
+.diag-axis,.diag-line {display:flex;justify-content:space-between;align-items:center;gap:8px;margin:6px 0 10px}
+.diag-axis {font-size:11px;color:var(--ink-2)}
+.diag-legend {display:flex;align-items:center;gap:6px}
+.diag-legend i {width:8px;height:8px;display:inline-block;background:var(--accent);border-radius:2px}
+.diag-legend i:last-of-type {background:var(--warn);margin-left:7px}
+.diag-split {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:24px;margin:18px 0;padding:15px 0;border-block:1px solid var(--line-soft)}
+.diag h4 {font-size:13px;font-weight:600;margin:0 0 8px}
+.diag-meter {display:grid;grid-template-columns:minmax(90px,auto) minmax(30px,1fr) 38px;align-items:center;gap:9px;color:var(--ink-2);font-size:12px;line-height:25px}
+.diag-meter i {height:5px;background:var(--surface-2);border-radius:3px;overflow:hidden}
+.diag-meter b {display:block;height:100%;background:var(--cache-line);border-radius:3px}
+.diag-meter em {text-align:right;font-style:normal;color:var(--ink);font-variant-numeric:tabular-nums}
+.diag-scroll {overflow:auto;max-height:285px}
+.diag-scroll table {min-width:560px;width:100%}
+.diag-scroll td,.diag-scroll th {padding:9px 11px;font-size:12px;text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums}
+.diag-scroll :is(th,td):first-child {text-align:left;max-width:280px;overflow:hidden;text-overflow:ellipsis}
+.diag-help {margin-top:10px}
+.diag-help summary {cursor:pointer}
+.diag-help p {margin:4px 0}
+@media(max-width:680px){
+ .diag .pad {padding:12px}
+ .diag-kpis {grid-template-columns:repeat(2,minmax(0,1fr))}
+ .diag-split {grid-template-columns:1fr;gap:12px}
+ .diag-controls button {padding:6px 8px}
+ .diag-plot{gap:2px}
+ .diag-axis {font-size:10px}
+ .diag-legend {gap:3px}
+ .diag #diagPeriod {white-space:normal;line-height:1.7}
+ .diag-period-range {display:block}
+ .diag-scroll {max-height:345px}
+ .diag-scroll table,.diag-scroll tbody {display:block;width:100%;min-width:0}
+ .diag-scroll thead {position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
+ .diag-scroll tr {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));padding:10px 0;row-gap:6px;border-top:1px solid var(--line)}
+ .diag-scroll td {display:block;text-align:left;padding:0 0 2px;border:0;overflow:hidden;text-overflow:ellipsis;min-width:0}
+ .diag-scroll tr td:first-child {grid-column:1/-1;font-weight:600;max-width:none}
+ .diag-scroll td[data-col]::before {display:block;content:attr(data-col);font-size:11px;line-height:1.7;color:var(--ink-2)}
+}
 </style>
 <!-- 移动端适配：独立文件，必须在主 <style> 之后（@media 覆盖依赖层叠顺序） -->
 <link rel="stylesheet" href="mobile.css">
@@ -811,11 +864,10 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
     <section class="view" id="view-models" hidden>
       <div class="box">
         <header>
-          <h3>模型能力 <span class="hint">max_tokens bug已修复目前可以正常透传最大输出,但是官方返回的最大输出仅为参考，不保证完全正确
-          </span></h3>
+          <h3>模型能力</h3>
           <span class="grow"></span>
-          <span class="note" id="mdNote">实时查询上游</span>
-          <button class="xs" id="btnModels">重新获取</button>
+          <span class="note" id="mdNote">读取国内模型目录</span>
+          <button class="xs" id="btnModels">刷新目录</button>
         </header>
         <div class="fbar" id="mdFilter">
           <input id="mdQ" type="search" placeholder="搜索模型 ID / 名称 / 描述 / 厂商" aria-label="搜索模型">
@@ -989,10 +1041,9 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
               <label class="fld"><span class="lb">监听地址</span>
                 <input name="listen" placeholder=":7863">
                 <span class="hint">改动需重启进程</span></label>
-              <label class="fld"><span class="lb">API 密钥</span>
-                <div class="inline"><input name="api_key" id="cfgKey" type="password" placeholder="留空 = 不鉴权">
-                <button type="button" class="xs" id="btnEye">显示</button></div>
-                <span class="hint">立即生效（含面板自身）</span></label>
+              <div class="fld"><span class="lb">管理权限</span>
+                <div class="inline"><button type="button" class="xs" id="btnLockAdmin">退出管理</button></div>
+                <span class="hint">推理密钥保持不变。管理密钥仅在本页内存中使用。</span></div>
             </div>
             <label class="fld"><span class="lb">单账号明细默认展示条数</span>
               <input name="package_detail_limit" type="number" min="1" placeholder="5">
@@ -1271,6 +1322,39 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
 
     <!-- 日志 -->
     <section class="view" id="view-logs" hidden>
+      <div class="box diag" id="diagBox">
+        <header>
+          <h3>请求诊断</h3>
+          <span class="grow"></span>
+          <div class="diag-controls" role="group" aria-label="诊断时间范围">
+            <button data-window="1h" aria-pressed="false">1 小时</button>
+            <button data-window="6h" aria-pressed="false">6 小时</button>
+            <button data-window="24h" aria-pressed="true">24 小时</button>
+            <button data-window="7d" aria-pressed="false">7 天</button>
+          </div>
+        </header>
+        <div class="pad">
+          <div id="diagPeriod" class="note" role="status">正在读取本次运行的统计…</div>
+          <div id="diagOverview"></div>
+          <div class="diag-split">
+            <div><h4>未完成请求</h4><div id="diagProblems"></div></div>
+            <div><h4>长上下文未命中</h4><div id="diagMisses"></div></div>
+          </div>
+          <div class="diag-line">
+            <div class="diag-controls" role="group" aria-label="诊断分组">
+              <button data-group="models" aria-pressed="true">按模型</button>
+              <button data-group="accounts" aria-pressed="false">按账号</button>
+            </div>
+            <span class="note">按未完成次数排序</span>
+          </div>
+          <div class="diag-scroll" id="diagGroups"></div>
+          <details class="diag-help">
+            <summary>怎么看这些数据</summary>
+            <p>仅统计本次运行的国内请求，最多保留最近 16,384 条内存样本。斜纹区表示当时没有采集数据。未完成包括主动取消、传输中断和错误。</p>
+            <p>上游明确报告完全未命中且未命中量达到 1,000 个输入 token 时记录一次。按同模型、同会话上次观测到的账号与间隔分组。最长命中间隔来自同一账号的实际样本，不代表官方缓存期限。这里的线索不等于额外扣费。</p>
+          </details>
+        </div>
+      </div>
       <div class="box">
         <header>
           <h3>请求记录 <span class="hint">调用来源：IP 取 X-Forwarded-For 首段，无代理头时回落 TCP 对端</span></h3>
@@ -1452,11 +1536,11 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
 <div class="veil" id="keyVeil" data-lock="1">
   <div class="dlg" style="width:420px">
     <header>
-      <h3>需要访问密钥</h3>
-      <div class="hint">该网关已启用 api_key 鉴权，请输入 config.json 中的密钥。</div>
+      <h3>输入管理密钥</h3>
+      <div class="hint">仅管理员可访问面板。请使用独立管理密钥，推理密钥仅供客户端调用。</div>
     </header>
     <div class="body">
-      <form style="display:contents" onsubmit="return false"><input type="password" id="keyInput" placeholder="api_key" autocomplete="off"></form>
+      <form style="display:contents" onsubmit="return false"><input type="password" id="keyInput" placeholder="管理密钥" autocomplete="off" data-lpignore="true" data-1p-ignore></form>
       <div class="state err" id="keyErr" hidden style="margin-top:10px">密钥不正确，请重试。</div>
     </div>
     <footer>

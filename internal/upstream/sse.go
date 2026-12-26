@@ -18,6 +18,7 @@ import (
 // 用哨兵错误替代裸 fmt.Errorf：StreamHint 的调用方（handler 流式路径）需要区分
 // 「上游空流」与「客户端断连写失败」——空流是上游缺陷，应记 502 观测；写失败是
 // 客户端已走，日志口径不同。Aggregate 与 StreamHint 共用同一哨兵（errors.Is 判定）。
+var ErrStreamRead = errors.New("upstream stream read failed")
 var errEmptyStream = errors.New("upstream stream contained no valid data events")
 
 // errOrphanMarkupStream 上游流仅产出孤立 DSML 闭标签（无可见正文、无工具调用）。
@@ -45,6 +46,15 @@ func AggregateWithOptions(r io.Reader, tap *ExtraFieldsTap, toolNames *ToolNameM
 
 // AggregateWithRedact 同 AggregateWithOptions，并使用请求级 RedactScope 还原脱敏占位符。
 func AggregateWithRedact(r io.Reader, tap *ExtraFieldsTap, toolNames *ToolNameMap, redact *RedactScope) (map[string]any, error) {
+	return aggregateReply(r, tap, toolNames, redact, false)
+}
+
+// AggregateCN rejects an early EOF before either a finish reason or [DONE].
+func AggregateCN(r io.Reader, tap *ExtraFieldsTap, toolNames *ToolNameMap, redact *RedactScope) (map[string]any, error) {
+	return aggregateReply(r, tap, toolNames, redact, true)
+}
+
+func aggregateReply(r io.Reader, tap *ExtraFieldsTap, toolNames *ToolNameMap, redact *RedactScope, requireTerminal bool) (map[string]any, error) {
 	br := bufio.NewReaderSize(r, 64*1024)
 	var (
 		id, model     string
@@ -52,7 +62,7 @@ func AggregateWithRedact(r io.Reader, tap *ExtraFieldsTap, toolNames *ToolNameMa
 		content       strings.Builder
 		reasoning     strings.Builder
 		role          = "assistant"
-		finishReason  = "stop"
+		finishReason  string
 		usage         map[string]any
 		gotAnyContent bool
 		validEvents   int
@@ -242,6 +252,12 @@ func AggregateWithRedact(r io.Reader, tap *ExtraFieldsTap, toolNames *ToolNameMa
 		// 上游返回 200 但没有任何有效数据事件（空流/只有 [DONE]/只有注释行）：
 		// 不再合成空 content 的假成功响应，直接报错，由 handler 映射为 502 upstream_parse。
 		return nil, errEmptyStream
+	}
+	if strings.TrimSpace(finishReason) == "" {
+		if requireTerminal && !sawDone {
+			return nil, ErrStreamRead
+		}
+		finishReason = "stop"
 	}
 	if id == "" {
 		id = fmt.Sprintf("chatcmpl-%d", time.Now().UnixNano())
@@ -861,6 +877,9 @@ readLoop:
 			if err == io.EOF {
 				break
 			}
+			if o.report != nil && o.report.ExplicitErrors {
+				return fmt.Errorf("%w: %w", ErrStreamRead, err)
+			}
 			return err
 		}
 	}
@@ -921,6 +940,15 @@ readLoop:
 	if validFrames == 0 {
 		_ = writeRaw(`{"error":{"message":"empty upstream stream","type":"upstream_error","code":"upstream_parse"}}`)
 	}
+	if validFrames > 0 && o.report != nil {
+		o.report.IncompleteTools = tools.incomplete()
+		o.report.MissingTerminal = !sawDone && !sawFinish && !sawErrorFrame
+		if o.report.ExplicitErrors && !sawErrorFrame && (o.report.MissingTerminal || o.report.IncompleteTools) {
+			if err := writeRaw(`{"error":{"type":"upstream_error","code":"upstream_stream_interrupted","message":"The upstream reply was incomplete. Check tool results before retrying."}}`); err != nil {
+				return err
+			}
+		}
+	}
 	// 保证恰好写一个 [DONE]（上游漏发时兜底补上）。
 	if _, err := io.WriteString(w, "data: [DONE]\n\n"); err != nil {
 		return err
@@ -930,10 +958,6 @@ readLoop:
 	}
 	if validFrames == 0 {
 		return errEmptyStream
-	}
-	if o.report != nil {
-		o.report.IncompleteTools = tools.incomplete()
-		o.report.MissingTerminal = !sawDone && !sawFinish && !sawErrorFrame
 	}
 	return nil
 }

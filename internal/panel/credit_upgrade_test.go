@@ -229,7 +229,7 @@ func upgNewEnv(t *testing.T, seeds ...upgSeed) *upgEnv {
 	e.up.SetCreditObserver(e.ledger.Observe)
 	e.panel = New(Config{
 		Version:       "test",
-		APIKey:        "test-key",
+		AdminKey:      "test-key",
 		Pool:          e.pool,
 		Upstream:      e.up,
 		CreditHistory: e.ledger,
@@ -615,7 +615,7 @@ func TestUpgRestartContinuesBaseline(t *testing.T) {
 
 	up2 := &upstream.Client{HTTP: e.fake.srv.Client(), ChatBaseCN: e.fake.srv.URL, BillingBaseCN: e.fake.srv.URL}
 	up2.SetCreditObserver(l2.Observe)
-	pn2 := New(Config{Version: "test", APIKey: "test-key", Pool: p2, Upstream: up2, CreditHistory: l2, AuthDir: e.authDir})
+	pn2 := New(Config{Version: "test", AdminKey: "test-key", Pool: p2, Upstream: up2, CreditHistory: l2, AuthDir: e.authDir})
 
 	// 同值不记
 	e.fake.setPersonal("u1", 150)
@@ -974,6 +974,7 @@ func TestUpgBinaryUpgradeSmoke(t *testing.T) {
 	// --- 新二进制：同目录升级、换端口 ---
 	newPort := upgFreePort(t)
 	upgWriteConfig(t, cfgPath, newPort, fake.srv.URL, authDir, stateFile)
+	t.Setenv("WB2A_ADMIN_KEY", "fixture-only-admin-credential")
 	newProc := upgStart(t, newExe, deploy, cfgPath)
 	newBase := fmt.Sprintf("http://127.0.0.1:%d", newPort)
 	upgWaitHTTP(t, "GET", newBase+"/panel/", "", 200, 30*time.Second)
@@ -984,13 +985,13 @@ func TestUpgBinaryUpgradeSmoke(t *testing.T) {
 	}
 
 	// 升级前不存在的接口，升级后可用
-	code, body := upgWaitHTTP(t, "GET", newBase+"/panel/api/credit_history", "smoke-key", 200, 20*time.Second)
+	code, body := upgWaitHTTP(t, "GET", newBase+"/panel/api/credit_history", "fixture-only-admin-credential", 200, 20*time.Second)
 	if !strings.Contains(body, `"entries"`) {
 		t.Fatalf("credit_history 响应形状不符: %d %s", code, body)
 	}
 
 	// 触发一次真实余额查询 → 建基线并落 credit-history.json
-	if code, body := upgWaitHTTP(t, "POST", newBase+"/panel/api/accounts/"+uid+"/balance", "smoke-key", 200, 20*time.Second); code != 200 {
+	if code, body := upgWaitHTTP(t, "POST", newBase+"/panel/api/accounts/"+uid+"/balance", "fixture-only-admin-credential", 200, 20*time.Second); code != 200 {
 		t.Fatalf("新版 balance -> %d %s\n新版日志:\n%s", code, body, newProc.log.String())
 	}
 	histPath := filepath.Join(dataDir, "credit-history.json")

@@ -9,7 +9,7 @@ import (
 
 func newTestPanel() *Panel {
 	// 启用鉴权：未带 key 的请求一律 401，不进入依赖 Pool/Upstream 的 handler。
-	return New(Config{Version: "test", APIKey: "test-key"})
+	return New(Config{Version: "test", AdminKey: "test-key"})
 }
 
 // 面板安全响应头必须覆盖：页面、静态脚本、鉴权失败响应。

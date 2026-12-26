@@ -1,6 +1,8 @@
 'use strict';
 /* ── 状态 ─────────────────────────────────────────────────────────── */
-const LS_KEY = 'wb2api.key', LS_THEME = 'wb2api.theme';
+const LS_THEME = 'wb2api.theme';
+let adminKey = '';
+// A key saved by the legacy panel is an inference credential, never a management login.
 /* 账号备注与「积分到期提醒」折叠的本机键（同上：模块级声明放顶部，避开 TDZ）。 */
 const LS_REMARKS = 'wb2api.remarks.v1', LS_EXP_FOLD = 'wb2api.expfold.v1';
 const LS_TOKEN_UNIT = 'wb2api.tokenUnit';
@@ -20,6 +22,7 @@ let mdAll = [], mdProbes = {}, mdProbeOf = () => undefined;
 let mdLocks = [], mdRecent = [];
 let reqFilter = { q: '', outcome: '' };
 let reqEntries = [];
+let diagWindow = '24h', diagGroup = 'models', diagData = null, diagSeq = 0, mdSeq = 0;
 let usDim = 'account', usCreditDim = 'account', usSort = 'total';
 let usageData = null;
 let reqRangeState = null; // 请求记录的时间范围（用量页的见 trangeState）
@@ -50,11 +53,11 @@ applyTheme();
 /* ── 请求 ─────────────────────────────────────────────────────────── */
 async function api(path, opts = {}) {
   const h = Object.assign({}, opts.headers || {});
-  const k = localStorage.getItem(LS_KEY);
+  const k = adminKey;
   if (k) h['Authorization'] = 'Bearer ' + k;
   if (opts.body) h['Content-Type'] = 'application/json';
   const r = await fetch('/panel/api/' + path, Object.assign({}, opts, { headers: h }));
-  if (r.status === 401) { openKey(); throw new Error('密钥无效或未填写'); }
+  if (r.status === 401) { if (k === adminKey) { adminKey = ''; clearInterval(refTimer); openKey(); } throw new Error('管理密钥无效或未填写'); }
   const d = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(d.error || ('HTTP ' + r.status));
   return d;
@@ -391,13 +394,15 @@ function openKey() { $('keyVeil').classList.add('on'); setTimeout(() => $('keyIn
 $('btnKey').onclick = async () => {
   const v = $('keyInput').value.trim();
   if (!v) return;
-  localStorage.setItem(LS_KEY, v);
+  adminKey = v;
+  $('keyInput').value = '';
   try {
     await api('overview');
     $('keyErr').hidden = true;
     $('keyVeil').classList.remove('on');
     start();
-  } catch (e) { $('keyErr').hidden = false; }
+    go(view);
+  } catch (e) { adminKey = ''; $('keyErr').hidden = false; }
 };
 $('keyInput').addEventListener('keydown', e => { if (e.key === 'Enter') $('btnKey').click(); });
 
@@ -416,7 +421,8 @@ function go(v) {
   document.querySelectorAll('.view').forEach(s => s.hidden = s.id !== 'view-' + v);
   document.querySelectorAll('.nav a').forEach(a => a.classList.toggle('on', a.dataset.view === v));
   $('ttl').textContent = TITLES[v];
-  if (v === 'models' && !$('mdBody').children.length) loadModels();
+  if (!adminKey) return;
+  if (v === 'models') loadModels();
   if (v === 'config') loadConfig();
   if (v === 'logs') loadLogs();
   if (v === 'usage') loadUsage();
@@ -858,35 +864,45 @@ function rateCell(m) {
   return m.credits ? esc(m.credits) : '—';
 }
 
-async function loadModels() {
+async function loadModels(force = false) {
+  const seq = ++mdSeq;
   const tb = $('mdBody');
   tb.innerHTML = '<tr><td colspan="7"><div class="empty">正在向上游查询…</div></td></tr>';
   try {
     // 探测、模型锁与最近请求都是本地可选增强：任一失败不影响模型目录本身。
     // 可用性标签不额外发推理请求，只用模型锁和最近真实请求结果合成。
     const [d, pr, st, rm] = await Promise.all([
-      api('models'),
+      api(force === true ? 'models?refresh=1' : 'models'),
       api('model_probes').catch(() => ({})),
-      api('status').catch(() => ({})),
+      api('overview').catch(() => ({})),
       api('request_metrics').catch(() => ({})),
     ]);
+    if (seq !== mdSeq) return;
     mdAll = d.models || [];
+    const meta = d.cn_catalog || {};
+    const state = meta.expired ? '目录已过期' : ({ fallback: '上游暂不可用', busy: '账号忙碌', unavailable: '暂无可用账号', cache: '已缓存', upstream: '刚刚更新' })[meta.source] || '';
+    const last = meta.updated_at ? new Date(meta.updated_at).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false }) : '';
+    $('mdNote').textContent = [state, meta.stale && !meta.expired ? '沿用旧快照' : '', last ? '上次成功 ' + last : '尚无快照',
+      meta.retry_at ? '下次尝试 ' + new Date(meta.retry_at).toLocaleTimeString('zh-CN', {timeZone:'Asia/Shanghai', hour12:false}) : ''].filter(Boolean).join(' · ');
+    $('mdNote').classList.toggle('warn', !!(meta.stale || meta.retry_at));
     mdProbes = pr.probes || {};
     mdLocks = Array.isArray(st.model_locks) ? st.model_locks : [];
     mdRecent = Array.isArray(rm.recent) ? rm.recent : [];
     if (!mdAll.length) {
       tb.innerHTML = '<tr><td colspan="7"><div class="empty">上游未返回模型</div></td></tr>';
       $('mdCount').textContent = '';
-      $('mdNote').textContent = '上游未返回模型';
+
       return;
     }
     // 探测键带域前缀（cn:glm-5.2），模型表显示裸名，按「精确命中或 :后缀」关联。
     const probeKeys = Object.keys(mdProbes);
     mdProbeOf = id => mdProbes[id] || mdProbes[probeKeys.find(k => k.endsWith(':' + id))];
     const hit = mdAll.filter(m => mdProbeOf(m.id)).length;
-    $('mdNote').textContent = mdAll.length + ' 个模型 · 已刷新降级缓存' + (hit ? ' · ' + hit + ' 个有实测上限' : '');
+    if (hit) $('mdNote').textContent += ' · ' + hit + ' 个有实测上限';
     renderModels();
   } catch (e) {
+    if (seq !== mdSeq) return;
+    $('mdNote').textContent = '目录读取失败';
     mdAll = [];
     tb.innerHTML = '<tr><td colspan="7"><div class="empty">' + esc(e.message) + '</div></td></tr>';
     $('mdCount').textContent = '';
@@ -1071,7 +1087,7 @@ for (const [id, key] of [['mdRealm', 'realm'], ['mdCap', 'cap'], ['mdEffort', 'e
   el.onchange = () => { mdFilter[key] = el.value; renderModels(); };
 }
 $('mdReset').onclick = resetModelFilter;
-$('btnModels').onclick = loadModels;
+$('btnModels').onclick = () => loadModels(true);
 
 /* ── 日志（频道：全部/任务/对话/系统） ─────────────────────────────── */
 let logCh = 'all';
@@ -1082,7 +1098,88 @@ $('logChips').addEventListener('click', ev => {
   document.querySelectorAll('#logChips .chip').forEach(c => c.classList.toggle('on', c === b));
   loadLogs();
 });
+const problemLabels = {account:'账号与额度', model:'模型不可用', request:'请求格式或内容', upstream:'上游服务', gateway:'网关与权限', cancelled:'客户端取消', interrupted:'回复不完整'};
+const missLabels = {account_changed:'会话换账号', long_gap:'超出会话保持时间', same_account:'同账号未复用', no_history:'缺少上次样本', no_session:'缺少会话标识'};
+
+function diagTime(ms) {
+  return new Date(ms).toLocaleString('zh-CN', { timeZone:'Asia/Shanghai', month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit', hour12:false });
+}
+function diagMeters(counts, labels, empty) {
+  const items = Object.entries(counts || {}).filter(x => x[1] > 0).sort((a,b) => b[1]-a[1]);
+  const total = items.reduce((sum,pair) => sum + Number(pair[1]), 0);
+  if (!total) return '<span class="note">' + esc(empty) + '</span>';
+  return items.map(([key,n]) => '<div class="diag-meter"><span>' + esc(labels[key] || '其他') +
+    '</span><i><b style="width:' + (100 * n / total).toFixed(2) + '%"></b></i><em>' + fmtTok(n) + '</em></div>').join('');
+}
+function diagRate(group) {
+  const sum = Number(group.hit_tokens) + Number(group.miss_tokens);
+  return sum > 0 ? (100 * group.hit_tokens / sum).toFixed(1) + '%' : '—';
+}
+function diagGap(sec) {
+  if (!sec) return '—';
+  return sec < 60 ? sec + ' 秒' : sec < 3600 ? Math.floor(sec/60) + ' 分钟' : (sec/3600).toFixed(1) + ' 小时';
+}
+function renderDiagGroups() {
+  const list = (diagData && diagData[diagGroup]) || [];
+  const dest = $('diagGroups');
+  if (!list.length) { dest.innerHTML = '<span class="note">这段时间没有请求记录</span>'; return; }
+  const title = diagGroup === 'models' ? '模型' : '账号';
+  dest.innerHTML = '<table><thead><tr><th>' + title + '</th><th>请求</th><th>未完成</th><th>命中率</th><th>长输入未命中</th><th>最长命中间隔</th></tr></thead><tbody>' +
+    list.map(g => '<tr><td title="' + esc(g.label) + '">' + esc(g.label) + '</td><td data-col="请求">' + fmtTok(g.requests) +
+      '</td><td data-col="未完成">' + fmtTok(g.failures) + '</td><td data-col="命中率">' + diagRate(g) + '</td><td data-col="长输入未命中">' + fmtTok(g.miss_events) +
+      '</td><td data-col="最长命中间隔">' + diagGap(g.longest_hit_gap_sec) + '</td></tr>').join('') + '</tbody></table>';
+}
+function renderDiagnostics(d) {
+  const from = Date.parse(d.from), end = Date.parse(d.until), first = Date.parse(d.observed_from);
+  const totals = d.totals, bins = d.trend, step = (end - from) / bins.length;
+  $('diagPeriod').innerHTML = (d.partial ? '仅覆盖部分时段' : '已覆盖所选时段') + ' · 北京时间 <span class="diag-period-range">' + esc(diagTime(first) + ' – ' + diagTime(end)) + '</span>';
+  const peak = Math.max(1, ...bins.map(b => b.requests));
+  const kpis = [['请求总量', fmtTok(totals.requests)], ['未完成',fmtTok(totals.failures)], ['输入缓存命中率',diagRate(totals)], ['长输入未命中',fmtTok(totals.miss_events)]];
+  let text = '<div class="diag-kpis">' + kpis.map(([label,v],i) => '<div><span>' + label +
+    '</span><strong' + (i === 1 && totals.failures ? ' class="attention"' : '') + '>' + v + '</strong></div>').join('') + '</div>';
+  text += '<div class="diag-plot" role="list" aria-label="分时请求量">' + bins.map((bin,i) => {
+    const t = from + step*i;
+    const empty = (t + step <= first);
+    const label = diagTime(t) + ' – ' + diagTime(t+step) + ' · ' + (empty ? '无观测数据' :
+      '请求 ' + bin.requests + ' 次，未完成 ' + bin.failures + ' 次');
+    return '<div role="listitem" aria-label="' + esc(label) + '" title="' + esc(label) + '" class="diag-col' + (empty ? ' off' : '') + '">' +
+      '<i style="height:' + (100*bin.failures/peak).toFixed(2) + '%"></i><b style="height:' + (100*(bin.requests-bin.failures)/peak).toFixed(2) + '%"></b></div>';
+  }).join('') + '</div>';
+  $('diagOverview').innerHTML = text + '<div class="diag-axis"><span>' + diagTime(from) + '</span><span class="diag-legend"><i></i>已完成<i></i>未完成</span><span>' + diagTime(end) + '</span></div>';
+  $('diagProblems').innerHTML = diagMeters(d.problems, problemLabels, '没有未完成的请求');
+  $('diagMisses').innerHTML = diagMeters(d.reasons, missLabels, '没有符合条件的未命中样本');
+  renderDiagGroups();
+}
+async function loadDiagnostics() {
+  const seq = ++diagSeq;
+  try {
+    const d = await api('diagnostics?window=' + diagWindow);
+    if (seq !== diagSeq) return;
+    diagData = d;
+    renderDiagnostics(d);
+  } catch (e) {
+    if (seq !== diagSeq) return;
+    diagData = null;
+    for (const k of ['diagOverview','diagProblems','diagMisses','diagGroups']) $(k).textContent = '';
+    $('diagPeriod').textContent = '诊断数据暂不可用 · ' + e.message;
+  }
+}
+$('diagBox').addEventListener('click', e => {
+  const button = e.target.closest('button[data-window], button[data-group]');
+  if (!button) return;
+  for (const b of button.parentElement.querySelectorAll('button')) b.setAttribute('aria-pressed',String(b===button));
+  if (button.dataset.window) {
+    diagWindow = button.dataset.window;
+    $('diagPeriod').textContent = '正在读取所选时段…';
+    loadDiagnostics();
+  } else {
+    diagGroup = button.dataset.group;
+    renderDiagGroups();
+  }
+});
+
 async function loadLogs() {
+  loadDiagnostics();
   const box = $('logBox');
   const atEnd = box.scrollTop + box.clientHeight >= box.scrollHeight - 24;
   const limit = ($('reqLimit') && $('reqLimit').value) || 100;
@@ -1354,7 +1451,7 @@ const CFG_MAP = {
   strategy_international: ['pool', 'strategy', 'international'],
   domestic_account_order: ['pool', 'account_order', 'domestic'],
   international_account_order: ['pool', 'account_order', 'international'],
-  listen: ['listen'], api_key: ['api_key'],
+  listen: ['listen'],
   package_detail_limit: ['panel', 'package_detail_limit'],
   models_hidden: ['models', 'hidden'],
   checkin_hours: ['schedule', 'checkin_hours'], checkin_enabled: ['schedule', 'checkin_enabled'], growth_hours: ['schedule', 'growth_hours'], growth_enabled: ['schedule', 'growth_enabled'],
@@ -1399,7 +1496,7 @@ const CFG_MAP = {
  * 但覆盖型字段正好相反：清空 = 明确要求回到默认。漏发它们会让面板显示"已保存"
  * 而值其实没变（issue #102 附带发现 2：user_agent 清空后 config.json 里仍是旧值）。
  *
- * 刻意不含 api_key：清空它 = 关闭整个鉴权，误触代价是网关变成无鉴权公开服务。
+ * 推理和管理密钥都不通过表单下发。
  * 该字段（以及提示文案"留空 = 不鉴权"与现状不符的问题）单独处理。
  */
 const CLEARABLE_CFG = new Set(['user_agent', 'prompt_file',
@@ -1479,12 +1576,7 @@ function markDurationFields() {
 $('cfgForm').addEventListener('input', ev => {
   if (DURATION_FIELDS.includes(ev.target.name)) markDurationFields();
 });
-$('btnEye').onclick = () => {
-  const el = $('cfgKey');
-  const show = el.type === 'password';
-  el.type = show ? 'text' : 'password';
-  $('btnEye').textContent = show ? '隐藏' : '显示';
-};
+$('btnLockAdmin').onclick = () => { adminKey = ''; location.reload(); };
 $('btnCfgReload').onclick = loadConfig;
 $('cfgForm').onsubmit = async ev => {
   ev.preventDefault();
@@ -1501,12 +1593,10 @@ $('cfgForm').onsubmit = async ev => {
   btn.disabled = true; btn.textContent = '保存中…';
   try {
     const r = await api('config', { method: 'POST', body: JSON.stringify(collectConfig()) });
-    const n = (r.restart_required || []).length;
-    toast(n ? '配置已保存，其中 ' + n + ' 项需重启进程生效' : '配置已保存并立即生效', 'ok');
-    // 密钥可能已改：本次会话沿用新值，避免下一次轮询被 401。
-    const k = $('cfgKey').value.trim();
-    if (k) localStorage.setItem(LS_KEY, k);
-    loadConfig();
+    const changed = r.restart_required || [];
+    await loadConfig();
+    $('cfgNote').textContent = changed.length ? '本次需重启的字段 · ' + changed.join('、') : '本次修改无需重启';
+    toast(changed.length ? '已保存，' + changed.length + ' 项需重启' : '已保存，无需重启', 'ok');
     loadOverview(true);
   } catch (e) { toast('保存失败：' + e.message, 'err'); }
   finally { btn.disabled = false; btn.textContent = '保存配置'; }
@@ -1619,7 +1709,7 @@ $('importFile').onchange = async () => {
   const fd = new FormData();
   fd.append('file', file);
   const h = {};
-  const k = localStorage.getItem(LS_KEY);
+  const k = adminKey;
   if (k) h['Authorization'] = 'Bearer ' + k;
   try {
     const r = await fetch('/panel/api/import/cockpit', { method: 'POST', body: fd, headers: h });
@@ -1836,13 +1926,8 @@ function start() {
   loadCompensation();                       // 补偿状态：首次进页面查一次（之后靠新鲜窗口）
   if (refTimer) clearInterval(refTimer);
   refTimer = setInterval(refreshVisible, 5000);
-  checkAuthGate();
 }
-async function checkAuthGate() {
-  try { await api('overview'); }
-  catch (e) { if (String(e.message).includes('密钥') || String(e.message).includes('api_key')) return; }
-}
-start();
+openKey();
 
 /* ── 积分任务 ─────────────────────────────────────────────────────── */
 let taskUID = null;
@@ -3208,6 +3293,7 @@ function pkDetailLimit(cfg) {
 }
 
 const PK_DAY_MS = 24 * 3600 * 1000;
+function pkDayIndex(ms) { return Math.floor((ms + 8 * 3600000) / PK_DAY_MS); }
 
 function pkExpiryMs(p) {
   const raw = Number(p && p.expires_at);
@@ -3273,15 +3359,13 @@ function pkCreditOpacity(days) {
   return 0.25 + 0.75 * Math.max(0, Math.min(29, Number(days) - 1)) / 29;
 }
 
-function pkExpiryText(expiresAt) {
+function pkExpiryText(expiresAt, now = Date.now()) {
   if (!expiresAt) return '无到期时间';
-  const diff = expiresAt - Date.now();
+  const diff = expiresAt - now;
   if (diff <= 0) return '已到期';
-  const minutes = Math.max(1, Math.ceil(diff / 60000));
-  if (minutes < 60) return '剩余 ' + minutes + ' 分钟';
-  const hours = Math.ceil(diff / 3600000);
-  if (hours < 24) return '剩余 ' + hours + ' 小时';
-  return '剩余 ' + Math.ceil(diff / PK_DAY_MS) + ' 天';
+  if (diff < 3600000) return '剩余 ' + Math.max(1, Math.ceil(diff / 60000)) + ' 分钟';
+  if (diff < PK_DAY_MS) return '剩余 ' + Math.max(1, Math.floor(diff / 3600000)) + ' 小时';
+  return '剩余 ' + (pkDayIndex(expiresAt) - pkDayIndex(now)) + ' 天';
 }
 
 function pkExpiryDateTime(expiresAt) {
@@ -3301,10 +3385,11 @@ function pkAccountSegments(a, now) {
     if (!Number.isFinite(remain) || remain <= 0 || balance <= 0) continue;
     const amount = Math.min(balance, remain);
     const expiresAt = pkExpiryMs(p);
+    if (expiresAt != null && expiresAt <= now) continue;
     out.push({
       amount,
       expiresAt,
-      days: expiresAt == null ? null : Math.max(0, Math.ceil((expiresAt - now) / PK_DAY_MS)),
+      days: expiresAt == null ? null : pkDayIndex(expiresAt) - pkDayIndex(now),
       source: p.name || '积分',
       uid: String(a.uid || ''),
       accountName: a.nickname || String(a.uid || '').slice(0, 8) || '未命名账号',
@@ -3318,7 +3403,7 @@ function pkAccountSegments(a, now) {
   });
 }
 
-// summarizeCreditDays 对齐 WorkDaddy：按精确剩余天数逐行聚合，无有效到期时间的余额
+// summarizeCreditDays 对齐 WorkDaddy：按北京时间自然日逐行聚合，无有效到期时间的余额
 // 不进入图表，也不猜测到期日。账号内先按总余额约束逐包金额，避免上游重复记录膨胀。
 function summarizeCreditDays(list, now) {
   const buckets = new Map();
@@ -3364,7 +3449,7 @@ function renderExpiryDistribution(list, now) {
         ';flex:' + Math.max(0.008, segment.amount / total).toFixed(4) +
         ' 1 0" title="' + esc(title) + '" aria-label="' + esc(title) + '"></span>';
     }).join('');
-    return '<div class="pk-expiry-row"><span>' + esc(row.days === 0 ? '已到期' : row.days + ' 天') +
+    return '<div class="pk-expiry-row"><span>' + esc(row.days === 0 ? '今天到期' : row.days + ' 天') +
       '</span><div class="pk-expiry-track">' + nodes + '</div><b>' + esc(fmtTok(row.credits)) +
       '</b></div>';
   }).join('');
@@ -3374,7 +3459,7 @@ function renderExpiryDistribution(list, now) {
     a && !a.error && a.uid && pkAccountSegments(a, now).some(s => s.days != null)
   ).map(a => '<span><i style="background:' + (colors.get(String(a.uid)) || 'var(--accent)') +
     '"></i>' + esc(a.nickname || String(a.uid).slice(0, 8)) + '</span>').join('');
-  const hdr = '<div class="pk-expiry-hdr"><span>剩余天数</span><span style="text-align:center">各账号该批剩余</span><b>剩余积分</b></div>';
+  const hdr = '<div class="pk-expiry-hdr"><span>到期日（北京时间）</span><span style="text-align:center">各账号该批剩余</span><b>剩余积分</b></div>';
   $('pkExpiry').innerHTML = (rows
     ? hdr + '<div class="pk-expiry-chart">' + rows + '</div>'
     : '<div class="pk-expiry-empty">暂无可汇总积分</div>') +
@@ -3601,7 +3686,11 @@ function expBatches(packs) {
   const byDay = new Map();
   for (const p of packs || []) {
     const r = Number(p.remain || 0);
-    const t = (p.end_time || '').slice(0, 10);
+    const expiry = Number(p.expires_at) || Date.parse(p.end_time || '');
+    const timed = /(?:Z|[+-]\d\d:\d\d)$/.test(p.end_time || '') || Number(p.expires_at) > 0;
+    const t = timed && Number.isFinite(expiry)
+      ? new Date(expiry + 8 * 3600000).toISOString().slice(0,10) : (p.end_time || '').slice(0,10);
+    if (Number(p.expires_at) > 0 && expiry <= Date.now()) continue;
     if (r <= 0 || !t) continue;
     byDay.set(t, (byDay.get(t) || 0) + r);
   }
@@ -3611,7 +3700,7 @@ function expBatches(packs) {
 }
 
 function expDaysLeft(dateStr, today) {
-  return Math.round((new Date(dateStr + 'T00:00:00') - today) / 86400000);
+  return Math.round((new Date(dateStr + 'T00:00:00Z') - today) / 86400000);
 }
 
 // expiryRowsHtml 到期提醒的逐账号行渲染。**「检查」与首页快照共用这一个函数**，
@@ -3619,7 +3708,7 @@ function expDaysLeft(dateStr, today) {
 // 文案、日均需耗、7 天内合计、随后批次都只有一份实现。
 // list 每项形态：{ uid, nickname, packages:[{end_time, remain}], error? }。
 function expiryRowsHtml(list) {
-  const today = new Date(); today.setHours(0, 0, 0, 0);
+  const today = new Date(Date.now() + 8 * 3600000); today.setUTCHours(0, 0, 0, 0);
   // 三档分流：可用（顶） / 已暂停（中，照常计入合计） / 已禁用（底，单列不计入合计）。
   const groups = [[], [], []];
   for (const a of list || []) {
@@ -3724,7 +3813,7 @@ function renderExpirySnapshot(d) {
     return;
   }
   // 旧 state 兜底：只有最早一批的日期与数量，同样保持三档分流并过滤已过期批次（days < 0）。
-  const today = new Date(); today.setHours(0, 0, 0, 0);
+  const today = new Date(Date.now() + 8 * 3600000); today.setUTCHours(0, 0, 0, 0);
   const p2 = n => String(n).padStart(2, '0');
   const groups = [[], [], []];
   for (const a of list) {
@@ -3732,8 +3821,8 @@ function renderExpirySnapshot(d) {
     if (a.credits_earliest_expiry && a.credits_earliest_remaining) {
       const t = new Date(a.credits_earliest_expiry);
       if (!isNaN(t.getTime())) {
-        when = t.getFullYear() + '-' + p2(t.getMonth() + 1) + '-' + p2(t.getDate());
-        days = Math.round((new Date(when + 'T00:00:00') - today) / 86400000);
+        when = new Date(t.getTime() + 8 * 3600000).toISOString().slice(0,10);
+        days = Math.round((new Date(when + 'T00:00:00Z') - today) / 86400000);
         if (days >= 0) { ms = t.getTime(); key = ms; }
       }
     }
@@ -3792,7 +3881,7 @@ function expSnapAccount(a) {
     const dt = a.credits_earliest_expiry ? new Date(a.credits_earliest_expiry) : null;
     const p2 = n => String(n).padStart(2, '0');
     const day = (dt && !isNaN(dt.getTime()))
-      ? dt.getFullYear() + '-' + p2(dt.getMonth() + 1) + '-' + p2(dt.getDate())
+      ? new Date(dt.getTime() + 8 * 3600000).toISOString().slice(0,10)
       : '';
     packages = (day && a.credits_earliest_remaining)
       ? [{ end_time: day + 'T00:00:00', remain: a.credits_earliest_remaining }]

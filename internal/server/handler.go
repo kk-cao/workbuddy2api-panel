@@ -32,10 +32,12 @@ import (
 
 // Config handler 依赖。
 type Config struct {
-	Pool      *pool.Pool
-	Upstream  *upstream.Client
-	APIKey    string // 空 = 不鉴权（静态值；与 Live 同时给出时 Live 优先）
-	MaxRotate int    // 单请求最多换号次数，默认 3
+	SessionTTL time.Duration // 仅用于解释缓存未命中的上下文，不改变调度
+	Pool       *pool.Pool
+	Upstream   *upstream.Client
+	AdminKey   string // 独立的管理权限，仅用于 /status
+	APIKey     string // 空 = 不鉴权（静态值；与 Live 同时给出时 Live 优先）
+	MaxRotate  int    // 单请求最多换号次数，默认 3
 	// Session 会话粘性路由器（可选；nil = 关闭粘性，纯 Pick 轮换）。
 	Session *session.Router
 	// StickyCount 返回当前粘性会话绑定数（供 /status）；nil 时报告 0。
@@ -46,10 +48,10 @@ type Config struct {
 	RefreshSkew  time.Duration // token 提前刷新窗口，默认 10m
 
 	// Panel 管理面板 handler（可选；nil = 不挂载）。挂载在 /panel/ 前缀下，
-	// 面板自带 Bearer 鉴权（同一 api_key）与内嵌静态资源，主路由只做转发。
+	// 面板自带 Bearer 鉴权（独立管理密钥）与内嵌静态资源，主路由只做转发。
 	Panel http.Handler
 
-	// Live 运行期可变配置（面板在线改 api_key / soft_rate / 脱敏开关时立即生效）。
+	// Live 运行期可变配置（面板在线改 soft_rate / 脱敏开关时立即生效）。
 	// nil 时回退静态字段（测试与裸用场景）。
 	Live *livecfg.Holder
 
@@ -174,7 +176,14 @@ func NewHandler(cfg Config) *Handler {
 	// /v1/messages——那是 Anthropic 模型对话的标准路径，留给未来的 chat 转发。
 	h.mux.HandleFunc("POST /v1/search/messages", h.withAuth(h.messages))
 	h.mux.HandleFunc("GET /v1/models", h.withAuth(h.models))
-	h.mux.HandleFunc("GET /status", h.withAuth(h.status))
+	h.mux.HandleFunc("GET /status", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		if cfg.AdminKey == "" || !httpauth.VerifyBearer(r, cfg.AdminKey) {
+			writeOpenAIError(w, http.StatusUnauthorized, "invalid_admin_key", "management authorization required")
+			return
+		}
+		h.status(w, r)
+	})
 	h.mux.HandleFunc("GET /healthz", h.healthz)
 	if cfg.Panel != nil {
 		h.mux.Handle("/panel/", cfg.Panel) // /panel → /panel/ 由 ServeMux 自动重定向
@@ -202,7 +211,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if status == 0 {
 				status = http.StatusOK
 			}
-			h.cfg.RequestLog.Record(trace.event(status))
+			e := trace.event(status)
+			e.Problem = reqlog.Problem(e, obs.problemCode)
+			if trace.stat != nil {
+				h.cfg.RequestLog.RecordWithContext(e, trace.stat.sessionKey, trace.stat.uid, h.cfg.SessionTTL)
+			} else {
+				h.cfg.RequestLog.Record(e)
+			}
 		}()
 		h.mux.ServeHTTP(obs, r)
 		return
@@ -326,9 +341,7 @@ var dynamicModelsCache struct {
 }
 
 const (
-	// dynamicModelsTTL 模型目录缓存时长。曾是 1h；缩到 10min 对齐「面板实时、
-	// API 缓存」的漂移痛点（PR #38 报告）：目录新增模型时面板立即可见，公开
-	// /v1/models 最多滞后一个 TTL。再短就不值得——每次失效都是 2 次上游探测。
+	// 国内目录由预热、API 和面板共享。
 	dynamicModelsTTL        = 10 * time.Minute
 	modelsFetchFailCooldown = 5 * time.Minute
 	// 仅列表展示可回退。旧目录不得刷新时间戳、改变选号或作为模型权限依据。
@@ -513,62 +526,9 @@ func (h *Handler) fetchGlobalModels() ([]string, *auth.Auth) {
 	return h.cfg.Upstream.FetchGlobalModels(acct), acct
 }
 
-// fetchDynamicModels 从第一个可用 CN 账号拉模型列表（含 contextWindow/maxTokens），
-// 缓存 10min。
-// 选号与 /panel/api/models 完全同口径（AvailableUIDsForRealm("cn") 首个 + AuthByUID），
-// 而非 Pool.Pick()：Pick 无 realm 过滤，混合池里可能选中 global 号去打 CN 端点，
-// 表现为偶发失败/面板与 /v1/models 两套目录（PR #38 报告并给出的选号修复）。
-// 缓存 + 5min 负缓存按既有语义**保留**（#38 原案整体删除缓存被拒）：公开端点逐请求
-// 实时拉取 = 每次 2 个上游探测，客户端周期性刷新模型列表会持续打上游；上游故障时
-// 无冷却窗口，客户端重试即放大请求量——负缓存正是为此设计（见 handler_test 吸收
-// 上游 9832283 的注释）；且 cachedModelsSnapshot（gateway_hint 判定）依赖缓存写入。
 func (h *Handler) fetchDynamicModels() []upstream.ModelInfo {
-	uids := h.cfg.Pool.AvailableUIDsForRealm("cn")
-	if len(uids) == 0 {
-		// 健康账号都在处理请求时不能发新探测，但仍可展示最近的目录。
-		_, healthy, _, _, busy := h.cfg.Pool.CountsDetailedForRealm("cn")
-		if healthy == 0 || busy != healthy {
-			return nil
-		}
-	}
-	dynamicModelsCache.RLock()
-	age := time.Since(dynamicModelsCache.fetched)
-	if len(uids) == 0 || (len(dynamicModelsCache.ids) > 0 && age < dynamicModelsTTL) ||
-		time.Since(dynamicModelsCache.lastFail) < modelsFetchFailCooldown {
-		out := catalogSnapshotLocked()
-		dynamicModelsCache.RUnlock()
-		return out
-	}
-	dynamicModelsCache.RUnlock()
-
-	acct := h.cfg.Pool.AuthByUID(uids[0])
-	if acct == nil {
-		return nil
-	}
-	infos, err := h.cfg.Upstream.FetchModels(acct)
-	if err != nil || len(infos) == 0 {
-		// 拉取失败只进负缓存（5min lastFail），不 NoteError：NoteError 喂的是 chat
-		// 熔断器，models 端点偶发 5xx 跨界惩罚 chat 通道健康的账号；
-		// models 拉取失败 ≠ 账号 chat 不可用。
-		// 只在真正打上游失败时记一行（负缓存期内前面已直接 return，不会刷屏）：
-		// 此前这里静默，CN 域不可达时 /v1/models 只剩 global 模型却毫无线索。
-		if err == nil {
-			err = fmt.Errorf("models api returned empty list")
-		}
-		dynamicModelsCache.Lock()
-		dynamicModelsCache.lastFail = time.Now()
-		out := catalogSnapshotLocked()
-		dynamicModelsCache.Unlock()
-		log.Printf("WARN: [server] /v1/models: CN 模型目录拉取失败（%s 后重试，沿用 %d 个目录条目）: %v",
-			modelsFetchFailCooldown, len(out), err)
-		return out
-	}
-	dynamicModelsCache.Lock()
-	dynamicModelsCache.ids = infos
-	dynamicModelsCache.fetched = time.Now()
-	dynamicModelsCache.lastFail = time.Time{} // 成功则清空负缓存
-	dynamicModelsCache.Unlock()
-	return infos
+	out, _ := CNModels(h.cfg.Pool, h.cfg.Upstream, false)
+	return out
 }
 
 // catalogSnapshotLocked 仅供目录展示，调用方持有 dynamicModelsCache 的读锁或写锁。
@@ -606,16 +566,15 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 	// 入站必须是合法 JSON（剥 BOM 与首尾空白并写回 body），避免下游解析失败或送上游报模糊 11101（#295）。
 	body = bytes.TrimSpace(bytes.TrimPrefix(body, []byte("\xef\xbb\xbf")))
-	if !json.Valid(body) {
-		writeOpenAIError(w, http.StatusBadRequest, "invalid_request",
-			fmt.Sprintf("request body is not valid JSON; it starts with %q", logfmt.Truncate(string(body), 48)))
-		return
+	peek, analysisErr := session.AnalyzeRequest(body)
+	if analysisErr != nil {
+		if !json.Valid(body) {
+			writeOpenAIError(w, http.StatusBadRequest, "invalid_request", fmt.Sprintf("request body is not valid JSON; it starts with %q", logfmt.Truncate(string(body), 48)))
+			return
+		}
+		// Tolerate older clients with nonstandard optional field types.
+		peek = legacyChatAnalysis(body)
 	}
-	var peek struct {
-		Stream bool   `json:"stream"`
-		Model  string `json:"model"`
-	}
-	_ = json.Unmarshal(body, &peek)
 	if strings.TrimSpace(peek.Model) == "" {
 		peek.Model = "auto"
 		body = setModelInBody(body, "auto")
@@ -626,7 +585,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 与「会话历史里出现过的工具名」两个来源——实测 tools 声明会在中转环节丢失，
 	// 只认前者会让修复层在最需要它的场景下失效。
 	// 在提示词/模型名改写之前取（那些改写不动 tools / messages[].tool_calls 子树）。
-	declaredTools := upstream.ToolNameAllowlist(body)
+	declaredTools := peek.Tools
 
 	// realm 前缀解析（D6）：model 名可能带 "[realm:]" 前缀。剥出 realm + bareModel，
 	// bareModel 用于选号/粘性/出站 body 重写（前缀是网关侧路由协议，上游只认裸名）。
@@ -643,7 +602,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	crossRealm := !realmExplicit && h.cfg.Pool.CrossDomainFallback()
 
 	// 请求级统计：出口即打一行表格日志（任何路径都会走到）。
-	st := newChatStat(time.Now(), body, peek.Stream)
+	st := newChatStatForModel(time.Now(), peek.Model, peek.Stream)
 	if tr := requestTraceFrom(r); tr != nil {
 		tr.stat = st
 		st.requestID = tr.id
@@ -672,7 +631,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 会话粘性：从请求体提取会话键并解析绑定号（找不到/无效则 stickyUID 为空，走普通轮换）。
 	// ExtractKey 与粘性开关解耦（issue #35 侧）：关闭粘性时会话头族的聚合主键仍按
 	// 会话级（RequestIDForKey(sessKey)），不悄悄退化成轮级——提取本身与粘性无关。
-	sessKey := session.ExtractKey(body)
+	sessKey := peek.Key
+	st.sessionKey = sessKey
 	stickyUID := ""
 	if h.cfg.Session != nil && sessKey != "" {
 		// 按模型解析：绑定号在**当前模型**被 6004 限额时视为不可用 → 重新分配，
@@ -692,11 +652,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 清空重生成），故不再限 sessKey=="" 才计算；sessKey 由下方派生处以复合键方式
 	// 入键（防不同会话同轮文本互撞）。
 	// 必须在下方 prompt.Rewrite 之前取——改写会动 messages 内容，之后取会让键漂移。
-	turnKey := session.TurnKey(body)
+	turnKey := peek.Turn
 
 	// gateway_hint 判定所需的请求形态（image_url part）：在改写前取（与 turnKey
 	// 同理）。11133「模型不支持图片」指向的前提。
-	reqHasImage := hasImagePart(body)
+	reqHasImage := peek.HasImage
 
 	// 在途租约：成功选中即占名额；函数出口（含成功 return 与 panic）统一释放。
 	var heldUID string
@@ -933,7 +893,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// the upstream prompt_cache_key degrades into one constant per account and
 	// every client on that account ends up sharing a single, constantly evicted
 	// prefix-cache slot.
-	convID := session.ResolveConversationID(body)
+	convID := peek.Conversation
 	cacheKey := sessKey
 	if cacheKey == "" {
 		cacheKey = session.DeriveCacheKey(body)
@@ -1160,6 +1120,13 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			status = uerr.Status
 		}
 		if uerr == nil && terr != nil {
+			if acct.Realm() == "cn" && r.Context().Err() != nil {
+				// The downstream gave up before headers. Release via defer, retaining the binding.
+				st.status, st.outcome = 499, reqlog.OutcomeInterrupted
+				recordAttempt(acct.UID, pool.TokenUsageDelta{}, 0, false, attemptStarted, 0)
+				w.WriteHeader(499)
+				return
+			}
 			// 上游超时 / 停滞：**不换号、不罚号**。
 			//
 			// 超时不是账号的问题：同一份请求换到别的号，撞上的是同一个慢上游，
@@ -1454,7 +1421,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// 流式：透传结束后立即关闭上游 body，避免 defer 在轮转场景下堆积 fd。
 			st.status = http.StatusOK
 			stats := newChatStatsReaderSince(rc, st.start)
-			var report upstream.StreamReport
+			report := upstream.StreamReport{ExplicitErrors: acct.Realm() == "cn"}
+			wire := &responseObserver{ResponseWriter: w}
 			// gateway_hint（SSE）：成功状态 200 已开流，中途 error 帧透传时附加
 			// hint 字段（hintFn 惰性求值——正常流零开销，只有真撞到 error 帧才
 			// 组装请求上下文做判定）。
@@ -1469,7 +1437,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			if h.extraFields != nil && sigScope != "" {
 				sigTap = upstream.NewExtraFieldsTap(h.extraFields, sigScope)
 			}
-			sErr := upstream.StreamHint(w, stats, upstream.FrameHintFunc(func() upstream.HintContext {
+			sErr := upstream.StreamHint(wire, stats, upstream.FrameHintFunc(func() upstream.HintContext {
 				return h.hintContext(bareModel, reqHasImage)
 			}), upstream.WithErrorFrameObserver(func(payload string) { errFrame = payload }),
 				upstream.WithMarkupRepair(repair),
@@ -1492,6 +1460,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				// 上游以 error 帧报错（6004 限流 / 11140 账号限制 / 内容拦截 / 审核）：按帧内容分类并
 				// 处置账号——**不记成功、不清 11102 负缓存、不绑粘性**。
 				kind := upstream.FrameKind(errFrame)
+				noteProblem(w, kind.String())
 				if kind == upstream.ErrContentBlocked {
 					h.rescue.forget(rescueKeyOf())
 					rescueInvalidated = true
@@ -1512,6 +1481,25 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				st.outcome = reqlog.OutcomeStreamError
 				log.Printf("WARN: [server] stream acct=%s model=%s: orphan native markup (502, account not penalized): err=%v",
 					logfmt.Label(acct.UID, acct.Nickname), bareModel, sErr)
+			case sErr != nil && report.ExplicitErrors && r.Context().Err() != nil:
+				st.status, st.outcome = 499, reqlog.OutcomeInterrupted
+			case sErr != nil && report.ExplicitErrors && errors.Is(sErr, upstream.ErrStreamRead):
+				st.status, st.outcome = http.StatusBadGateway, reqlog.OutcomeStreamError
+				code := "upstream_stream_interrupted"
+				if errors.Is(sErr, upstream.ErrStreamIdle) {
+					code = "upstream_timeout"
+					if wire.status == 0 {
+						st.status = http.StatusServiceUnavailable
+					}
+				}
+				if wire.status == 0 {
+					writeOpenAIError(w, st.status, code, "upstream response interrupted before the first frame")
+				} else {
+					// Never replay an emitted tool call. The HTTP status is already committed.
+					_, _ = fmt.Fprintf(w, "data: {\"error\":{\"type\":\"upstream_error\",\"code\":%q,\"message\":\"Upstream reply interrupted. Check tool results before retrying.\"}}\n\ndata: [DONE]\n\n", code)
+					wire.Flush()
+				}
+				log.Printf("WARN: [server] upstream stream aborted mid-flight: %s", code)
 			case sErr != nil:
 				if r.Context().Err() != nil {
 					// 客户端主动断连：上游帧无恙，账号健康——账号侧照常记成功，
@@ -1552,7 +1540,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					sigTap.Finish()
 				}
 				learnRescue(acct.Realm())
-				if stats.SawToolCalls() && !stats.HasUsage() && !stats.SawErrorFrame() && usageRequested(origBody) {
+				if stats.SawToolCalls() && !stats.HasUsage() && !stats.SawErrorFrame() && peek.IncludeUsage {
 					// 工具调用流在末帧 usage 到达前结束：HTTP 200 与出站字节不变，
 					// 但归为 interrupted 并打脱敏 WARN，避免将缺 usage 的工具流记成 success。
 					st.outcome = reqlog.OutcomeInterrupted
@@ -1619,9 +1607,27 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		if h.extraFields != nil && sigScope != "" {
 			sigTap = upstream.NewExtraFieldsTap(h.extraFields, sigScope)
 		}
-		resp, err := upstream.AggregateWithRedact(rc, sigTap, toolNames, redactScope)
+		aggregate := upstream.AggregateWithRedact
+		if acct.Realm() == "cn" {
+			aggregate = upstream.AggregateCN
+		}
+		resp, err := aggregate(rc, sigTap, toolNames, redactScope)
 		rc.Close()
 		if err != nil {
+			if acct.Realm() == "cn" && (r.Context().Err() != nil || errors.Is(err, upstream.ErrStreamIdle) || errors.Is(err, upstream.ErrStreamRead)) {
+				if r.Context().Err() != nil {
+					st.status, st.outcome = 499, reqlog.OutcomeInterrupted
+					w.WriteHeader(499)
+				} else if errors.Is(err, upstream.ErrStreamRead) {
+					st.status, st.outcome = http.StatusBadGateway, reqlog.OutcomeStreamError
+					writeOpenAIError(w, st.status, "upstream_stream_interrupted", "upstream ended without a terminal frame")
+				} else {
+					st.status, st.outcome = http.StatusServiceUnavailable, reqlog.OutcomeStreamError
+					writeOpenAIError(w, st.status, "upstream_timeout", "upstream response timed out")
+				}
+				recordAttempt(acct.UID, pool.TokenUsageDelta{}, 0, false, attemptStarted, 0)
+				return
+			}
 			var aggErr *upstream.Error
 			if errors.As(err, &aggErr) {
 				h.applyErrorPolicy(acct.UID, aggErr.Kind, aggErr.Msg, bareModel, aggErr)
@@ -1802,6 +1808,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeOpenAIErrorHint(w, status, code, msg, hint)
+	if code == "no_healthy_account" && ue != nil {
+		noteProblem(w, ue.Kind.String())
+	}
 	st.status = status
 	st.outcome = reqlog.OutcomeHTTPError
 }
@@ -2072,7 +2081,14 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	_, _ = w.Write(raw)
 }
 
+func noteProblem(w http.ResponseWriter, code string) {
+	if o, ok := w.(*responseObserver); ok {
+		o.problemCode = code
+	}
+}
+
 func writeOpenAIError(w http.ResponseWriter, status int, code, msg string) {
+	noteProblem(w, code)
 	writeJSON(w, status, map[string]any{
 		"error": map[string]any{
 			"message": msg,
@@ -2102,6 +2118,7 @@ func enrichErrMsg(raw string) string {
 }
 
 func writeOpenAIErrorHint(w http.ResponseWriter, status int, code, msg, hint string) {
+	noteProblem(w, code)
 	if hint == "" {
 		writeOpenAIError(w, status, code, msg)
 		return
@@ -2234,4 +2251,16 @@ func (h *Handler) isPureInFlightFull(realm, bareModel string, crossRealm bool) (
 		}
 	}
 	return h.cfg.Pool.IsPureInFlightFull(checkRealm, bareModel, time.Now())
+}
+
+// legacyChatAnalysis keeps partial parsing semantics for atypical JSON envelopes.
+func legacyChatAnalysis(body []byte) session.Analysis {
+	var opts struct {
+		Stream bool   `json:"stream"`
+		Model  string `json:"model"`
+	}
+	_ = json.Unmarshal(body, &opts)
+	return session.Analysis{Model: opts.Model, Stream: opts.Stream, Key: session.ExtractKey(body),
+		Conversation: session.ResolveConversationID(body), Turn: session.TurnKey(body),
+		Tools: upstream.ToolNameAllowlist(body), HasImage: hasImagePart(body), IncludeUsage: usageRequested(body)}
 }

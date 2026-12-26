@@ -8,6 +8,7 @@ import (
 
 // StreamReport 仅记录收尾状态。工具名和参数不进入日志或归档。
 type StreamReport struct {
+	ExplicitErrors  bool // 仅在需要新断流语义的调用方开启
 	IncompleteTools bool
 	MissingTerminal bool
 }

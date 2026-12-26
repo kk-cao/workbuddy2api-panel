@@ -14,6 +14,8 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"syscall"
 	"time"
 
@@ -32,7 +34,7 @@ import (
 )
 
 // appVersion 网关版本（fork 版：面板 + 任务体系），透出到 /panel/api/overview。
-const appVersion = "1.13.8-panel"
+const appVersion = "1.14.0-cn-rc.1"
 
 // usagePathFor 由 state 文件路径推出用量文件路径：同目录、文件名 usage.json。
 // 这样 config 里改 state_file 时用量数据跟着走，不需要额外配置项。
@@ -58,8 +60,8 @@ func main() {
 		if errors.Is(err, fs.ErrNotExist) {
 			// 首次运行：目录下没有配置 → 自动落一份推荐配置（含随机 api_key）再加载。
 			// 双击 exe / 裸跑 docker 即开，无需先手工复制样例。
-			if key, werr := WriteDefault(*cfgPath); werr == nil {
-				log.Printf("config %s 不存在，已生成推荐配置（api_key=%s，记录在该文件里，可自行修改）", *cfgPath, key)
+			if _, werr := WriteDefault(*cfgPath); werr == nil {
+				log.Printf("已生成配置 %s，推理密钥保存在文件中", *cfgPath)
 				cfg, err = Load(*cfgPath)
 			}
 			if err != nil {
@@ -71,6 +73,11 @@ func main() {
 		if err != nil {
 			log.Fatalf("load config: %v", err)
 		}
+	}
+
+	adminKey, err := loadAdminKey(stateSibling(cfg.StateFile, "panel-admin.key"), cfg.APIKey)
+	if err != nil {
+		log.Fatalf("panel authentication: %v", err)
 	}
 
 	auths, err := auth.LoadDir(cfg.AuthDir)
@@ -99,8 +106,8 @@ func main() {
 	p.SetMaxInFlight(cfg.Pool.MaxInFlight)
 	p.SetMaxInFlightGlobal(cfg.Pool.MaxInFlightGlobal) // global 域 WAF 风控分档（P1-1）
 	p.SetDegrade(cfg.Pool.DegradeThreshold, cfg.DegradeCooldownDur, cfg.DegradeCooldownMaxD)
-	p.SetSoftRateMax(cfg.SoftRateMaxDur)                 // 软冷却指数退避封顶（soft_rate_max，默认 2h）
-	p.SetCostExploreInterval(cfg.CostExploreIntervalDur) // costTier 探索窗口（issue #136，默认 30m；0 关停）
+	p.SetSoftRateMax(cfg.SoftRateMaxDur)                              // 软冷却指数退避封顶（soft_rate_max，默认 2h）
+	p.SetCostExploreInterval(cfg.CostExploreIntervalDur)              // costTier 探索窗口（issue #136，默认 30m；0 关停）
 	p.SetCreditFloors(cfg.Pool.CreditFloor, cfg.Pool.CreditFloorSoft) // 积分硬/软保底原子写入（默认 0 = 关闭）
 	p.SetWeights(cfg.Pool.IdleWeightPerHour, cfg.Pool.IdleWeightMax)
 	p.SetPreferExpiring(cfg.Pool.PreferExpiring)
@@ -269,7 +276,7 @@ func main() {
 
 	// 管理面板日志镜像：标准 log（stderr）与 chat 表格日志（stdout）双路复制进
 	// 面板环形缓冲，供 /panel/api/logs 读取；控制台输出行为完全不变。
-	// live 承载可热改字段（api_key/soft_rate/脱敏开关），面板保存配置时在线替换。
+	// live 承载可热改字段（soft_rate/脱敏开关），面板保存配置时在线替换。
 	live := livecfg.New(livecfg.Snapshot{
 		APIKey:               cfg.APIKey,
 		SoftCooldown:         cfg.SoftRateDur,
@@ -310,23 +317,33 @@ func main() {
 	log.Printf("[credithist] 积分历史已启用: %s", stateSibling(cfg.StateFile, "credit-history.json"))
 
 	pn := panel.New(panel.Config{
+		LoadCNModels: func(refresh bool) ([]upstream.ModelInfo, upstream.CatalogStatus) {
+			return server.CNModels(p, up, refresh)
+		},
 		Pool:        p,
 		Usage:       rec,
 		RequestLog:  requestLog,
 		Upstream:    up,
 		Scheduler:   sch,
 		AuthDir:     cfg.AuthDir,
-		APIKey:      cfg.APIKey,
+		AdminKey:    adminKey,
 		RedisMode:   redisMode,
 		StickyCount: sessCount,
 		Version:     appVersion,
-		Live:        live,
 		// 模型上限探测数据（scripts/probe_max_tokens.py --panel-out 写入）：
 		// 与 state 文件同目录，缺省 data/output_probes.json。
 		ProbeFile:  stateSibling(cfg.StateFile, "output_probes.json"),
 		ConfigPath: *cfgPath,
 		LoadConfig: func() (any, error) {
-			return Load(*cfgPath)
+			display, err := Load(*cfgPath)
+			if err != nil {
+				return nil, err
+			}
+			display.APIKey = ""
+			display.Upstash.Token = ""
+			display.Upstash.URL = ""
+			display.Upstream.DeviceToken = ""
+			return display, nil
 		},
 		SaveConfig: func(raw []byte) ([]string, error) {
 			return saveConfig(raw, *cfgPath, live, p, up, sch)
@@ -344,9 +361,11 @@ func main() {
 	server.SetChatLogOutput(io.MultiWriter(os.Stdout, pn.Logs()))
 
 	h := server.NewHandler(server.Config{
+		SessionTTL:   cfg.SessionTTL,
 		Pool:         p,
 		Upstream:     up,
 		APIKey:       cfg.APIKey,
+		AdminKey:     adminKey,
 		Session:      sessRouter,
 		StickyCount:  sessCount,
 		RedisMode:    redisMode,
@@ -425,15 +444,8 @@ func warmModelRates(ctx context.Context, up *upstream.Client, p *pool.Pool) {
 	if ctx.Err() != nil {
 		return
 	}
-	// CN：有可用 CN 账号才拉（与面板 models 同口径，避免无谓上游调用）。
-	if uids := p.AvailableUIDsForRealm("cn"); len(uids) > 0 {
-		if a := p.AuthByUID(uids[0]); a != nil {
-			if _, err := up.FetchModels(a); err != nil {
-				log.Printf("WARN: [upstream] warm model rates (cn): %v", err)
-			} else {
-				log.Printf("[upstream] warm model rates: cn ok")
-			}
-		}
+	if infos, _ := server.CNModels(p, up, false); len(infos) > 0 {
+		log.Printf("[upstream] warm model rates: cn ok (%d models)", len(infos))
 	}
 	// global：独立目录端点（workbuddy.ai），倍率按 "global" 域键存储。
 	if up.GlobalEnabled && ctx.Err() == nil {
@@ -465,7 +477,7 @@ func panelListenPath(listen string) string {
 // saveConfig 面板保存配置：校验 → 落盘 → 热应用 → 返回需重启的字段列表。
 //
 // 热生效范围（设计取舍）：
-//   - api_key / cooldown.soft_rate / features.sanitize_blacklist_fingerprints → livecfg 快照
+//   - cooldown.soft_rate / features.sanitize_blacklist_fingerprints → livecfg 快照
 //   - pool.* → pool.SetBreaker/SetMaxInFlight/SetSoftRateMax/SetWeights/SetCostExploreInterval/SetPreferExpiring/SetCreditFloor
 //   - schedule.* → scheduler.Reconfigure/SetBalanceInterval/SetExpiringSoonWindow
 //
@@ -483,10 +495,22 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 	}
 	var cur, incoming map[string]any
 	if err := json.Unmarshal(oldRaw, &cur); err != nil {
-		cur = map[string]any{}
+		return nil, fmt.Errorf("cannot safely merge existing configuration: %w", err)
 	}
 	if err := json.Unmarshal(raw, &incoming); err != nil {
 		return nil, fmt.Errorf("parse submitted config: %w", err)
+	}
+	if incoming == nil {
+		return nil, errors.New("expected a JSON object")
+	}
+	for k := range incoming {
+		if strings.EqualFold(k, "api_key") || strings.EqualFold(k, "admin_key") {
+			return nil, errors.New("keys cannot be changed from the panel")
+		}
+	}
+	oldCfg, err := ParseConfig(oldRaw)
+	if err != nil {
+		return nil, err
 	}
 	merged := mergeConfigMaps(cur, incoming)
 
@@ -494,6 +518,19 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 	newCfg, err := ParseConfig(mergedJSON(merged))
 	if err != nil {
 		return nil, err
+	}
+
+	// Preserve environment overrides across otherwise unrelated saves.
+	applyEnv(oldCfg)
+	applyEnv(newCfg)
+	if err := oldCfg.normalize(); err != nil {
+		return nil, err
+	}
+	if err := newCfg.normalize(); err != nil {
+		return nil, err
+	}
+	if newCfg.APIKey != oldCfg.APIKey {
+		return nil, errors.New("inference key change rejected")
 	}
 
 	// 3) 落盘（原子替换）。
@@ -536,7 +573,7 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 
 	// 4) 热应用：能立即生效的字段全部应用，并列出仍需重启的字段。
 	live.Store(livecfg.Snapshot{
-		APIKey:               newCfg.APIKey,
+		APIKey:               live.Load().APIKey,
 		SoftCooldown:         newCfg.SoftRateDur,
 		SanitizeFingerprints: newCfg.Features.SanitizeBlacklistFingerprints,
 		RecordClientInfo:     newCfg.Logging.RequestClientInfo,
@@ -549,7 +586,7 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 	p.SetMaxInFlightGlobal(newCfg.Pool.MaxInFlightGlobal)
 	p.SetDegrade(newCfg.Pool.DegradeThreshold, newCfg.DegradeCooldownDur, newCfg.DegradeCooldownMaxD)
 	p.SetSoftRateMax(newCfg.SoftRateMaxDur)
-	p.SetCostExploreInterval(newCfg.CostExploreIntervalDur) // costTier 探索窗口热生效（0 关停）
+	p.SetCostExploreInterval(newCfg.CostExploreIntervalDur)                 // costTier 探索窗口热生效（0 关停）
 	p.SetCreditFloors(newCfg.Pool.CreditFloor, newCfg.Pool.CreditFloorSoft) // 积分硬/软保底原子热生效
 	p.SetWeights(newCfg.Pool.IdleWeightPerHour, newCfg.Pool.IdleWeightMax)
 	p.SetPreferExpiring(newCfg.Pool.PreferExpiring)
@@ -568,7 +605,7 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 	sch.SetIncludeDisabledInTasks(newCfg.Schedule.IncludeDisabledInTasks)
 	sch.SetJitterAndSpread(newCfg.Schedule.JitterMinutes, newCfg.Schedule.AccountSpreadMinutes, newCfg.Schedule.AccountSpreadMinGapSeconds)
 
-	return restartRequiredFields(newCfg), nil
+	return changedRestartFields(oldCfg, newCfg), nil
 }
 
 // applyCNChatBase 把 config cn.chat_base 装配进上游 client；空则保留内置默认，
@@ -594,43 +631,46 @@ func applyUpstreamHeaderPolicy(up *upstream.Client, cfg *Config) {
 	up.SetHeaderPolicy(def, perModel)
 }
 
-// restartRequiredFields 返回本次改动中无法热生效、需要重启进程的字段名。
-// 恒返回完整清单中的"与当前进程装配期依赖相关"的项——面板据此提示用户。
-func restartRequiredFields(c *Config) []string {
-	var out []string
-	// 这些字段在进程内被监听地址/HTTP client/目录句柄等装配期对象捕获。
-	if c.Listen != "" {
-		out = append(out, "listen")
+// 仅列出启动时装配的字段。对于热更新或本次没有变动的字段，保存接口不报重启。
+func restartRequiredFields(_ *Config) []string {
+	return []string{
+		"listen", "auth_dir", "state_file", "dns_servers", "server.read_timeout",
+		"upstream.timeout_seconds", "upstream.header_timeout_seconds", "upstream.model_header_timeout_seconds", "upstream.idle_timeout_seconds",
+		"upstream.user_agent", "upstream.client_version", "upstream.cli_version", "upstream.client_version_global", "upstream.cli_version_global",
+		"upstream.models_probe_ua_cn", "upstream.models_probe_ua_global", "upstream.client_name", "upstream.device_token", "upstream.device_token_file",
+		"upstream.passthrough_ip", "upstream.tls_fingerprint", "cn.chat_base", "upstash",
+		"session_sticky.enabled", "session_sticky.ttl", "session_sticky.gc_interval", "prompt.mode", "prompt.file",
+		"logging.request_archive_enabled", "logging.request_retention_days", "logging.request_archive_max_mb",
+		"global.enabled", "global.chat_base", "global.billing_base",
 	}
-	if c.AuthDir != "" {
-		out = append(out, "auth_dir")
-	}
-	if c.StateFile != "" {
-		out = append(out, "state_file")
-	}
-	out = append(out, "upstream.timeout_seconds", "upstream.header_timeout_seconds", "upstream.model_header_timeout_seconds", "upstream.idle_timeout_seconds")
-	// upstream.user_agent 在装配期被写进出站 client（main.go 的 up.UserAgent = ...），
-	// 之后不再读取——不在 livecfg 热快照里，也无法热改。此前漏列，导致面板改完
-	// 显示"已保存"却不提示需要重启，用户以为没生效（issue #102 附带发现 2）。
-	out = append(out, "upstream.user_agent")
-	// 版本段同样只在装配期写进出站 client（请求路径并发读取），热改无效。
-	out = append(out, "upstream.client_version", "upstream.cli_version",
-		"upstream.client_version_global", "upstream.cli_version_global",
-		"upstream.models_probe_ua_cn", "upstream.models_probe_ua_global")
-	// cn.chat_base 同样只在装配期写进 up.ChatBaseCN（请求路径并发读取，不做热改）。
-	out = append(out, "cn.chat_base")
-	if c.Upstash.URL != "" || c.Upstash.Token != "" {
-		out = append(out, "upstash")
-	}
-	out = append(out, "session_sticky.ttl", "session_sticky.gc_interval")
-	out = append(out, "logging.request_archive_enabled", "logging.request_retention_days", "logging.request_archive_max_mb")
-	out = append(out, "server.read_timeout")
-	return out
 }
 
-// mergeConfigMaps 把 incoming 深合并进 cur（原地），返回 cur。
-// 对嵌套对象逐键覆盖而不是整体替换：面板表单只提交它管理的键，
-// 未提交的兄弟键（含用户手写的未知键）保持原样。
+func changedRestartFields(oldCfg, newCfg *Config) []string {
+	asMap := func(c *Config) map[string]any {
+		var v map[string]any
+		raw, _ := json.Marshal(c)
+		_ = json.Unmarshal(raw, &v)
+		return v
+	}
+	read := func(src map[string]any, key string) any {
+		var cur any = src
+		for _, name := range strings.Split(key, ".") {
+			obj, _ := cur.(map[string]any)
+			cur = obj[name]
+		}
+		return cur
+	}
+	a, b := asMap(oldCfg), asMap(newCfg)
+	var changed []string
+	for _, name := range restartRequiredFields(newCfg) {
+		if !reflect.DeepEqual(read(a, name), read(b, name)) {
+			changed = append(changed, name)
+		}
+	}
+	return changed
+}
+
+// mergeConfigMaps 递归保留表单没有提交的配置。
 func mergeConfigMaps(cur, incoming map[string]any) map[string]any {
 	for k, v := range incoming {
 		if inMap, ok := v.(map[string]any); ok {

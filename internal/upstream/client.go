@@ -2806,6 +2806,13 @@ func (c *Client) CreditPackages(a *auth.Auth) ([]CreditPackage, int64, int64, er
 	if err != nil {
 		return nil, 0, 0, err
 	}
+	if a != nil && a.Realm() == "cn" && !a.IsEnterprise() {
+		return c.cnCreditPackages(a, data, now)
+	}
+	return decodeCreditPackages(data)
+}
+
+func decodeCreditPackages(data json.RawMessage) ([]CreditPackage, int64, int64, error) {
 	// 注意层级：doJSON 已经解过 apiEnvelope 并返回 env.Data，所以这里从
 	// Response 开始解析——**不能**再套一层 Code/Data，否则 Accounts 恒为空，
 	// 表现为「每个号都 0 个包」（实测踩过）。
@@ -3094,6 +3101,15 @@ func (c *Client) UserResourceSnapshot(a *auth.Auth, soon time.Duration) (remain,
 	if err != nil {
 		return 0, 0, 0, time.Time{}, 0, nil, err
 	}
+	if a.Realm() == "cn" {
+		packs, left, capacity, parseErr := c.cnCreditPackages(a, data, now)
+		if parseErr != nil {
+			return 0, 0, 0, time.Time{}, 0, nil, parseErr
+		}
+		ex, at, first, bk := cnExpiry(packs, left, now, soon)
+		c.notifyCredits(a, left, nil)
+		return left, capacity, ex, at, first, bk, nil
+	}
 	var resp struct {
 		Response struct {
 			Data struct {
@@ -3335,4 +3351,13 @@ func hasCheckinBoundaryPrefix(s, prefix string) bool {
 
 func truncate(s string, n int) string {
 	return logfmt.Truncate(s, n)
+}
+
+// CatalogStatus describes the provenance of the displayed CN directory.
+type CatalogStatus struct {
+	Source    string     `json:"source"`
+	UpdatedAt *time.Time `json:"updated_at,omitempty"`
+	RetryAt   *time.Time `json:"retry_at,omitempty"`
+	Stale     bool       `json:"stale"`
+	Expired   bool       `json:"expired"`
 }

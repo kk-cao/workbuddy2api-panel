@@ -450,8 +450,12 @@ func deriveKey(obj map[string]any) string {
 	if firstUserText == "" {
 		return "" // 无用户消息：无从归属会话
 	}
+	return deriveTextKey(systemText, firstUserText, callerIDOf(obj))
+}
+
+func deriveTextKey(systemText, firstUserText, cid string) string {
 	payload := systemText + "\x00" + firstUserText
-	if cid := callerIDOf(obj); cid != "" {
+	if cid != "" {
 		// 掺入调用方（user_id / user）：不同下游用户相同开场白时分槽隔离（#234）；
 		// 无调用方标识时输入串与旧实现逐字节相同，零回归。
 		payload = cid + "\x00" + payload

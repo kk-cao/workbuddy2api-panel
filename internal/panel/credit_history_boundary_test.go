@@ -169,10 +169,10 @@ func TestBndCreditHistoryFullLedgerFieldTypes(t *testing.T) {
 	}
 }
 
-// 账本未装配 → 501 固定文案；空账本 → entries=[]；api_key 为空 → 不鉴权。
+// 账本未装配 → 501 固定文案；空账本 → entries=[]；管理密钥为空时拒绝访问。
 func TestBndCreditHistoryNilLedgerAndOpenAuth(t *testing.T) {
 	// 未装配账本 = 501（与 RequestLog 同语义）。
-	missing := New(Config{Version: "test", APIKey: "test-key", Pool: pool.New("")})
+	missing := New(Config{Version: "test", AdminKey: "test-key", Pool: pool.New("")})
 	code, body := creditGet(t, missing, "")
 	if code != 501 || !strings.Contains(body, "credit history not available") {
 		t.Fatalf("nil 账本应回 501 + 固定文案，得到 %d %s", code, body)
@@ -180,23 +180,20 @@ func TestBndCreditHistoryNilLedgerAndOpenAuth(t *testing.T) {
 
 	// 空账本 → entries 必须是 []，不是 null。
 	l := credithist.New("", 100)
-	empty := New(Config{Version: "test", APIKey: "test-key", Pool: pool.New(""), CreditHistory: l})
+	empty := New(Config{Version: "test", AdminKey: "test-key", Pool: pool.New(""), CreditHistory: l})
 	code, body = creditGet(t, empty, "")
 	if code != 200 || !strings.Contains(body, `"entries":[]`) {
 		t.Fatalf("空账本应回 200 且 entries=[]，得到 %d %s", code, body)
 	}
 
-	// api_key 为空 = 不启用鉴权（既有语义）：无 Authorization 头也应放行。
+	// 管理密钥必须单独设置，不能退回匿名访问。
 	l.Observe("u1", 0)
 	l.Observe("u1", 5)
 	open := New(Config{Version: "test", Pool: pool.New(""), CreditHistory: l})
 	req := httptest.NewRequest("GET", "/panel/api/credit_history", nil)
 	rr := httptest.NewRecorder()
 	open.ServeHTTP(rr, req)
-	if rr.Code != 200 {
-		t.Fatalf("无 api_key 应放行，得到 %d %s", rr.Code, rr.Body.String())
-	}
-	if !strings.Contains(rr.Body.String(), `"delta":5`) {
-		t.Fatalf("应返回流水，得到 %s", rr.Body.String())
+	if rr.Code != 401 || strings.Contains(rr.Body.String(), `"delta":5`) {
+		t.Fatalf("missing admin key must not disclose the ledger, got %d", rr.Code)
 	}
 }

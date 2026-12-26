@@ -44,6 +44,7 @@ func SetChatLogOutput(w io.Writer) { chatLogOut = w }
 
 // chatStat 单个 chat 请求的日志统计；handler 挂 defer，请求出口后落一行。
 type chatStat struct {
+	sessionKey       string
 	start            time.Time
 	model            string
 	mode             string // "stream" | "sync"
@@ -77,11 +78,15 @@ type chatStat struct {
 
 // newChatStat 以请求进入 handler 的时刻为起点构造统计对象；toks 默认 -1（usage 缺失）。
 func newChatStat(now time.Time, body []byte, stream bool) *chatStat {
+	return newChatStatForModel(now, parseModelFromBody(body), stream)
+}
+
+func newChatStatForModel(now time.Time, model string, stream bool) *chatStat {
 	mode := "sync"
 	if stream {
 		mode = "stream"
 	}
-	return &chatStat{start: now, model: parseModelFromBody(body), mode: mode, toks: -1}
+	return &chatStat{start: now, model: model, mode: mode, toks: -1}
 }
 
 // done 幂等落一行表格日志。
@@ -121,6 +126,7 @@ type chatStatsReader struct {
 	sawToolCalls bool
 	finishReason string
 	pend         []byte // 已读未返回的行缓存
+	pendingErr   error
 }
 
 // newChatStatsReaderSince 以 since 为 TTFB 计时起点（通常是请求进入 handler 的时刻）。
@@ -299,7 +305,11 @@ func (s *chatStatsReader) Read(p []byte) (int, error) {
 		s.pend = s.pend[n:]
 		return n, nil
 	}
+	if s.pendingErr != nil {
+		return 0, s.pendingErr
+	}
 	line, err := s.br.ReadString('\n')
+	s.pendingErr = err
 	if line != "" {
 		s.parseSSELine(line)
 		s.pend = []byte(line)
@@ -555,6 +565,7 @@ func (t *requestTrace) event(status int) reqlog.Event {
 // responseObserver 捕获 handler 实际写出的 HTTP 状态，同时保留 Flusher/Unwrap，
 // 避免破坏 SSE 逐帧刷新。
 type responseObserver struct {
+	problemCode string
 	http.ResponseWriter
 	status int
 }
@@ -719,5 +730,5 @@ func (c *cacheMissSignal) noteCacheTokens(model string, prompt, hit, miss int64)
 		return
 	}
 	c.last[model] = now
-	log.Printf("WARN: [server] cache miss: model=%s 本次大前缀未命中（prompt=%d miss=%d，此前观测到过命中）；上游前缀缓存重算，费用会显著升高", model, prompt, miss)
+	log.Printf("WARN: [server] cache miss: model=%s 本次大前缀未命中（prompt=%d miss=%d，此前观测到过命中）；本次未观测到缓存复用，具体原因请查看请求诊断", model, prompt, miss)
 }

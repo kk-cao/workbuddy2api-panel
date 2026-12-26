@@ -21,7 +21,7 @@ func TestOverviewIncludesExpiryBuckets(t *testing.T) {
 	sch.SetBalanceInterval(5 * time.Minute)
 	sch.RunBalanceRefreshNow() // 空池 → 不打上游，只落完成时刻
 
-	p := New(Config{Version: "test", Pool: pl, Scheduler: sch})
+	p := New(Config{Version: "test", AdminKey: "fixture", Pool: pl, Scheduler: sch})
 	pl.Add(&auth.Auth{UID: "u1", Nickname: "n1"})
 	now := time.Now()
 	at1 := now.Add(24 * time.Hour)
@@ -35,14 +35,16 @@ func TestOverviewIncludesExpiryBuckets(t *testing.T) {
 	})
 
 	rec := httptest.NewRecorder()
-	p.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/panel/api/overview", nil))
+	req := httptest.NewRequest(http.MethodGet, "/panel/api/overview", nil)
+	req.Header.Set("Authorization", "Bearer fixture")
+	p.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("overview status=%d body=%s", rec.Code, rec.Body.String())
 	}
 	var resp struct {
-		BalanceRefreshSec   int       `json:"balance_refresh_sec"`
-		BalanceRefreshedAt  time.Time `json:"balance_refreshed_at"`
-		Accounts            []struct {
+		BalanceRefreshSec  int       `json:"balance_refresh_sec"`
+		BalanceRefreshedAt time.Time `json:"balance_refreshed_at"`
+		Accounts           []struct {
 			CreditsExpiryBuckets []pool.ExpiryBucket `json:"credits_expiry_buckets"`
 		} `json:"accounts"`
 	}
