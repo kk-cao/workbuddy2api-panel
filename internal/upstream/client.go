@@ -111,6 +111,7 @@ type Error struct {
 	// 冷却时长回落调用方计算值。挂载点选在 Error 信封：Kind 决定「罚不罚」，
 	// RetryAfter 决定「罚多久」，同为上游响应的一等公民。
 	RetryAfter time.Duration
+	NoRetry    bool // explicit upstream prohibition, independent of error class
 }
 
 func (e *Error) Unwrap() error { return e.err }
@@ -1895,11 +1896,15 @@ func (c *Client) ChatStreamContextWithRedact(ctx context.Context, a *auth.Auth, 
 			// An error response can stall after its headers. Bound the whole
 			// diagnostic read, including a peer that only trickles bytes.
 			raw, rerr := readChatError(resp.Body, c.IdleTimeout, cancel)
-			// body 读失败（掐流/截断）→ 传输层错误：半截 raw 不交回调用方进 Classify，
-			// 否则 handler 侧 applyErrorPolicy 会按误判分类罚号。
+			// An incomplete error body is not trustworthy enough to penalize
+			// an account. The status and retry headers are still authoritative.
 			if rerr != nil {
-				log.Printf("ERR: [upstream] chat_stream acct=%s: read body: %v", logfmt.Label(uid, nickname), rerr)
-				return nil, 0, nil, nil, fmt.Errorf("read body: %w", rerr)
+				if ctx.Err() != nil {
+					return nil, 0, nil, nil, ctx.Err()
+				}
+				ue := &Error{Kind: ErrClient, Status: resp.StatusCode, NoRetry: true, Msg: "incomplete upstream error response"}
+				ue.readChatPolicy(resp.Header, nil)
+				return nil, resp.StatusCode, nil, nil, ue
 			}
 			kind := Classify(resp.StatusCode, string(raw))
 			log.Printf("WARN: [upstream] chat_stream acct=%s: upstream %d %s body=%s",
@@ -1911,21 +1916,18 @@ func (c *Client) ChatStreamContextWithRedact(ctx context.Context, a *auth.Auth, 
 				return nil, resp.StatusCode, raw, nil, nil
 			}
 			ue := &Error{Kind: kind, Status: resp.StatusCode, Msg: truncate(string(raw), 200)}
-			if d, ok := ParseRetryAfter(resp.Header); ok {
-				ue.RetryAfter = d
-			} else if kind == ErrUpstreamBusy {
-				// 6020 排队信封的等待口径在 body（data.retry_after），头缺失时从 body 抽取。
-				if d, ok := parseQueueRetryAfter(raw); ok {
-					ue.RetryAfter = d
-				}
-			}
+			ue.readChatPolicy(resp.Header, raw)
 			return nil, resp.StatusCode, raw, nil, ue
 		}
 		// Always release the child request context, even with idle monitoring disabled.
 		if c.IdleTimeout <= 0 {
 			return &cancelBody{ReadCloser: resp.Body, cancel: cancel}, resp.StatusCode, nil, redactScope, nil
 		}
-		return monitorBody(resp.Body, c.IdleTimeout, cancel), resp.StatusCode, nil, redactScope, nil
+		monitored := monitorBody(resp.Body, c.IdleTimeout, cancel)
+		if b, ok := monitored.(*idleMonitoringBody); ok {
+			b.firstLimit = hdrTimeout
+		}
+		return monitored, resp.StatusCode, nil, redactScope, nil
 	}
 	panic("unreachable: chatPaths is never empty") // for range 空集时编译器仍要求兜底 return；chatPaths 恒非空（构造保证），永不触达
 }

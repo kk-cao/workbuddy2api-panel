@@ -22,6 +22,8 @@ func WithStreamReport(report *StreamReport) StreamOption {
 }
 
 type callParts struct {
+	checking bool
+	cursor   session.ReceiptCursor
 	name, id string
 	named    bool
 	args     bytes.Buffer
@@ -35,6 +37,7 @@ type choiceCalls struct {
 
 type toolStream struct {
 	history   session.ToolReceipts
+	pending   int
 	review    bool
 	choices   map[int]*choiceCalls
 	remaining int
@@ -63,7 +66,7 @@ func (s *toolStream) observe(choice int, tc map[string]any) {
 	if part == nil && id != "" {
 		part = c.byID[id]
 	}
-	if !indexed && id == "" {
+	if !indexed && (id == "" || (part == nil && c.last != nil && c.last.id == "")) {
 		part = c.last
 	}
 	if part == nil {
@@ -78,11 +81,6 @@ func (s *toolStream) observe(choice int, tc map[string]any) {
 	if id != "" {
 		c.byID[id] = part
 		part.id = id
-	}
-	if len(s.history) > 0 {
-		if _, known := s.history[part.id]; known || part.id == "" {
-			s.review = true
-		}
 	}
 	c.last = part
 	fn, _ := tc["function"].(map[string]any)
@@ -100,6 +98,19 @@ func (s *toolStream) observe(choice int, tc map[string]any) {
 		}
 		s.remaining -= len(args)
 		part.args.WriteString(args)
+
+	}
+	if len(s.history) > 0 {
+		pending := s.history.Pending(part.id, part.name, part.args.Bytes(), &part.cursor)
+		if pending != part.checking {
+			if pending {
+				s.pending++
+			} else {
+				s.pending--
+			}
+			part.checking = pending
+		}
+		s.review = s.pending > 0
 	}
 }
 
@@ -148,56 +159,66 @@ func HasToolOutput(obj map[string]any) bool {
 
 // A client should check the existing tool result before retrying this turn.
 var ErrToolReplay = errors.New("tool call already has a result in this turn")
+var ErrToolUnknown = errors.New("previous tool result is uncertain; check its effects before retrying")
 var ErrToolReviewLimit = errors.New("ambiguous tool call exceeded replay verification buffer")
 
 func WithToolReceipts(receipts session.ToolReceipts) StreamOption {
 	return func(o *streamOptions) { o.receipts = receipts }
 }
 
-func RepeatsTool(resp map[string]any, receipts session.ToolReceipts) bool {
+func receiptError(receipts session.ToolReceipts, id, name string, args []byte) error {
+	if !receipts.Matches(id, name, args) {
+		return nil
+	}
+	if receipts[id].Unknown {
+		return ErrToolUnknown
+	}
+	return ErrToolReplay
+}
+func CheckToolReceipts(resp map[string]any, receipts session.ToolReceipts) error {
 	if len(receipts) == 0 {
-		return false
+		return nil
 	}
 	choices, _ := resp["choices"].([]any)
 	for _, v := range choices {
 		choice, _ := v.(map[string]any)
 		msg, _ := choice["message"].(map[string]any)
-		check := func(call map[string]any) bool {
+		check := func(call map[string]any) error {
 			id, _ := call["id"].(string)
-			if _, known := receipts[id]; !known {
-				return false
+			if _, ok := receipts[id]; !ok {
+				return nil
 			}
 			fn, _ := call["function"].(map[string]any)
 			name, _ := fn["name"].(string)
 			args, _ := fn["arguments"].(string)
-			return receipts.Matches(id, name, []byte(args))
+			return receiptError(receipts, id, name, []byte(args))
 		}
 		switch calls := msg["tool_calls"].(type) {
 		case []map[string]any:
 			for _, call := range calls {
-				if check(call) {
-					return true
+				if err := check(call); err != nil {
+					return err
 				}
 			}
 		case []any:
-			for _, raw := range calls {
-				call, _ := raw.(map[string]any)
-				if check(call) {
-					return true
+			for _, v := range calls {
+				call, _ := v.(map[string]any)
+				if err := check(call); err != nil {
+					return err
 				}
 			}
 		}
 	}
-	return false
+	return nil
 }
 
-func (s *toolStream) repeatsTool() bool {
+func (s *toolStream) receiptError() error {
 	for _, choice := range s.choices {
 		for id, part := range choice.byID {
-			if s.history.Matches(id, part.name, part.args.Bytes()) {
-				return true
+			if err := receiptError(s.history, id, part.name, part.args.Bytes()); err != nil {
+				return err
 			}
 		}
 	}
-	return false
+	return nil
 }

@@ -54,6 +54,8 @@ func AnalyzeRequest(body []byte) (Analysis, error) {
 		Tools             []declaredTool  `json:"tools"`
 		Functions         []namedFunction `json:"functions"`
 		Messages          []struct {
+			Executed     *bool           `json:"executed"`
+			IsError      bool            `json:"is_error"`
 			ToolID       string          `json:"tool_call_id"`
 			Role         string          `json:"role"`
 			Content      json.RawMessage `json:"content"`
@@ -94,7 +96,7 @@ func AnalyzeRequest(body []byte) (Analysis, error) {
 	}
 	// Search only the current turn. A normal new user message is a hard
 	// boundary, while a confirmed network continuation belongs to the old turn.
-	var results map[string]bool
+	var results map[string]resultState
 	for i := len(envelope.Messages) - 1; i >= 0; i-- {
 		m := envelope.Messages[i]
 		if m.Role == "user" {
@@ -105,16 +107,25 @@ func AnalyzeRequest(body []byte) (Analysis, error) {
 		}
 		if m.Role == "tool" && m.ToolID != "" && len(m.ToolID) <= 256 && len(results) < 64 {
 			if results == nil {
-				results = map[string]bool{}
+				results = map[string]resultState{}
 			}
-			results[m.ToolID] = true
+			if _, exists := results[m.ToolID]; !exists {
+				results[m.ToolID] = resultOf(m.Content, m.Executed, m.IsError)
+			}
 		}
 		if m.Role == "assistant" && len(results) > 0 {
 			for _, c := range m.Calls {
-				if !results[c.ID] || c.Function == nil || len(a.Completed) >= 64 {
+				state, hasResult := results[c.ID]
+				if !hasResult || c.Function == nil || len(a.Completed) >= 64 {
 					continue
 				}
 				delete(results, c.ID)
+				if state == unexecutedResult {
+					continue
+				}
+				if _, newer := a.Completed[c.ID]; newer {
+					continue
+				}
 				var args string
 				if len(c.Function.Arguments) > 256<<10 || json.Unmarshal(c.Function.Arguments, &args) != nil {
 					continue
@@ -123,7 +134,7 @@ func AnalyzeRequest(body []byte) (Analysis, error) {
 					if a.Completed == nil {
 						a.Completed = ToolReceipts{}
 					}
-					a.Completed[c.ID] = fp
+					a.Completed[c.ID] = makeReceipt(c.Function.Name, args, fp, state)
 				}
 			}
 		}

@@ -57,6 +57,7 @@ func AggregateChecked(r io.Reader, tap *ExtraFieldsTap, toolNames *ToolNameMap, 
 }
 
 func aggregateReply(r io.Reader, tap *ExtraFieldsTap, toolNames *ToolNameMap, redact *RedactScope, requireTerminal bool) (map[string]any, error) {
+	progress := startProgress(r)
 	br := bufio.NewReaderSize(r, 64*1024)
 	var (
 		id, model     string
@@ -194,8 +195,9 @@ func aggregateReply(r io.Reader, tap *ExtraFieldsTap, toolNames *ToolNameMap, re
 					}
 				}
 				for _, chunk := range chunks {
+					progress.observe(chunk)
 					if requireTerminal && chunk["error"] != nil {
-						raw, _ := json.Marshal(map[string]any{"error": chunk["error"]})
+						raw, _ := json.Marshal(chunk)
 						return nil, FrameError(string(raw))
 					}
 					// 有效事件计数：仅 JSON 解析成功的数据帧计入（解析失败沿用静默 continue）。
@@ -612,6 +614,7 @@ func streamHintImpl(w io.Writer, r io.Reader, hintFn func(string) string, o stre
 	}
 	fl, _ := w.(http.Flusher)
 
+	progress := startProgress(r)
 	tools := toolStream{history: o.receipts}
 	var sawDone, sawFinish bool
 
@@ -644,8 +647,26 @@ func streamHintImpl(w io.Writer, r io.Reader, hintFn func(string) string, o stre
 	// Never deliver an unverified partial operation on a read/stream error.
 	var heldTools []string
 	heldBytes := 0
+	flushTools := func() error {
+		if len(heldTools) > 0 && o.report != nil {
+			o.report.ToolOutput = true
+		}
+		for _, payload := range heldTools {
+			if err := sendSSE(payload); err != nil {
+				return err
+			}
+		}
+		heldTools = nil
+		heldBytes = 0
+		return nil
+	}
 	writeSSE := func(payload string) error {
 		if !tools.review {
+			if len(heldTools) > 0 {
+				if err := flushTools(); err != nil {
+					return err
+				}
+			}
 			return sendSSE(payload)
 		}
 		heldBytes += len(payload)
@@ -841,6 +862,9 @@ func streamHintImpl(w io.Writer, r io.Reader, hintFn func(string) string, o stre
 	// 仅 JSON 解析成功时计数记为一次有效转发（JSON 解析失败照常降级原样写出，但不计数）。
 	var writeFrame func(string) (int, error)
 	writeFrame = func(payload string) (int, error) {
+		if sawErrorFrame {
+			return 0, nil
+		}
 		var obj map[string]any
 		if json.Unmarshal([]byte(payload), &obj) != nil {
 			if parts := SplitConcatenatedJSON(payload); len(parts) > 1 {
@@ -868,6 +892,7 @@ func streamHintImpl(w io.Writer, r io.Reader, hintFn func(string) string, o stre
 			}
 			return 0, nil
 		}
+		progress.observe(obj)
 		if o.onChunk != nil {
 			o.onChunk(obj)
 		}
@@ -920,6 +945,9 @@ readLoop:
 			validFrames += n
 			if werr != nil {
 				return werr
+			}
+			if sawErrorFrame {
+				break readLoop
 			}
 		case trimmed != "":
 			// 注释/其他行：原样透传
@@ -988,16 +1016,11 @@ readLoop:
 		}
 	}
 	if len(heldTools) > 0 && !sawErrorFrame && !orphanFail && (sawDone || sawFinish) && !tools.incomplete() {
-		if tools.repeatsTool() {
-			return ErrToolReplay
+		if err := tools.receiptError(); err != nil {
+			return err
 		}
-		if o.report != nil {
-			o.report.ToolOutput = true
-		}
-		for _, payload := range heldTools {
-			if err := sendSSE(payload); err != nil {
-				return err
-			}
+		if err := flushTools(); err != nil {
+			return err
 		}
 	}
 	if orphanFail {

@@ -185,19 +185,11 @@ func FrameError(payload string) *Error {
 		if kind == ErrUpstreamBusy {
 			ue.Status = http.StatusServiceUnavailable
 		}
-		var frame struct {
-			Error json.RawMessage `json:"error"`
-		}
-		if json.Unmarshal([]byte(payload), &frame) == nil {
-			ue.RetryAfter, _ = parseQueueRetryAfter(frame.Error)
-		}
-		if ue.RetryAfter == 0 {
-			ue.RetryAfter, _ = parseQueueRetryAfter([]byte(payload))
-		}
 	case ErrAccountFault:
 		if IsAccountRestriction(payload) {
 			ue.Status = http.StatusForbidden
 		}
 	}
+	ue.readChatPolicy(nil, []byte(payload))
 	return ue
 }

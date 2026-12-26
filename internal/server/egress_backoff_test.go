@@ -131,7 +131,7 @@ func TestEgressStreakSeparatedByRealm(t *testing.T) {
 }
 
 func TestChatQueueWaiting6020WaitsOnceThenRescuesAndReleasesSlot(t *testing.T) {
-	const body6020 = `{"code":6020,"msg":"queue.waiting.title","requestId":"rid-6020","data":{"queue_position":2502,"queue_size":"999+","retry_after":40,"estimated_wait":12510}}`
+	const body6020 = `{"code":6020,"msg":"queue.waiting.title","requestId":"rid-6020","data":{"queue_position":2502,"queue_size":"999+","estimated_wait":12510}}`
 
 	origWait := busyWaitMax
 	busyWaitMax = 120 * time.Millisecond
@@ -202,7 +202,7 @@ func TestChatQueueWaiting6020WaitsOnceThenRescuesAndReleasesSlot(t *testing.T) {
 }
 
 func TestChatQueueWaiting6020FallsThroughTo503AfterSecondBusy(t *testing.T) {
-	const body6020 = `{"code":6020,"msg":"queue.waiting.title","requestId":"rid-6020-2","data":{"queue_position":3000,"queue_size":"999+","retry_after":40}}`
+	const body6020 = `{"code":6020,"msg":"queue.waiting.title","requestId":"rid-6020-2","data":{"queue_position":3000,"queue_size":"999+"}}`
 
 	origWait := busyWaitMax
 	busyWaitMax = 10 * time.Millisecond
@@ -241,8 +241,7 @@ func TestChatQueueWaiting6020FallsThroughTo503AfterSecondBusy(t *testing.T) {
 	}
 }
 
-// Supply the real delay in milliseconds instead of relying on the gateway
-// to truncate the fixture's 40-second queue delay for a fast test.
+// Use a short millisecond delay in the fixture. Conflicting waits are tested separately.
 func setQueueWaitHint(c *upstream.Client, ms string) {
 	next := c.HTTP.Transport
 	c.HTTP.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
