@@ -22,20 +22,22 @@
     "soft_rate_max": "2h"
   },
   "schedule": {
-    "checkin_hours": [9, 21],
+    "minimal_background": true,
+    "checkin_hours": [9],
     "growth_hours": [1],
     "travel_hours": [9, 21],
     "activity_hours": [10],
     "keepalive_hours": [22],
     "blackcat_hours": [23],
     "checkin_enabled": true,
-    "growth_enabled": true,
-    "travel_enabled": true,
-    "activity_enabled": true,
+    "growth_enabled": false,
+    "travel_enabled": false,
+    "activity_enabled": false,
     "keepalive_enabled": true,
-    "blackcat_enabled": true,
+    "blackcat_enabled": false,
+    "task_sweep_enabled": false,
     "balance_refresh_enabled": true,
-    "balance_refresh_minutes": 5,
+    "balance_refresh_minutes": 30,
     "include_disabled_in_tasks": false
   },
   "global": {

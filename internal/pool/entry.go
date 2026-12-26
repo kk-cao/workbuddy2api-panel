@@ -234,9 +234,9 @@ type entry struct {
 	coolKind       CoolKind
 	until          time.Time // 冷却截止（即时冷却：CoolSoft 429 / CoolHard 余额耗尽）
 	disabled       bool
-	// paused 暂停选号：与 disabled 正交。置位后退出选号候选（healthy 判否），
-	// 但保号任务遍历只按 Disabled 过滤，故 paused 号天然继续参与签到 / 活跃上报 /
-	// 保活 / 余额刷新。持久化（state.json），跨重启不丢。
+	// 暂停选号也暂停后台请求，恢复选号不清除上游要求的等待时间。
+	maintenanceUntil time.Time
+	balanceObservedAt time.Time // successful reconciliation, never a local debit
 	paused         bool
 	reason         string
 	lastUsed       time.Time // 最近被选中时刻（防并发撞号）
@@ -462,6 +462,7 @@ type stateAccount struct {
 	CreditsTotal int64     `json:"credits_total,omitempty"`
 	Disabled     bool      `json:"disabled"`
 	Paused       bool      `json:"paused,omitempty"`
+	MaintenanceUntil *time.Time `json:"maintenance_until,omitempty"`
 	Reason       string    `json:"reason,omitempty"`
 	Until        time.Time `json:"until,omitempty"`
 	CoolKind     CoolKind  `json:"cool_kind"`

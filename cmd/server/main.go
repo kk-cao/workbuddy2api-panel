@@ -34,7 +34,7 @@ import (
 )
 
 // appVersion 网关版本（fork 版：面板 + 任务体系），透出到 /panel/api/overview。
-const appVersion = "1.14.0-rc.5"
+const appVersion = "1.14.0-rc.6"
 
 // usagePathFor 由 state 文件路径推出用量文件路径：同目录、文件名 usage.json。
 // 这样 config 里改 state_file 时用量数据跟着走，不需要额外配置项。
@@ -216,8 +216,6 @@ func main() {
 		KeepaliveDisabled:  !cfg.Schedule.KeepaliveEnabled,
 		BlackcatDisabled:   !cfg.Schedule.BlackcatEnabled,
 		GrowthDisabled:     !cfg.Schedule.GrowthEnabled,
-		// 保号类四任务是否覆盖禁用账号（缺省 false = 禁用即跳过，保持既有行为）。
-		IncludeDisabledInTasks:     cfg.Schedule.IncludeDisabledInTasks,
 		JitterMinutes:              cfg.Schedule.JitterMinutes,
 		AccountSpreadMinutes:       cfg.Schedule.AccountSpreadMinutes,
 		AccountSpreadMinGapSeconds: cfg.Schedule.AccountSpreadMinGapSeconds,
@@ -263,8 +261,8 @@ func main() {
 	case cfg.TaskSweepInterval > 0:
 		log.Printf("任务补领清扫：每 %s（补领已达标未领的成长任务奖励）", cfg.TaskSweepInterval)
 	}
-	if cfg.Schedule.IncludeDisabledInTasks {
-		log.Printf("保号任务覆盖禁用账号（schedule.include_disabled_in_tasks=true）：禁用号仍签到 / 活跃 / 保活 / 刷新余额，但不参与选号")
+	if cfg.Schedule.MinimalBackground {
+		log.Printf("精简后台排程已启用，自动签到最多每天一次，余额轮询间隔至少 30 分钟")
 	}
 	if cfg.Schedule.JitterMinutes > 0 {
 		log.Printf("排程整点抖动：各任务在名义整点后 0-%d 分钟内确定性错开（schedule.jitter_minutes）", cfg.Schedule.JitterMinutes)
@@ -394,6 +392,8 @@ func main() {
 		ModelsHidden: cfg.Models.Hidden,
 	})
 
+	// Share the chat restriction gate with scheduled tasks, queued work and model warmup.
+	up.Maintenance = h
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	go sch.Run(ctx)
@@ -610,7 +610,6 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 		!newCfg.Schedule.GrowthEnabled)
 	sch.SetBalanceInterval(newCfg.BalanceRefreshInterval)
 	sch.SetTaskSweepInterval(newCfg.TaskSweepInterval)
-	sch.SetIncludeDisabledInTasks(newCfg.Schedule.IncludeDisabledInTasks)
 	sch.SetJitterAndSpread(newCfg.Schedule.JitterMinutes, newCfg.Schedule.AccountSpreadMinutes, newCfg.Schedule.AccountSpreadMinGapSeconds)
 
 	return changedRestartFields(oldCfg, newCfg), nil

@@ -44,7 +44,7 @@ func (c *Client) fetchAccountProfileWithTimeout(a *auth.Auth, timeout time.Durat
 	if ua := c.userAgent(a); ua != "" {
 		req.Header.Set("User-Agent", ua)
 	}
-	data, err := c.doJSON(req)
+	data, err := c.maintenanceJSON(a, req)
 	if err != nil {
 		return "", err
 	}

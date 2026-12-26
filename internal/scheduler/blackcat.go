@@ -50,6 +50,9 @@ func (s *Scheduler) runBlackcat(ctx context.Context, spread bool) {
 		if plan != nil && !plan.wait(ctx, st.UID) {
 			return
 		}
+		if !s.canMaintain(a) {
+			continue
+		}
 		need, err := s.cfg.Upstream.BlackcatNeed(a)
 		if err != nil {
 			log.Printf("blackcat %s: %v", logfmt.Label(a.UID, a.Nickname), err)

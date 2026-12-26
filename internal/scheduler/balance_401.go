@@ -33,8 +33,14 @@ func (s *Scheduler) noteBalanceAuthFailure(a *auth.Auth, uid string, probeErr er
 		s.logAuthSkipOnce(uid, label)
 		return
 	}
+	if !s.canMaintain(a) || upstream.MaintenanceStopped(probeErr) {
+		return
+	}
 	credGen := s.cfg.Pool.CredGen(uid)
 	rerr := s.cfg.Upstream.RefreshToken(a)
+	if rerr != nil {
+		s.cfg.Upstream.ObserveMaintenanceError(a, rerr)
+	}
 	if rerr == nil {
 		cleared := s.cfg.Pool.ClearSessionDeadForGen(uid, credGen)
 		if cleared {

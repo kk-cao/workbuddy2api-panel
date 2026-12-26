@@ -868,6 +868,9 @@ func (p *Panel) syncNicknames() {
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
+			if !p.cfg.Upstream.AllowMaintenance(j.a) {
+				return
+			}
 			nick, err := p.cfg.Upstream.FetchAccountProfile(j.a)
 			if err != nil {
 				mu.Lock()

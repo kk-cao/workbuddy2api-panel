@@ -166,7 +166,7 @@ func (p *Panel) tasksRunQueue(w http.ResponseWriter, r *http.Request) {
 	if body.Concurrency > 4 {
 		body.Concurrency = 4
 	}
-	started, total, seq, msg := p.startGrowthQueue(body.Concurrency, body.Growth)
+	started, total, seq, msg := p.startGrowthQueue(body.Concurrency, body.Growth, false)
 	switch {
 	case seq == -1:
 		writeErr(w, http.StatusConflict, msg)
@@ -181,7 +181,7 @@ func (p *Panel) tasksRunQueue(w http.ResponseWriter, r *http.Request) {
 // growth 时点共用核心）。返回 (started, total, seq, msg)：seq==-1 表示队列
 // 已在执行（冲突）；started=false 时 msg 为无可执行待办的说明。并发夹取
 // [1,4]；growth 开关同 HTTP 入参语义。
-func (p *Panel) startGrowthQueue(concurrency int, growth bool) (started bool, total int, seq int, msg string) {
+func (p *Panel) startGrowthQueue(concurrency int, growth, scheduled bool) (started bool, total int, seq int, msg string) {
 	if concurrency < 1 {
 		concurrency = 1
 	}
@@ -207,11 +207,11 @@ func (p *Panel) startGrowthQueue(concurrency int, growth bool) (started bool, to
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	for _, st := range states {
-		if st.Disabled {
+		if st.Disabled || st.Paused {
 			continue
 		}
 		a := p.cfg.Pool.AuthByUID(st.UID)
-		if a == nil {
+		if !p.canRunGrowth(a, scheduled) {
 			continue
 		}
 		wg.Add(1)
@@ -292,7 +292,7 @@ func (p *Panel) startGrowthQueue(concurrency int, growth bool) (started bool, to
 	seq = q.seq
 	q.mu.Unlock()
 
-	go p.runQueueItems(accts, items, concurrency)
+	go p.runQueueItems(accts, items, concurrency, scheduled)
 	log.Printf("panel: 队列启动：%d 项（并发 %d，成长 %v）", len(items), concurrency, growth)
 	return true, len(items), seq, ""
 }
@@ -302,7 +302,7 @@ func (p *Panel) startGrowthQueue(concurrency int, growth bool) (started bool, to
 // 每日零点解锁一环，此前只能手动扫描推进；此回调让链条每天自动走一环。
 // 异步执行（startGrowthQueue 启动 goroutine 即返），已在跑/无待办安全跳过。
 func (p *Panel) RunGrowthQueueOnce() {
-	started, total, _, _ := p.startGrowthQueue(1, true)
+	started, total, _, _ := p.startGrowthQueue(1, true, true)
 	if started {
 		log.Printf("panel: 定时成长任务队列已启动（%d 项）", total)
 	}
@@ -310,7 +310,12 @@ func (p *Panel) RunGrowthQueueOnce() {
 
 // runQueueItems 队列执行主体：按账号分组，账号内串行（per-account 锁），
 // 账号间并发（信号量）。每项结果写回队列状态。
-func (p *Panel) runQueueItems(accts []queueAccount, items []queueItem, concurrency int) {
+func (p *Panel) canRunGrowth(a *auth.Auth, scheduled bool) bool {
+	return (!scheduled || p.cfg.Scheduler != nil && p.cfg.Scheduler.ScheduledGrowthEnabled()) &&
+		p.cfg.Pool.CanMaintain(a) && p.cfg.Upstream.AllowMaintenance(a)
+}
+
+func (p *Panel) runQueueItems(accts []queueAccount, items []queueItem, concurrency int, scheduled bool) {
 	q := p.queue()
 	defer func() {
 		q.mu.Lock()
@@ -335,6 +340,12 @@ func (p *Panel) runQueueItems(accts []queueAccount, items []queueItem, concurren
 				return
 			}
 			defer p.unlockAccount(one.a.UID)
+			if !p.canRunGrowth(one.a, scheduled) {
+				p.queueSet(q, one.a.UID, func(it *queueItem) {
+					it.Status, it.Message = "skipped", "账号或定时任务已暂停"
+				})
+				return
+			}
 			// 前置：批量接受尚未接受的任务。上游对 not_accepted 的任务不计数——
 			// 面板「一键完成」一直有这步，队列路径此前漏了（表现为上报 200 但进度
 			// 一直 not_accepted、无法领奖）。失败不阻塞（行为事件才是进度判据）。
@@ -346,12 +357,16 @@ func (p *Panel) runQueueItems(accts []queueAccount, items []queueItem, concurren
 				if uid != one.a.UID {
 					continue
 				}
+				if !p.canRunGrowth(one.a, scheduled) {
+					p.queueMarkAt(i, "skipped", "账号或定时任务已暂停")
+					continue
+				}
 				p.queueMarkAt(i, "running", "")
 				var msg string
 				var err error
 				switch kind {
 				case "growth":
-					msg, err = p.runGrowthQueued(one.a, code)
+					msg, err = p.runGrowthQueued(one.a, code, scheduled)
 				}
 				if err != nil {
 					p.queueMarkAt(i, "error", err.Error())
@@ -422,7 +437,7 @@ func (p *Panel) acceptPendingTasks(a *auth.Auth) int {
 
 // runGrowthQueued 执行单个成长任务（动作 + 回读 + 自动领奖；与
 // accountTaskAuto 同语义，结果以文字返回）。
-func (p *Panel) runGrowthQueued(a *auth.Auth, code string) (string, error) {
+func (p *Panel) runGrowthQueued(a *auth.Auth, code string, scheduled bool) (string, error) {
 	act := autoActionFor(code)
 	if act == nil {
 		return "", fmt.Errorf("任务 %s 无自动动作", code)
@@ -439,15 +454,21 @@ func (p *Panel) runGrowthQueued(a *auth.Auth, code string) (string, error) {
 	if before.Claimed {
 		return "已完成（已领取）", nil
 	}
-	msg, err := act.run(p, a)
-	if err != nil {
-		return "", err
+	if before.Locked || !p.canRunGrowth(a, scheduled) {
+		return "任务已锁定或暂停", nil
 	}
-	var after *upstream.Task
-	if isMP {
-		after, _ = p.taskByCodeMP(a, code)
-	} else {
-		after, _ = p.taskByCodeWaiting(a, code)
+	// Completed tasks may still need a receipt. Never replay their actions.
+	after, msg := before, "任务已达标"
+	if !before.Claimable && (before.Target <= 0 || before.Current < before.Target) {
+		msg, err = act.run(p, a)
+		if err != nil {
+			return "", err
+		}
+		if isMP {
+			after, _ = p.taskByCodeMP(a, code)
+		} else {
+			after, _ = p.taskByCodeWaiting(a, code)
+		}
 	}
 	if after != nil && after.Claimable {
 		var credit, energy int64

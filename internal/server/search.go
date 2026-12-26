@@ -77,7 +77,15 @@ func (h *Handler) runSearch(ctx context.Context, query string, maxResults int, m
 		// token 临近过期先刷新：搜索与 chat 共用同一 accessToken，把过期 token
 		// 打到搜索端点会换回 401，被 applyErrorPolicy 当账号故障处置、误伤健康号。
 		credGen := h.cfg.Pool.CredGen(acct.UID)
-		if didRefresh, rerr := h.cfg.Upstream.RefreshTokenIfNeeded(acct, h.cfg.RefreshSkew); rerr != nil {
+		didRefresh, rerr := h.cfg.Upstream.RefreshTokenIfNeeded(acct, h.cfg.RefreshSkew)
+		if rerr != nil {
+			h.cfg.Upstream.ObserveMaintenanceError(acct, rerr)
+		}
+		if !h.cfg.Pool.DispatchStillAllowed(acct) {
+			h.cfg.Pool.Release(acct.UID)
+			return nil, &searchFailure{status: http.StatusForbidden, msg: "account no longer available after credential check"}
+		}
+		if rerr != nil {
 			var ue *upstream.Error
 			usable := upstream.SessionDeadButUsable(acct)
 			if st, ok := h.cfg.Pool.Status(acct.UID); ok && st.SessionDeadFails > 0 {

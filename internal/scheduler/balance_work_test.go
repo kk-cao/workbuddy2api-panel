@@ -66,8 +66,24 @@ func TestBackgroundBalanceSkipsBusyAndJoins(t *testing.T) {
 		t.Fatal("manual refresh did not finish")
 	}
 	calls := n.Load()
+	s.refreshBalances(context.Background(), true)
+	if n.Load() != calls {
+		t.Fatal("fresh manual snapshot should suppress idle polling")
+	}
 	s.RunBalanceRefreshNow()
 	if n.Load() <= calls {
 		t.Fatal("future lookups blocked")
+	}
+}
+
+func TestDisabledScheduleIgnoresStaleWake(t *testing.T) {
+	var growth atomic.Int32
+	p := pool.New("")
+	defer p.Close()
+	s := New(Config{Pool: p, GrowthHook: func() { growth.Add(1) }})
+	s.Reconfigure(nil, nil, nil, nil, nil, nil, true, true, true, true, true, true)
+	s.runBatch(context.Background(), []taskKind{taskGrowth, taskBlackcat, taskActivity, taskTravel})
+	if growth.Load() != 0 || s.ScheduledGrowthEnabled() {
+		t.Fatal("stale wake ran a disabled task")
 	}
 }

@@ -596,7 +596,7 @@ function renderAccounts(list) {
           '<button class="xs ghost" data-a="tasks" data-u="' + esc(s.uid) + '">任务</button>') +
         (frozen ? '<button class="xs primary" data-a="revive" data-u="' + esc(s.uid) + '">解冻</button>'
                 : (s.paused ? '<button class="xs primary" data-a="resume" data-u="' + esc(s.uid) + '">恢复选号</button>'
-                            : '<button class="xs ghost" data-a="pause" data-u="' + esc(s.uid) + '" title="' + (s.enterprise ? '退出选号，但照常保活 / 刷新额度' : '退出选号，但照常签到 / 活跃上报 / 保活 / 刷新余额') + '">暂停选号</button>')) +
+                            : '<button class="xs ghost" data-a="pause" data-u="' + esc(s.uid) + '" title="' + '暂停选号和后台维护' + '">暂停选号</button>')) +
         (s.disabled ? '' : '<button class="xs ghost" data-a="disable" data-u="' + esc(s.uid) + '">禁用</button>') +
         '<button class="xs ghost danger" data-a="remove" data-u="' + esc(s.uid) + '">移除</button>' +
       '</td></tr>';
@@ -650,7 +650,7 @@ async function loadOverview(quiet) {
     $('sHealthy').textContent = d.healthy;
     $('sCooling').textContent = d.cooling;
     $('sDisabled').textContent = d.disabled;
-    // 暂停选号单列（issue #125）：它只关选号、照常签到保活，与禁用是两种状态。
+    // 暂停和禁用均停止后台维护，恢复方式不同。
     if ($('sPaused')) $('sPaused').textContent = d.paused == null ? '-' : d.paused;
     const cs = calcCreditsSummary(d.accounts);
     const credEl = $('sCredits');
@@ -694,7 +694,7 @@ $('accBody').addEventListener('click', async ev => {
   if (!b) return;
   const u = b.dataset.u, a = b.dataset.a;
   if (a === 'remove' && !confirm('移除账号将删除池状态与 auths/ 下的凭证文件，且不可恢复。确认移除？')) return;
-  if (a === 'disable' && !confirm('禁用后该账号不再参与选号（保号任务默认也跳过），需手动解冻才能恢复。若只是想临时让位、仍要保号，请改用「暂停选号」。确认禁用？')) return;
+  if (a === 'disable' && !confirm('禁用后该账号停止选号和后台任务，需手动解冻才能恢复。确认禁用？')) return;
   b.disabled = true;
   try {
     if (a === 'checkin') {
@@ -711,7 +711,7 @@ $('accBody').addEventListener('click', async ev => {
       toast('已禁用', 'ok');
     } else if (a === 'pause') {
       await api('accounts/' + encodeURIComponent(u) + '/pause', { method: 'POST' });
-      toast('已暂停选号（签到 / 保活照常）', 'ok');
+      toast('已暂停选号和后台维护', 'ok');
     } else if (a === 'resume') {
       await api('accounts/' + encodeURIComponent(u) + '/resume', { method: 'POST' });
       toast('已恢复选号', 'ok');
@@ -1527,7 +1527,7 @@ const CFG_MAP = {
   jitter_minutes: ['schedule', 'jitter_minutes'],
   account_spread_minutes: ['schedule', 'account_spread_minutes'],
   account_spread_min_gap_seconds: ['schedule', 'account_spread_min_gap_seconds'],
-  include_disabled_in_tasks: ['schedule', 'include_disabled_in_tasks'],
+  minimal_background: ['schedule', 'minimal_background'],
   max_in_flight: ['pool', 'max_in_flight'], max_in_flight_global: ['pool', 'max_in_flight_global'],
   breaker_threshold: ['pool', 'breaker_threshold'],
   degrade_threshold: ['pool', 'degrade_threshold'], degrade_cooldown: ['pool', 'degrade_cooldown'],
@@ -3862,7 +3862,7 @@ function renderExpiry(d, fromSnapshot) {
 }
 
 /* 快照版到期提醒：不查上游，直接用 /overview 里的 credits_expiry_buckets。
-   后端每次余额刷新（默认每 5 分钟）按自然日聚合并写入 state.json，口径与
+   后端每次余额刷新（默认每 30 分钟）按自然日聚合并写入 state.json，口径与
    「检查」的逐包按日汇总完全相同；这里把批次还原成 packages 形态后直接复用
    expiryRowsHtml，因此排序/今天明天/日均需耗/7 天内合计/随后批次全部一致。
 
@@ -4001,7 +4001,7 @@ function expTierHeader(tier, count, weekSum) {
 }
 
 // snapshotNoteText 快照卡片的数据新鲜度标注。界面本身 5 秒轮询一次，但卡片数据
-// 只随余额后台刷新更新（默认每 5 分钟）——不标出来的话，5 秒级的界面刷新会让人
+// 只随余额后台刷新更新（默认每 30 分钟）——不标出来的话，5 秒级的界面刷新会让人
 // 误以为数据也是 5 秒级新鲜。放在 renderExpirySnapshot 之后：前端 harness 按
 // 「renderExpirySnapshot 起」切片求值，函数声明提升让它在同一切片内可用。
 function snapshotNoteText(count, d, disabledCount) {

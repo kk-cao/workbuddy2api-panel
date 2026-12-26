@@ -452,6 +452,7 @@ func (p *Pool) upsertLocked(a *auth.Auth) {
 		if e.a != nil && e.a != a {
 			if e.a.RefreshTokenValue() != a.RefreshTokenValue() || e.a.AccessTokenValue() != a.AccessTokenValue() {
 				e.credGen++
+				e.balanceObservedAt = time.Time{}
 				e.renewDead = false
 				e.renewDeadKind = ""
 				if e.sessionDeadFails != 0 {

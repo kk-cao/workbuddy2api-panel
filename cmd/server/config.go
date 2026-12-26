@@ -70,54 +70,32 @@ type Config struct {
 	} `json:"cooldown"`
 
 	Schedule struct {
-		CheckinHours   []int `json:"checkin_hours"`   // [9,21]
+		// 默认精简旧配置的实际排程。只影响运行时，不回写用户原始配置。
+		MinimalBackground bool `json:"minimal_background"`
+		CheckinHours   []int `json:"checkin_hours"`   // [9]
 		TravelHours    []int `json:"travel_hours"`    // [9,21]
 		ActivityHours  []int `json:"activity_hours"`  // [10]
 		KeepaliveHours []int `json:"keepalive_hours"` // [22]
 		BlackcatHours  []int `json:"blackcat_hours"`  // [23] 夜猫子窗口（23:00–08:00 计数）
 		GrowthHours    []int `json:"growth_hours"`    // [1] 成长任务队列（Sequential 族每日零点解锁，01:00 自动扫描执行）
-		// CheckinEnabled/TravelEnabled/ActivityEnabled/KeepaliveEnabled/BlackcatEnabled 显式禁用开关（缺省 true）。
-		//
-		// 为什么用独立 bool 而不是空数组/哨兵值表意"禁用"：
-		//   - 空数组与 null 在老语义里已被"未配置 → 回落默认"占用，改判会静默翻转
-		//     所有老 config 的行为（用户只想删掉一行，结果关掉了签到）；bool 缺省 true
-		//     则对老配置零影响，向后完全兼容。
-		//   - 开关与取值解耦：禁用时仍保留用户显式配的小时，重新启用无需补配。
-		//   - 无需猜测哨兵（[-1] 之类），非法小时一律报错并提示改用本开关。
-		// 旧 config 里的该键因 JSON 未知字段而自然忽略，不报错。
+		// 独立开关控制排程，小时数组为空时使用默认时间。
 		CheckinEnabled   bool `json:"checkin_enabled"`   // 缺省 true；false = 关签到
-		TravelEnabled    bool `json:"travel_enabled"`    // 缺省 true；false = 完全停猫猫旅行
-		ActivityEnabled  bool `json:"activity_enabled"`  // 缺省 true；false = 停活跃上报
+		TravelEnabled    bool `json:"travel_enabled"`    // 缺省 false；false = 完全停猫猫旅行
+		ActivityEnabled  bool `json:"activity_enabled"`  // 缺省 false；false = 停活跃上报
 		KeepaliveEnabled bool `json:"keepalive_enabled"` // 缺省 true；false = 关 token 保活
-		BlackcatEnabled  bool `json:"blackcat_enabled"`  // 缺省 true；false = 关夜猫子
-		GrowthEnabled    bool `json:"growth_enabled"`    // 缺省 true；false = 关成长任务自动排程
+		BlackcatEnabled  bool `json:"blackcat_enabled"`  // 缺省 false；false = 关夜猫子
+		GrowthEnabled    bool `json:"growth_enabled"`    // 缺省 false；false = 关成长任务自动排程
 
-		// IncludeDisabledInTasks 让「保号类」定时任务（签到 / 活跃上报 / token 保活 /
-		// 余额刷新）对**已禁用（disabled）**的账号也执行。
-		//
-		// 为什么需要它：面板「禁用」的语义是「不再参与选号」（见面板确认文案），但这四类
-		// 任务此前一律 `if st.Disabled { continue }`，等于把「停用流量」放大成「停止一切
-		// 上游保号行为」——被禁用的号拿不到签到积分、不续 token、余额也不再刷新；而
-		// ReenableIfCredits 明确不复活 disabled 账号（见 pool.state.go），于是签到这条唯一
-		// 的自动回血路径也断了，账号只能靠人工「解冻」回来。
-		//
-		// 对「一次只放开一个号、用禁用做流量开关」的轮换用法（同 IP 多号防风控），闲置
-		// 待命的号恰恰是最需要签到的那批——本开关即为该用法提供出口。
-		//
-		// 缺省 false = 保持既有行为，对老配置零影响。打开后禁用号仍会签到 / 保活，但
-		// **依旧不参与选号**：pool 选号侧的 disabled 过滤不受本开关影响。
+		// 兼容旧配置中的键。禁用的账号始终跳过。
 		IncludeDisabledInTasks bool `json:"include_disabled_in_tasks"`
 
 		// 余额后台周期刷新：两次签到时点之间 credits 也能保持新鲜（面板/状态观测用）。
 		// 解冻语义同签到（余额 > 0 的冷却账号自动解冻），但不做签到不刷 token。
 		BalanceRefreshEnabled bool `json:"balance_refresh_enabled"` // 缺省 true；false = 关闭
-		BalanceRefreshMinutes int  `json:"balance_refresh_minutes"` // 缺省 5；<=0 回落 5
+		BalanceRefreshMinutes int  `json:"balance_refresh_minutes"` // 缺省 30；精简排程下至少 30
 
-		// 任务补领清扫（issue #174）：周期把「已达标但未领奖」的成长任务领掉——
-		// 这条链路此前完全缺失（成长队列要求有自动动作、一键完成对达标任务直接跳过），
-		// 导致积分长期卡在 2000/2100/2300 上不去 4000。
-		// 只做 accept/claim 两条幂等请求，不跑任何行为链路；分钟级开销可忽略。
-		TaskSweepEnabled bool `json:"task_sweep_enabled"` // 缺省 true；false = 关闭
+		// 非精简模式下，任务补领需要单独启用。
+		TaskSweepEnabled bool `json:"task_sweep_enabled"`
 		TaskSweepMinutes int  `json:"task_sweep_minutes"` // 缺省 15；<=0 回落 15
 
 		// JitterMinutes 名义整点之后的确定性偏移窗口（分钟）。0 = 精确整点；缺省 15，上限 59。
@@ -320,7 +298,8 @@ func Default() *Config {
 	// 缺省 true 靠显式赋值实现（同 Schedule 开关）：JSON 里键缺席时字段保留此值，
 	// 只有显式 false 才关闭来源记录。
 	c.Logging.RequestClientInfo = true
-	c.Schedule.CheckinHours = []int{9, 21}
+	c.Schedule.MinimalBackground = true
+	c.Schedule.CheckinHours = []int{9}
 	c.Schedule.TravelHours = []int{9, 21}
 	c.Schedule.ActivityHours = []int{10}
 	c.Schedule.KeepaliveHours = []int{22}
@@ -329,14 +308,9 @@ func Default() *Config {
 	// 开关「缺省 true」靠这几行实现：Load 先取 Default() 再 json.Unmarshal 覆盖，
 	// 键缺席（或为 null）时字段原样保留 true，只有显式 false 才关。
 	c.Schedule.CheckinEnabled = true
-	c.Schedule.GrowthEnabled = true
-	c.Schedule.TravelEnabled = true
-	c.Schedule.ActivityEnabled = true
 	c.Schedule.KeepaliveEnabled = true
-	c.Schedule.BlackcatEnabled = true
 	c.Schedule.BalanceRefreshEnabled = true
-	c.Schedule.BalanceRefreshMinutes = 5
-	c.Schedule.TaskSweepEnabled = true
+	c.Schedule.BalanceRefreshMinutes = 30
 	c.Schedule.TaskSweepMinutes = 15
 	c.Schedule.JitterMinutes = 15
 	c.Schedule.AccountSpreadMinutes = 5
@@ -703,7 +677,7 @@ func (c *Config) normalize() error {
 	// 空数组与 null 反序列化后覆盖掉 Default() 的排程值（键缺席才保留），在此补齐。
 	// 空 = 未配置 → 回落默认；「禁用」一律走 *_enabled=false，两者互不混淆。
 	if len(c.Schedule.CheckinHours) == 0 {
-		c.Schedule.CheckinHours = []int{9, 21}
+		c.Schedule.CheckinHours = []int{9}
 	}
 	if len(c.Schedule.TravelHours) == 0 {
 		c.Schedule.TravelHours = []int{9, 21}
@@ -720,10 +694,26 @@ func (c *Config) normalize() error {
 	if len(c.Schedule.GrowthHours) == 0 {
 		c.Schedule.GrowthHours = []int{1}
 	}
-	// 余额后台刷新：启用时 minutes<=0 回落默认 5；关闭时 interval 保持 0（不启动）。
+	// Validate every supplied hour before selecting the first check-in slot.
+	if err := c.validateScheduleHours(); err != nil {
+		return err
+	}
+	c.Schedule.IncludeDisabledInTasks = false
+	if c.Schedule.MinimalBackground {
+		c.Schedule.GrowthEnabled = false
+		c.Schedule.ActivityEnabled = false
+		c.Schedule.BlackcatEnabled = false
+		c.Schedule.TravelEnabled = false
+		c.Schedule.TaskSweepEnabled = false
+		if c.Schedule.CheckinEnabled {
+			c.Schedule.CheckinHours = c.Schedule.CheckinHours[:1]
+		}
+		c.Schedule.BalanceRefreshMinutes = max(c.Schedule.BalanceRefreshMinutes, 30)
+	}
+	c.BalanceRefreshInterval, c.TaskSweepInterval = 0, 0
 	if c.Schedule.BalanceRefreshEnabled {
 		if c.Schedule.BalanceRefreshMinutes <= 0 {
-			c.Schedule.BalanceRefreshMinutes = 5
+			c.Schedule.BalanceRefreshMinutes = 30
 		}
 		c.BalanceRefreshInterval = time.Duration(c.Schedule.BalanceRefreshMinutes) * time.Minute
 	}
@@ -742,9 +732,6 @@ func (c *Config) normalize() error {
 	}
 	if c.Schedule.AccountSpreadMinGapSeconds < 0 || c.Schedule.AccountSpreadMinGapSeconds > 3600 {
 		return fmt.Errorf("schedule.account_spread_min_gap_seconds: %d 非法（0 = 仅随机，上限 3600）", c.Schedule.AccountSpreadMinGapSeconds)
-	}
-	if err := c.validateScheduleHours(); err != nil {
-		return err
 	}
 	return c.normalizePrompt()
 }

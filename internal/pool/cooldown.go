@@ -98,6 +98,7 @@ func (p *Pool) SetCreditsSnapshot(uid string, s CreditsSnapshot) {
 		expiring = credits
 	}
 	now := time.Now()
+	e.balanceObservedAt = now
 	buckets := sanitizeExpiryBuckets(s.ExpiryBuckets, now)
 	earliestAt, earliestRemaining := s.EarliestAt, s.EarliestRemaining
 	if len(buckets) > 0 {
@@ -172,6 +173,7 @@ func (p *Pool) ClearExpiringSnapshots() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for _, e := range p.byUID {
+		e.balanceObservedAt = time.Time{}
 		e.creditsExpiring = 0
 		e.creditsEarliestExpiry = time.Time{}
 		e.creditsEarliestRemaining = 0

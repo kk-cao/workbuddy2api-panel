@@ -801,6 +801,7 @@ type apiEnvelope struct {
 // Client 上游 HTTP 客户端。Base 字段可覆盖便于测试。
 type Client struct {
 	HTTP *http.Client
+	Maintenance MaintenancePolicy
 
 	// ChatHTTP 聊天 SSE 专用 client：无总时长上限（Timeout=0），首字节由
 	// Transport.ResponseHeaderTimeout 约束，流中空闲由 IdleTimeout 约束。
@@ -1251,13 +1252,9 @@ func (c *Client) webBase(a *auth.Auth) string {
 	return "https://www.workbuddy.cn"
 }
 
-// doJSON 发请求并解信封；HTTP 非 2xx 或业务 code != 0 时返回带 body 片段的 *Error。
+// doJSONAttempt 保留 token 请求写入阶段的跟踪。
 // body 读失败（连接中断/空闲掐流/截断）返回普通错误（非 *Error）——半截 body 不进
 // Classify，不参与账号惩罚（传输层故障不该喂熔断误罚号）。
-func (c *Client) doJSON(req *http.Request) (json.RawMessage, error) {
-	return c.doJSONAttempt(req, false)
-}
-
 func (c *Client) doJSONAttempt(req *http.Request, trackPreSend bool) (json.RawMessage, error) {
 	var wroteAny atomic.Bool
 	if trackPreSend {
@@ -1278,11 +1275,18 @@ func (c *Client) doJSONAttempt(req *http.Request, trackPreSend bool) (json.RawMe
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		return nil, fmt.Errorf("read body: %w", err)
+		cause := fmt.Errorf("read body: %w", err)
+		policy := &Error{Kind: ErrClient, Status: resp.StatusCode}
+		policy.readChatPolicy(resp.Header, nil)
+		if MaintenanceStopped(policy) {
+			return nil, &interruptedResponse{cause: cause, policy: policy}
+		}
+		return nil, cause
 	}
 	if resp.StatusCode >= 400 {
 		kind := Classify(resp.StatusCode, string(raw))
 		ue := &Error{Kind: kind, Status: resp.StatusCode, Msg: truncate(string(raw), 200)}
+		ue.readChatPolicy(resp.Header, raw)
 		var env apiEnvelope
 		if json.Unmarshal(raw, &env) == nil {
 			ue.Code = env.Code
@@ -1299,13 +1303,15 @@ func (c *Client) doJSONAttempt(req *http.Request, trackPreSend bool) (json.RawMe
 		if kind == ErrNone {
 			kind = ErrClient
 		}
-		return nil, &Error{
+		ue := &Error{
 			Kind:        kind,
 			Status:      resp.StatusCode,
 			Code:        env.Code,
 			Msg:         fmt.Sprintf("code=%d msg=%s", env.Code, truncate(env.Msg, 160)),
 			businessMsg: env.Msg,
 		}
+		ue.readChatPolicy(resp.Header, raw)
+		return nil, ue
 	}
 	return env.Data, nil
 }
@@ -1744,7 +1750,16 @@ func (c *Client) refreshTokenOnce(a *auth.Auth) error {
 // global realm：先打 /console/chat/completions，404/405 时同一 base 二次换 /v2/chat/completions
 // （上游新旧路径分叉，PLAN R9 fallback 顺序）。cn：/v2/chat/completions 现状不变。
 func (c *Client) ChatStream(a *auth.Auth, body []byte, clientIP string, meta ChatMeta) (rc io.ReadCloser, status int, respBody []byte, err error) {
-	return c.ChatStreamContext(context.Background(), a, body, clientIP, meta)
+	// Auxiliary task chats use this entry point. User chats have their own
+	// request context and per-model dispatch policy.
+	if !c.AllowMaintenance(a) {
+		return nil, 0, nil, maintenancePaused()
+	}
+	rc, status, respBody, err = c.ChatStreamContext(context.Background(), a, body, clientIP, meta)
+	if err != nil {
+		c.ObserveMaintenanceError(a, err)
+	}
+	return
 }
 
 // ChatStreamContext 同 ChatStream，但从 ctx 派生请求 context：调用方（handler）传入
@@ -2178,18 +2193,9 @@ func (c *Client) fetchEnterpriseModels(a *auth.Auth) ([]ModelInfo, error) {
 	c.CommonHeaders(req, a) // 复用共享请求头（Origin/Referer/UA/Accept/Content-Type）
 	// AccessToken 加锁快照（见 auth.AccessTokenValue：keepalive 刷新在 a.mu 内改写）。
 	req.Header.Set("Authorization", "Bearer "+a.AccessTokenValue())
-	resp, err := c.httpClientFor(authUID(a)).Do(req)
+	raw, err := c.readMaintenance(a, req, 1<<20, false)
 	if err != nil {
 		return nil, err
-	}
-	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		// 读失败 → 传输层错误（handler 侧该路径不 NoteError）。
-		return nil, fmt.Errorf("read body: %w", err)
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("models api status %d: %s", resp.StatusCode, truncate(string(raw), 120))
 	}
 	var env struct {
 		Code int `json:"code"`
@@ -2670,18 +2676,9 @@ func (c *Client) fetchV3ConfigModelMap(a *auth.Auth, ua string) (map[string]Mode
 	}
 	req.Header.Set("User-Agent", ua)
 	c.injectClientIdentityHeaders(req, a)
-	resp, err := c.httpClientFor(authUID(a)).Do(req)
+	raw, err := c.readMaintenance(a, req, 2<<20, false)
 	if err != nil {
 		return nil, err
-	}
-	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
-	if err != nil {
-		// 读失败 → 传输层错误：半截 body 不进解析（不罚号）。
-		return nil, fmt.Errorf("read body: %w", err)
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("v3/config status %d: %s", resp.StatusCode, truncate(string(raw), 120))
 	}
 	var env struct {
 		Code int `json:"code"`
@@ -2824,6 +2821,8 @@ func (c *Client) CreditPackages(a *auth.Auth) ([]CreditPackage, int64, int64, er
 	if a != nil && !a.IsEnterprise() && c.globalOn(a) {
 		if packs, left, total, err := c.globalCreditPackages(a, now); err == nil {
 			return packs, left, total, nil
+		} else if MaintenanceStopped(err) {
+			return nil, 0, 0, err
 		}
 	}
 	body := map[string]any{
@@ -3110,6 +3109,10 @@ func (c *Client) UserResourceSnapshot(a *auth.Auth, soon time.Duration) (remain,
 		if gerr == nil {
 			return rm, tt, ex, ea, er, bk, nil
 		}
+		if MaintenanceStopped(gerr) {
+			err = gerr
+			return
+		}
 		log.Printf("WARN: billing %s: global summary 失败，回落个人资源包路径: %v",
 			logfmt.Label(a.UID, nicknameOf(a)), gerr)
 	}
@@ -3319,18 +3322,20 @@ var errAlreadyCheckedIn = errors.New("already checked in")
 // 偶发上游 5xx（code 10000）做有界重试（见 retryBillingTransient）。
 func (c *Client) DailyCheckin(a *auth.Auth) error {
 	if c.globalOn(a) {
-		if st, err := c.GetCheckinActivityStatus(a); err == nil {
-			if !st.Active {
-				return &Error{Kind: ErrClient, Msg: "checkin activity inactive"}
-			}
-			if st.TodayCheckedIn {
-				return &Error{
-					Kind:        ErrClient,
-					Code:        1001,
-					Msg:         "code=1001 msg=already checked in",
-					businessMsg: "already checked in",
-					err:         errAlreadyCheckedIn,
-				}
+		st, err := c.GetCheckinActivityStatus(a)
+		if err != nil {
+			return err
+		}
+		if !st.Active {
+			return &Error{Kind: ErrClient, Msg: "checkin activity inactive"}
+		}
+		if st.TodayCheckedIn {
+			return &Error{
+				Kind:        ErrClient,
+				Code:        1001,
+				Msg:         "code=1001 msg=already checked in",
+				businessMsg: "already checked in",
+				err:         errAlreadyCheckedIn,
 			}
 		}
 	}

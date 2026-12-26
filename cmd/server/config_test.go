@@ -365,8 +365,7 @@ func TestRetiredTravelIntervalKeyIgnored(t *testing.T) {
 	}
 }
 
-// TestScheduleEnabledByDefault 四个任务的 enabled 开关默认均为 true：
-// 老 config 不写这些键，行为必须与从前完全一致。
+// Older files have no minimal_background setting. They should be quiet on upgrade.
 func TestScheduleEnabledByDefault(t *testing.T) {
 	c := Default()
 	if err := c.normalize(); err != nil {
@@ -376,9 +375,9 @@ func TestScheduleEnabledByDefault(t *testing.T) {
 		t.Errorf("enabled defaults want true/true, got %v/%v",
 			c.Schedule.CheckinEnabled, c.Schedule.KeepaliveEnabled)
 	}
-	if !c.Schedule.TravelEnabled || !c.Schedule.ActivityEnabled {
-		t.Errorf("travel/activity enabled defaults want true/true, got %v/%v",
-			c.Schedule.TravelEnabled, c.Schedule.ActivityEnabled)
+	if !c.Schedule.MinimalBackground || c.Schedule.GrowthEnabled || c.Schedule.ActivityEnabled ||
+		c.Schedule.BlackcatEnabled || c.Schedule.TravelEnabled || c.Schedule.TaskSweepEnabled {
+		t.Errorf("unexpected automated tasks: %+v", c.Schedule)
 	}
 	if len(c.Schedule.TravelHours) != 2 || c.Schedule.TravelHours[0] != 9 || c.Schedule.TravelHours[1] != 21 {
 		t.Errorf("travel_hours=%v want [9,21]", c.Schedule.TravelHours)
@@ -388,8 +387,7 @@ func TestScheduleEnabledByDefault(t *testing.T) {
 	}
 }
 
-// TestScheduleLegacyConfigKeepsRunning 老 config（只写签到/保活小时数组，无新键）加载后仍是启用态，
-// 新开关缺省 true、新 hours 回落默认——对老配置零影响。
+// Keep daily check-in and token maintenance from older configurations.
 func TestScheduleLegacyConfigKeepsRunning(t *testing.T) {
 	dir := t.TempDir()
 	fp := filepath.Join(dir, "c.json")
@@ -401,10 +399,10 @@ func TestScheduleLegacyConfigKeepsRunning(t *testing.T) {
 	if !c.Schedule.CheckinEnabled || !c.Schedule.KeepaliveEnabled {
 		t.Errorf("legacy config must stay enabled: %+v", c.Schedule)
 	}
-	if !c.Schedule.TravelEnabled || !c.Schedule.ActivityEnabled {
-		t.Errorf("new switches must default true on legacy config: %+v", c.Schedule)
+	if c.Schedule.TravelEnabled || c.Schedule.ActivityEnabled {
+		t.Errorf("unexpected tasks in legacy config: %+v", c.Schedule)
 	}
-	if len(c.Schedule.CheckinHours) != 2 {
+	if len(c.Schedule.CheckinHours) != 1 || c.Schedule.CheckinHours[0] != 9 {
 		t.Errorf("checkin_hours=%v", c.Schedule.CheckinHours)
 	}
 	// 新 hours 缺省 → 回落默认（非空）。
@@ -430,8 +428,8 @@ func TestScheduleExplicitDisable(t *testing.T) {
 		t.Errorf("want both disabled: %+v", c.Schedule)
 	}
 	// 小时数组仍回落默认值（禁用与默认值互不干扰：重新启用无需补配小时）。
-	if len(c.Schedule.CheckinHours) != 2 || c.Schedule.CheckinHours[0] != 9 || c.Schedule.CheckinHours[1] != 21 {
-		t.Errorf("checkin_hours=%v want default [9 21] even when disabled", c.Schedule.CheckinHours)
+	if len(c.Schedule.CheckinHours) != 1 || c.Schedule.CheckinHours[0] != 9 {
+		t.Errorf("checkin_hours=%v want default [9] even when disabled", c.Schedule.CheckinHours)
 	}
 	if len(c.Schedule.KeepaliveHours) != 1 || c.Schedule.KeepaliveHours[0] != 22 {
 		t.Errorf("keepalive_hours=%v want default [22] even when disabled", c.Schedule.KeepaliveHours)
@@ -536,8 +534,8 @@ func TestScheduleEmptyHoursFallsBackToDefault(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(c.Schedule.CheckinHours) != 2 || c.Schedule.CheckinHours[0] != 9 || c.Schedule.CheckinHours[1] != 21 {
-				t.Errorf("checkin_hours=%v want default [9 21]", c.Schedule.CheckinHours)
+			if len(c.Schedule.CheckinHours) != 1 || c.Schedule.CheckinHours[0] != 9 {
+				t.Errorf("checkin_hours=%v want default [9]", c.Schedule.CheckinHours)
 			}
 			if len(c.Schedule.KeepaliveHours) != 1 || c.Schedule.KeepaliveHours[0] != 22 {
 				t.Errorf("keepalive_hours=%v want default [22]", c.Schedule.KeepaliveHours)
@@ -551,8 +549,8 @@ func TestScheduleEmptyHoursFallsBackToDefault(t *testing.T) {
 			if !c.Schedule.CheckinEnabled || !c.Schedule.KeepaliveEnabled {
 				t.Errorf("empty hours must not imply disabled: %+v", c.Schedule)
 			}
-			if !c.Schedule.TravelEnabled || !c.Schedule.ActivityEnabled {
-				t.Errorf("empty hours must not imply disabled: %+v", c.Schedule)
+			if c.Schedule.TravelEnabled || c.Schedule.ActivityEnabled {
+				t.Errorf("empty hours must not turn on extra tasks: %+v", c.Schedule)
 			}
 		})
 	}
@@ -624,18 +622,18 @@ func TestWriteDefault(t *testing.T) {
 }
 
 func TestBalanceRefreshDefaults(t *testing.T) {
-	// 缺省：启用 + 30 分钟
+	// Personal mode defaults to 30 minutes, including old 5-minute schedules.
 	c := Default()
 	if err := c.normalize(); err != nil {
 		t.Fatal(err)
 	}
-	if !c.Schedule.BalanceRefreshEnabled || c.BalanceRefreshInterval != 5*time.Minute {
+	if !c.Schedule.BalanceRefreshEnabled || c.BalanceRefreshInterval != 30*time.Minute {
 		t.Errorf("default balance refresh: enabled=%v interval=%v", c.Schedule.BalanceRefreshEnabled, c.BalanceRefreshInterval)
 	}
 	// 显式配置 10 分钟
 	dir := t.TempDir()
 	fp := filepath.Join(dir, "c.json")
-	os.WriteFile(fp, []byte(`{"schedule":{"balance_refresh_minutes":10}}`), 0o600)
+	os.WriteFile(fp, []byte(`{"schedule":{"minimal_background":false,"balance_refresh_minutes":10}}`), 0o600)
 	c2, err := Load(fp)
 	if err != nil {
 		t.Fatal(err)
@@ -658,7 +656,7 @@ func TestBalanceRefreshDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c4.BalanceRefreshInterval != 5*time.Minute {
+	if c4.BalanceRefreshInterval != 30*time.Minute {
 		t.Errorf("fallback interval=%v want 30m", c4.BalanceRefreshInterval)
 	}
 }

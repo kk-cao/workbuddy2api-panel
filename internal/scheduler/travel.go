@@ -77,6 +77,9 @@ func (s *Scheduler) runTravel(ctx context.Context, spread bool) {
 				return
 			}
 		}
+		if !s.canMaintain(a) {
+			continue
+		}
 		first = false
 		s.travelOne(a)
 	}

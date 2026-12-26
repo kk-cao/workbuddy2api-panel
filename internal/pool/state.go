@@ -197,7 +197,7 @@ func (p *Pool) Revive(uid string) bool {
 	return true
 }
 
-// Pause 暂停选号：账号退出选号候选，但**照常参与**签到 / 活跃上报 / 保活 / 余额刷新。
+// Pause 暂停选号及维护请求。恢复时仍尊重上游等待时间。
 // 与 Disable 的区别：不写 reason、不清冷却域、不重置任何计数——账号是「临时让位」
 // 而非「判死」，故无需重登或人工解冻，Resume 即可立刻恢复。
 // uid 不存在返回 false（供调用方区分"账号不存在"与"已暂停"）。
@@ -278,6 +278,7 @@ func (p *Pool) NoteSuccess(uid string) {
 	if e, ok := p.byUID[uid]; ok {
 		e.successCount++
 		e.lastSuccess = time.Now()
+		e.balanceObservedAt = time.Time{}
 		e.fails = 0
 		e.retryCount = 0
 		e.breakerUntil = time.Time{}

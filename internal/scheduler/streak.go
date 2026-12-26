@@ -46,6 +46,9 @@ func (s *Scheduler) runStreakBonus(ctx context.Context, pace bool) {
 				return
 			}
 		}
+		if !s.canMaintain(a) {
+			continue
+		}
 		first = false
 		s.streakBonusAccount(a)
 	}

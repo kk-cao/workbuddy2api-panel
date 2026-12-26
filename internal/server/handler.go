@@ -1120,7 +1120,17 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 
 		// token 临近过期 → 先 refresh（失败冷却换号；RT 判死但 AT 仍有效且未确认 401 时标不可续期继续本次请求）
 		credGen := h.cfg.Pool.CredGen(acct.UID)
-		if didRefresh, err := h.cfg.Upstream.RefreshTokenIfNeeded(acct, h.cfg.RefreshSkew); err != nil {
+		didRefresh, refreshErr := h.cfg.Upstream.RefreshTokenIfNeeded(acct, h.cfg.RefreshSkew)
+		if refreshErr != nil {
+			h.cfg.Upstream.ObserveMaintenanceError(acct, refreshErr)
+		}
+		if !h.cfg.Pool.DispatchStillAllowed(acct) {
+			w.Header().Set("X-Should-Retry", "false")
+			writeOpenAIError(w, http.StatusForbidden, "account_unavailable", "account no longer available after credential check")
+			st.status, st.outcome = http.StatusForbidden, reqlog.OutcomeHTTPError
+			return
+		}
+		if err := refreshErr; err != nil {
 			var ue *upstream.Error
 			usable := upstream.SessionDeadButUsable(acct)
 			if st, ok := h.cfg.Pool.Status(acct.UID); ok && st.SessionDeadFails > 0 {
@@ -1238,6 +1248,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			restricted := kind == upstream.ErrAccountFault && upstream.IsAccountRestriction(string(respBody))
 			queueWait := kind == upstream.ErrUpstreamBusy && status == 429 && !uerr.NoRetry && probe == nil && upstream.QueueWaiting(respBody)
 			if !queueWait && (probe != nil || uerr.NoRetry || restricted || status == 403 || status == 429 || kind == upstream.ErrSoftRate || uerr.RetryAfter > 0) {
+				h.pauseMaintenanceOnChatError(acct, uerr)
 				incident.note(&h.dispatch, st.realm, bareModel, uerr)
 				if kind != upstream.ErrClient {
 					h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel, uerr)
@@ -1583,6 +1594,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					h.channelRescue.forget(rescueKeyOf())
 					chRescueInvalidated = true
 				}
+				h.pauseMaintenanceOnChatError(acct, frameErr)
 				h.applyErrorPolicy(acct.UID, kind, errFrame, bareModel, frameErr)
 				if upstream.IsAccountRestriction(errFrame) {
 					h.noteAccountRestriction(acct.Realm(), acct.UID)
@@ -1741,6 +1753,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			var aggErr *upstream.Error
 			if errors.As(err, &aggErr) {
 				incident.note(&h.dispatch, st.realm, bareModel, aggErr)
+				h.pauseMaintenanceOnChatError(acct, aggErr)
 				h.applyErrorPolicy(acct.UID, aggErr.Kind, aggErr.Msg, bareModel, aggErr)
 				if upstream.IsAccountRestriction(aggErr.Msg) {
 					h.noteAccountRestriction(acct.Realm(), acct.UID)

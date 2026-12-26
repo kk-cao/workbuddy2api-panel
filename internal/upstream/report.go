@@ -38,7 +38,7 @@ func (c *Client) billingJSON(a *auth.Auth, method, path string, body any) (json.
 		return nil, err
 	}
 	c.BillingHeaders(req, a)
-	return c.doJSON(req)
+	return c.maintenanceJSON(a, req)
 }
 
 // billingMeterJSON 仅对 /billing/meter 族端点（get-user-resource / daily-checkin）
@@ -54,7 +54,7 @@ func (c *Client) billingMeterJSON(a *auth.Auth, paths []string, method string, b
 		lastErr = err
 		// 仅 404 换路径（路径不存在才值得 fallback）；其他错误直接返回。
 		var ue *Error
-		if !errors.As(err, &ue) || ue.Kind != ErrNotFound || i == len(paths)-1 {
+		if MaintenanceStopped(err) || !errors.As(err, &ue) || ue.Kind != ErrNotFound || i == len(paths)-1 {
 			return nil, err
 		}
 	}
@@ -70,7 +70,7 @@ var billingRetryDelay = 2 * time.Second
 // code: 500"）或网络层错误（非 *Error 的传输失败）。业务错误（code!=0 的
 // 已签到/参数错、4xx、限流）不重试——重试只会原样再失败一次。
 func isTransientBillingErr(err error) bool {
-	if err == nil {
+	if err == nil || MaintenanceStopped(err) {
 		return false
 	}
 	var ue *Error

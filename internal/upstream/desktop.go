@@ -185,7 +185,7 @@ func (c *Client) ReportDesktopEvent(a *auth.Auth, events ...DesktopEvent) error 
 		req.Header.Set("X-User-Id", a.UID)
 	}
 	c.injectDeviceToken(req, a)
-	_, err = c.doJSON(req)
+	_, err = c.maintenanceJSON(a, req)
 	return err
 }
 
@@ -288,7 +288,7 @@ func (c *Client) SetAppearanceTheme(a *auth.Auth, resourceKey string) error {
 	}
 	c.injectDeviceToken(req, a)
 	c.injectCodeBuddyRequest(req)
-	_, err = c.doJSON(req)
+	_, err = c.maintenanceJSON(a, req)
 	return err
 }
 
@@ -357,7 +357,7 @@ func (c *Client) ReportWebEvent(a *auth.Auth, eventCode, pageURL, elementID, ele
 	if a.UID != "" {
 		req.Header.Set("X-User-Id", a.UID)
 	}
-	_, err = c.doJSON(req)
+	_, err = c.maintenanceJSON(a, req)
 	return err
 }
 
@@ -472,7 +472,7 @@ func (c *Client) MarketExpertList(a *auth.Auth, expertType string) ([]MarketExpe
 	var out struct {
 		Experts []MarketExpert `json:"experts"`
 	}
-	data, err := c.doJSON(req)
+	data, err := c.maintenanceJSON(a, req)
 	if err != nil {
 		return nil, err
 	}
@@ -536,7 +536,7 @@ func (c *Client) DesktopChatWithExpert(a *auth.Auth, expertID string) (conversat
 			fmt.Printf("[dbg] %s: %s\n", k, req.Header.Get(k))
 		}
 	}
-	resp, err := c.httpClientFor(authUID(a)).Do(req)
+	resp, err := c.maintenanceRequest(a, req)
 	if err != nil {
 		return "", "", err
 	}
@@ -545,8 +545,8 @@ func (c *Client) DesktopChatWithExpert(a *auth.Auth, expertID string) (conversat
 		fmt.Printf("[dbg] status=%d enc=%q\n", resp.StatusCode, resp.Header.Get("Content-Encoding"))
 	}
 	if resp.StatusCode != 200 {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 200))
-		return "", "", fmt.Errorf("chat http %d: %s", resp.StatusCode, b)
+		b, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		return "", "", c.maintenanceError(a, resp, b, readErr, apiEnvelope{})
 	}
 	// 从 SSE 流抓第一个 data.id 作为服务端 requestId（读干流避免残留连接）。
 	buf := make([]byte, 0, 1<<20)

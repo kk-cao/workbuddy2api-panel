@@ -12,7 +12,6 @@ package upstream
 import (
 	"encoding/json"
 	"fmt"
-	"io"
 	"log"
 	"net/http"
 	"sort"
@@ -277,6 +276,9 @@ func (c *Client) probeGlobalModels(a *auth.Auth) (names []string, infos []ModelI
 		for _, path := range globalModelsProbePaths {
 			names, infos, perr := c.globalModelsOnce(a, path)
 			if perr != nil {
+				if MaintenanceStopped(perr) {
+					return probeResult{err: perr}
+				}
 				lastErr = perr
 				continue
 			}
@@ -288,6 +290,9 @@ func (c *Client) probeGlobalModels(a *auth.Auth) (names []string, infos []ModelI
 	personalOnly := a == nil || !a.IsEnterprise()
 	if personalOnly {
 		v3Desktop = <-probeV3(c.modelsProbeUA(a))
+		if MaintenanceStopped(v3Desktop.err) {
+			return nil, nil, nil, nil, v3Desktop.err
+		}
 		if v3Desktop.err != nil || (len(v3Desktop.names) == 0 && len(v3Desktop.infos) == 0) {
 			// 个人号 /v3/config 失败时降级尝试企业端点（成功时不再打 /console/enterprises/personal/models 免 500 HTML 告警）
 			enterprise = probeEnterprise()
@@ -519,18 +524,9 @@ func (c *Client) globalModelsOnce(a *auth.Auth, path string) ([]string, []ModelI
 	c.CommonHeaders(req, a) // 共享请求头（Origin/Referer/UA），与 FetchModels 同款
 	// AccessToken 加锁快照（见 auth.AccessTokenValue：keepalive 刷新在 a.mu 内改写）。
 	req.Header.Set("Authorization", "Bearer "+a.AccessTokenValue())
-	resp, err := c.httpClientFor(authUID(a)).Do(req)
+	raw, err := c.readMaintenance(a, req, 1<<20, false)
 	if err != nil {
 		return nil, nil, err
-	}
-	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		// 读失败 → 传输层错误：半截 body 不进解析（探测负缓存走 lastFail，不罚号）。
-		return nil, nil, fmt.Errorf("read body: %w", err)
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, nil, fmt.Errorf("global models status %d: %s", resp.StatusCode, truncate(string(raw), 120))
 	}
 	names, infos, _, _, err := parseGlobalModelNames(raw)
 	return names, infos, err

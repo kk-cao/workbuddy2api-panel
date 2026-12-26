@@ -95,6 +95,8 @@ func (c *Client) cnCreditPackages(a *auth.Auth, raw json.RawMessage, now time.Ti
 		if p.PackageCode != "" {
 			if data, e := c.billingJSON(a, http.MethodPost, "/v2"+billingSummaryPath, map[string]any{}); e == nil {
 				summary = decodeCNSummary(data)
+			} else if MaintenanceStopped(e) {
+				return nil, 0, 0, e
 			}
 			break
 		}

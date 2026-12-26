@@ -44,7 +44,7 @@ func TestKeepaliveMarksRenewDeadAndRespectsSessionDeadFails(t *testing.T) {
 	}
 }
 
-func TestManualKeepaliveCoversDisabledAccount(t *testing.T) {
+func TestManualKeepaliveSkipsDisabledAccount(t *testing.T) {
 	var calls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
@@ -60,13 +60,13 @@ func TestManualKeepaliveCoversDisabledAccount(t *testing.T) {
 	s := New(Config{Pool: p, Upstream: up})
 
 	// 排程路径不碰禁用号
-	s.runKeepalive(context.Background(), false, false)
+	s.runKeepalive(context.Background(), false)
 	if calls.Load() != 0 {
 		t.Fatalf("scheduled keepalive touched disabled account: calls=%d", calls.Load())
 	}
-	// 手动入口覆盖禁用号
+	// 手动全量保活也不能重试已停用账号。
 	s.RunKeepaliveNow()
-	if calls.Load() != 1 || a.AccessTokenValue() != "at-new" {
-		t.Fatalf("manual keepalive should cover disabled account: calls=%d at=%q", calls.Load(), a.AccessTokenValue())
+	if calls.Load() != 0 || a.AccessTokenValue() != "at-old" {
+		t.Fatalf("manual keepalive touched disabled account: calls=%d", calls.Load())
 	}
 }
