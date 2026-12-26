@@ -22,7 +22,7 @@ let mdAll = [], mdProbes = {}, mdProbeOf = () => undefined;
 let mdLocks = [], mdRecent = [];
 let reqFilter = { q: '', outcome: '' };
 let reqEntries = [];
-let diagWindow = '24h', diagGroup = 'models', diagData = null, diagSeq = 0, mdSeq = 0;
+let diagMetric = 'requests', diagModel = '', diagWindow = '24h', diagGroup = 'models', diagData = null, diagSeq = 0, mdSeq = 0;
 let usDim = 'account', usCreditDim = 'account', usSort = 'total';
 let usageData = null;
 let reqRangeState = null; // 请求记录的时间范围（用量页的见 trangeState）
@@ -879,12 +879,14 @@ async function loadModels(force = false) {
     ]);
     if (seq !== mdSeq) return;
     mdAll = d.models || [];
-    const meta = d.cn_catalog || {};
-    const state = meta.expired ? '目录已过期' : ({ fallback: '上游暂不可用', busy: '账号忙碌', unavailable: '暂无可用账号', cache: '已缓存', upstream: '刚刚更新' })[meta.source] || '';
-    const last = meta.updated_at ? new Date(meta.updated_at).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false }) : '';
-    $('mdNote').textContent = [state, meta.stale && !meta.expired ? '沿用旧快照' : '', last ? '上次成功 ' + last : '尚无快照',
-      meta.retry_at ? '下次尝试 ' + new Date(meta.retry_at).toLocaleTimeString('zh-CN', {timeZone:'Asia/Shanghai', hour12:false}) : ''].filter(Boolean).join(' · ');
-    $('mdNote').classList.toggle('warn', !!(meta.stale || meta.retry_at));
+    const sources = [['CN',d.cn_catalog],['US',d.global_catalog]].filter(entry => entry[1]);
+    $('mdNote').textContent = sources.map(([region,meta]) => {
+      const state = meta.expired ? '目录已过期' : ({ fallback:'上游暂不可用',busy:'账号忙碌',unavailable:'暂无可用账号',cache:'已缓存',upstream:'刚刚更新' })[meta.source] || '';
+      const last = meta.updated_at ? new Date(meta.updated_at).toLocaleString('zh-CN', { timeZone:'Asia/Shanghai', hour12:false }) : '';
+      return [region,state,meta.stale && !meta.expired ? '沿用旧快照' : '',last ? '上次成功 ' + last : '尚无快照',
+        meta.retry_at ? '下次尝试 ' + new Date(meta.retry_at).toLocaleTimeString('zh-CN', {timeZone:'Asia/Shanghai', hour12:false}) : ''].filter(Boolean).join(' · ');
+    }).join('\n');
+    $('mdNote').classList.toggle('warn',sources.some(([,meta]) => meta.stale || meta.retry_at));
     mdProbes = pr.probes || {};
     mdLocks = Array.isArray(st.model_locks) ? st.model_locks : [];
     mdRecent = Array.isArray(rm.recent) ? rm.recent : [];
@@ -1119,56 +1121,118 @@ function diagGap(sec) {
   if (!sec) return '—';
   return sec < 60 ? sec + ' 秒' : sec < 3600 ? Math.floor(sec/60) + ' 分钟' : (sec/3600).toFixed(1) + ' 小时';
 }
+function creditText(group) {
+  if (!group || !group.credit_samples) return '—';
+  return Number(group.credits).toLocaleString('zh-CN',{ maximumFractionDigits: 4 });
+}
+function rateNumber(g) {
+  const n = g && g.hit_tokens + g.miss_tokens;
+  return n ? 100*g.hit_tokens/n : null;
+}
+function compareText(now, prev, key) {
+  if (!now || !prev) return '暂无可比时段';
+  let delta, unit;
+  if (key === 'cache') {
+    if (rateNumber(now) == null || rateNumber(prev) == null) return '暂无可比样本';
+    delta = rateNumber(now) - rateNumber(prev);
+    unit = ' 个百分点';
+  } else {
+    if (key === 'credits' && (!now.credit_samples || !prev.credit_samples ||
+          now.credit_samples < now.requests || prev.credit_samples < prev.requests)) return '计费样本不足';
+    delta = now[key] - prev[key];
+    unit = key === 'credits' ? ' 分' : ' 次';
+  }
+  delta=Number(delta.toFixed(key === 'credits' ? 4 : 1));
+  return delta===0 ? '与前期持平' : '较前期 ' + (delta > 0 ? '+' : '−') + Math.abs(delta).toLocaleString('zh-CN',{maximumFractionDigits:4}) + unit;
+}
 function renderDiagGroups() {
   const list = (diagData && diagData[diagGroup]) || [];
   const dest = $('diagGroups');
   if (!list.length) { dest.innerHTML = '<span class="note">这段时间没有请求记录</span>'; return; }
   const title = diagGroup === 'models' ? '模型' : '账号';
-  dest.innerHTML = '<table><thead><tr><th>' + title + '</th><th>请求</th><th>未完成</th><th>命中率</th><th>长输入未命中</th><th>最长命中间隔</th></tr></thead><tbody>' +
-    list.map(g => '<tr><td title="' + esc(g.label) + '">' + esc(g.label) + '</td><td data-col="请求">' + fmtTok(g.requests) +
-      '</td><td data-col="未完成">' + fmtTok(g.failures) + '</td><td data-col="命中率">' + diagRate(g) + '</td><td data-col="长输入未命中">' + fmtTok(g.miss_events) +
+  const extra = (g,k) => {
+    const prev = diagGroup === 'models' && diagData.previous_models && diagData.previous_models[g.label];
+    return prev ? '<span class="diag-extra">' + esc(compareText(g,prev,k)) + '</span>' : '';
+  };
+  dest.innerHTML = '<table><thead><tr><th>' + title + '</th><th>请求 / 未完成</th><th>命中率</th><th>复用输入</th><th>实扣积分</th><th>每万 token</th><th>长输入未命中</th><th>最长命中间隔</th></tr></thead><tbody>' +
+    list.map(g => '<tr><td title="' + esc(g.label) + '">' + esc(g.label) + '</td><td data-col="请求 / 未完成">' + fmtTok(g.requests) + ' / ' + fmtTok(g.failures) +
+      '</td><td data-col="命中率">' + diagRate(g) + extra(g,'cache') +
+      '</td><td data-col="复用输入">' + (g.cache_samples ? fmtTok(g.hit_tokens) : '—') +
+      '</td><td data-col="实扣积分" title="有计费数据的请求 ' + g.credit_samples + ' / ' + g.requests + '">' + creditText(g) + extra(g,'credits') +
+      '</td><td data-col="每万 token" title="仅使用同时上报积分和 token 数的请求">' + (g.priced_tokens>0 && g.credit_samples>0 ? (10000*g.priced_credits/g.priced_tokens).toFixed(4) : '—') +
+      '</td><td data-col="长输入未命中">' + fmtTok(g.miss_events) +
       '</td><td data-col="最长命中间隔">' + diagGap(g.longest_hit_gap_sec) + '</td></tr>').join('') + '</tbody></table>';
 }
-function renderDiagnostics(d) {
+function renderDiagChart(d) {
   const from = Date.parse(d.from), end = Date.parse(d.until), first = Date.parse(d.observed_from);
-  const totals = d.totals, bins = d.trend, step = (end - from) / bins.length;
-  $('diagPeriod').innerHTML = (d.partial ? '仅覆盖部分时段' : '已覆盖所选时段') + ' · 北京时间 <span class="diag-period-range">' + esc(diagTime(first) + ' – ' + diagTime(end)) + '</span>';
-  const peak = Math.max(1, ...bins.map(b => b.requests));
-  const kpis = [['请求总量', fmtTok(totals.requests)], ['未完成',fmtTok(totals.failures)], ['输入缓存命中率',diagRate(totals)], ['长输入未命中',fmtTok(totals.miss_events)]];
-  let text = '<div class="diag-kpis">' + kpis.map(([label,v],i) => '<div><span>' + label +
-    '</span><strong' + (i === 1 && totals.failures ? ' class="attention"' : '') + '>' + v + '</strong></div>').join('') + '</div>';
-  text += '<div class="diag-plot" role="list" aria-label="分时请求量">' + bins.map((bin,i) => {
-    const t = from + step*i;
-    const empty = (t + step <= first);
-    const label = diagTime(t) + ' – ' + diagTime(t+step) + ' · ' + (empty ? '无观测数据' :
-      '请求 ' + bin.requests + ' 次，未完成 ' + bin.failures + ' 次');
-    return '<div role="listitem" aria-label="' + esc(label) + '" title="' + esc(label) + '" class="diag-col' + (empty ? ' off' : '') + '">' +
-      '<i style="height:' + (100*bin.failures/peak).toFixed(2) + '%"></i><b style="height:' + (100*(bin.requests-bin.failures)/peak).toFixed(2) + '%"></b></div>';
+  const bins = d.trend, step = (end - from) / bins.length;
+  const value = g => diagMetric==='requests' ? g.requests : diagMetric==='cache' ? rateNumber(g) : g.credit_samples ? g.credits : null;
+  const fmt = g => diagMetric==='requests' ? g.requests+' 次，未完成 '+g.failures+' 次' : diagMetric==='cache' ? diagRate(g) : creditText(g)+' 分';
+  const peak = diagMetric==='cache' ? 100 : Math.max(0,...bins.map(b=>value(b)||0)) || 1;
+  const label = {requests:'请求量',cache:'输入缓存命中率',credits:'实扣积分'}[diagMetric];
+  const width = step/60000;
+  $('diagScale').textContent = '每格 ' + (width>=60 ? Math.round(width/60)+' 小时' : Math.round(width)+' 分钟') + ' · ' + label;
+  const legend = diagMetric==='requests' ? '<span class="diag-legend"><i></i>已完成<i></i>未完成</span>' : '<span>' + label + '</span>';
+  const text = '<div class="diag-plot" role="list" aria-label="分时' + label + '">' + bins.map((bin,i) => {
+    const t=from+step*i, off=t+step<=first, n=value(bin), missing=n==null;
+    const tip=diagTime(t)+' – '+diagTime(t+step)+' · '+(off?'无观测数据':missing?'无上报数据':fmt(bin));
+    const failures=diagMetric==='requests'?bin.failures:0;
+    const bars=off || missing ? '' : '<i style="height:'+ (100*failures/peak).toFixed(2)+'%"></i><b style="height:'+ (100*(n-failures)/peak).toFixed(2)+'%"></b>';
+    return '<div role="listitem" tabindex="0" aria-label="'+esc(tip)+'" title="'+esc(tip)+'" class="diag-col '+diagMetric+(off?' off':missing?' no-reading':'')+'">'+bars+'</div>';
   }).join('') + '</div>';
-  $('diagOverview').innerHTML = text + '<div class="diag-axis"><span>' + diagTime(from) + '</span><span class="diag-legend"><i></i>已完成<i></i>未完成</span><span>' + diagTime(end) + '</span></div>';
-  $('diagProblems').innerHTML = diagMeters(d.problems, problemLabels, '没有未完成的请求');
-  $('diagMisses').innerHTML = diagMeters(d.reasons, missLabels, '没有符合条件的未命中样本');
+  $('diagChart').innerHTML = text + '<div class="diag-axis"><span>' + diagTime(from) + '</span>' + legend + '<span>' + diagTime(end) + '</span></div>';
+}
+function renderDiagnostics(d) {
+  const total=d.totals, last=d.previous, history=d.history || {};
+  const select=$('diagModel');
+  const models = d.available_models || [];
+  if (diagModel && !models.includes(diagModel)) models.push(diagModel);
+  const options = JSON.stringify(models);
+  if (select.dataset.models!==options) {
+    select.replaceChildren(new Option('全部模型',''), ...models.map(id=>new Option(id,id)));
+    select.value=diagModel;select.dataset.models=options;
+  }
+  $('diagPeriod').innerHTML = (d.partial?'仅覆盖部分时段':'已覆盖所选时段') + ' · 北京时间 <span class="diag-period-range">' + esc(diagTime(d.observed_from)+' – '+diagTime(d.until)) + '</span>';
+  const storage=$('diagStorage');
+  storage.className='diag-storage'+(!history.enabled?' off':history.write_failed?' err':'');
+  storage.textContent=!history.enabled?'仅本次运行':history.write_failed?'写入失败，等待重试':history.restored?'已恢复历史汇总':'历史汇总已开启';
+  storage.title=Date.parse(history.saved)>0?'最近写入 '+diagTime(history.saved):'尚无写入记录';
+  const kpis=[['请求总量',fmtTok(total.requests),compareText(total,last,'requests')],
+    ['未完成',fmtTok(total.failures),compareText(total,last,'failures')],
+    ['输入缓存命中率',diagRate(total),compareText(total,last,'cache')],
+    ['复用输入 token',total.cache_samples?fmtTok(total.hit_tokens):'—',fmtTok(total.cache_samples)+' 次有缓存记录'],
+    ['实扣积分',creditText(total),total.credit_samples!==total.requests ? '已上报 '+fmtTok(total.credit_samples)+' / '+fmtTok(total.requests)+' 次' : compareText(total,last,'credits')]];
+  $('diagOverview').innerHTML='<div class="diag-kpis">'+kpis.map(([label,v,detail],i)=>'<div><span>'+label+'</span><strong'+(i===1&&total.failures?' class="attention"':'')+'>'+v+'</strong><small>'+esc(detail)+'</small></div>').join('')+'</div>';
+  renderDiagChart(d);
+  $('diagProblems').innerHTML = diagMeters(d.problems,problemLabels,'没有未完成的请求');
+  $('diagMisses').innerHTML = diagMeters(d.reasons,missLabels,'没有符合条件的未命中样本');
   renderDiagGroups();
 }
+$('diagModel').addEventListener('change',e=>{diagModel=e.target.value;loadDiagnostics();});
+$('diagChart').addEventListener('focusin',e=>{if(e.target.title)$('diagScale').textContent=e.target.title;});
+$('diagChart').addEventListener('click',e=>{const bar=e.target.closest('.diag-col');if(bar)$('diagScale').textContent=bar.title;});
 async function loadDiagnostics() {
   const seq = ++diagSeq;
   try {
-    const d = await api('diagnostics?window=' + diagWindow);
+    const d = await api('diagnostics?window=' + diagWindow + (diagModel ? '&model=' + encodeURIComponent(diagModel) : ''));
     if (seq !== diagSeq) return;
     diagData = d;
     renderDiagnostics(d);
   } catch (e) {
     if (seq !== diagSeq) return;
     diagData = null;
-    for (const k of ['diagOverview','diagProblems','diagMisses','diagGroups']) $(k).textContent = '';
+    for (const k of ['diagOverview','diagChart','diagProblems','diagMisses','diagGroups','diagScale','diagStorage']) $(k).textContent = '';
     $('diagPeriod').textContent = '诊断数据暂不可用 · ' + e.message;
   }
 }
 $('diagBox').addEventListener('click', e => {
-  const button = e.target.closest('button[data-window], button[data-group]');
+  const button = e.target.closest('button[data-window], button[data-group], button[data-metric]');
   if (!button) return;
   for (const b of button.parentElement.querySelectorAll('button')) b.setAttribute('aria-pressed',String(b===button));
-  if (button.dataset.window) {
+  if (button.dataset.metric) {
+    diagMetric = button.dataset.metric;
+    if (diagData) renderDiagChart(diagData);
+  } else if (button.dataset.window) {
     diagWindow = button.dataset.window;
     $('diagPeriod').textContent = '正在读取所选时段…';
     loadDiagnostics();
@@ -1486,6 +1550,7 @@ const CFG_MAP = {
   redact_words: ['features', 'redact_words'],
   redact_allow: ['features', 'redact_allow'],
   session_sticky_enabled: ['session_sticky', 'enabled'],
+  diagnostics_history_enabled: ['logging', 'diagnostics_history_enabled'],
   request_client_info: ['logging', 'request_client_info'],
 };
 /* 「覆盖型」文本字段：空串本身是有意义的取值（= 回落到内置默认），必须照发。

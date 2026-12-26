@@ -33,6 +33,7 @@ type Config struct {
 	} `json:"panel"`
 
 	Logging struct {
+		DiagnosticsHistoryEnabled bool `json:"diagnostics_history_enabled"`
 		// RequestArchiveEnabled 请求元数据 JSONL 归档开关，缺省 true。
 		RequestArchiveEnabled bool `json:"request_archive_enabled"`
 		// RequestRetentionDays 归档保留天数，缺省 7；<=0 回落默认。
@@ -312,6 +313,7 @@ func Default() *Config {
 	c.Cooldown.SoftRateMax = "2h"
 	c.Server.ReadTimeout = "300s"
 	c.Panel.PackageDetailLimit = 5
+	c.Logging.DiagnosticsHistoryEnabled = true
 	c.Logging.RequestArchiveEnabled = true
 	c.Logging.RequestRetentionDays = 7
 	c.Logging.RequestArchiveMaxMB = 100

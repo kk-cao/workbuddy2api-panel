@@ -55,6 +55,7 @@ var GlobalModelNames = []string{
 // Mutex 内嵌，与 modelList 无并发读路径竞争（唯一读写点本文件内）。
 type fetchGlobalModelsCache struct {
 	sync.Mutex
+	refresh  sync.Mutex
 	names    []string    // 成功缓存：并集模型名（已去重）；nil = 未探测/失败
 	infos    []ModelInfo // 成功缓存：对象形态的全字段条目（窄表/失败形态为 nil）
 	fetched  time.Time
@@ -110,13 +111,67 @@ func (m *fetchGlobalModelsCache) snapshotLocked() ([]string, []ModelInfo) {
 // fetchGlobalModelsOnce 单次探测决策（缓存命中/负缓存/触发探测），返回 (names, infos)。
 // infos 仅对象形态成功探测时非 nil。
 func (c *Client) fetchGlobalModelsOnce(a *auth.Auth) (names []string, infos []ModelInfo) {
+	c.globalModels.refresh.Lock()
+	defer c.globalModels.refresh.Unlock()
+	return c.fetchGlobalCatalog(a, false)
+}
+
+// GlobalDirectory returns a consistent set of IDs, metadata and cache status.
+// A nil account means all healthy accounts are busy. It never triggers a probe.
+func (c *Client) GlobalDirectory(a *auth.Auth, force bool) ([]ModelInfo, CatalogStatus) {
+	if !c.GlobalEnabled || (a != nil && !c.globalOn(a)) {
+		return nil, CatalogStatus{Source: "unavailable"}
+	}
+	m := &c.globalModels
+	m.refresh.Lock()
+	defer m.refresh.Unlock()
+	m.Lock()
+	previous := m.fetched
+	m.Unlock()
+	if a != nil {
+		_, _ = c.fetchGlobalCatalog(a, force)
+	}
+	m.Lock()
+	defer m.Unlock()
+	names, infos := m.snapshotLocked()
+	state := CatalogStatus{Source: "cache"}
+	if !m.fetched.IsZero() {
+		ts := m.fetched
+		state.UpdatedAt = &ts
+		state.Stale = time.Since(ts) >= globalModelsTTL
+		state.Expired = time.Since(ts) >= globalModelsMaxAge
+	}
+	if !previous.Equal(m.fetched) {
+		state.Source = "upstream"
+	}
+	if retry := m.lastFail.Add(globalModelsFailCooldown); retry.After(time.Now()) {
+		state.Source = "fallback"
+		state.RetryAt = &retry
+	}
+	if a == nil {
+		state.Source = "busy"
+	}
+	byID := make(map[string]ModelInfo, len(infos))
+	for _, mi := range infos {
+		byID[mi.ID] = mi
+	}
+	out := make([]ModelInfo, 0, len(names))
+	for _, id := range names {
+		mi := byID[id]
+		mi.ID = id
+		out = append(out, mi)
+	}
+	return out, state
+}
+
+func (c *Client) fetchGlobalCatalog(a *auth.Auth, force bool) (names []string, infos []ModelInfo) {
 	if !c.globalOn(a) {
 		// 逃生门兜底：账号不路由 global 上游 → 不探测（零上游调用）。
 		return nil, nil
 	}
 
 	c.globalModels.Lock()
-	if len(c.globalModels.names) > 0 && time.Since(c.globalModels.fetched) < globalModelsTTL {
+	if len(c.globalModels.names) > 0 && time.Since(c.globalModels.fetched) < globalModelsTTL && (!force || time.Since(c.globalModels.fetched) < 30*time.Second) {
 		names, infos := c.globalModels.names, c.globalModels.infos
 		c.globalModels.Unlock()
 		return names, infos

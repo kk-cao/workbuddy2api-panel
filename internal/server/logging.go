@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -44,6 +45,7 @@ func SetChatLogOutput(w io.Writer) { chatLogOut = w }
 
 // chatStat 单个 chat 请求的日志统计；handler 挂 defer，请求出口后落一行。
 type chatStat struct {
+	realm            string
 	sessionKey       string
 	start            time.Time
 	model            string
@@ -188,14 +190,7 @@ func (s *chatStatsReader) parseSSEChunk(raw string) bool {
 			} `json:"delta"`
 			FinishReason *string `json:"finish_reason"`
 		} `json:"choices"`
-		Usage *struct {
-			PromptTokens         *int     `json:"prompt_tokens"`
-			CompletionTokens     *int     `json:"completion_tokens"`
-			TotalTokens          *int     `json:"total_tokens"`
-			Credit               *float64 `json:"credit"`
-			PromptCacheHitTokens *int     `json:"prompt_cache_hit_tokens"`
-			PromptCacheMissTok   *int     `json:"prompt_cache_miss_tokens"`
-		} `json:"usage"`
+		Usage map[string]any `json:"usage"`
 	}
 	if json.Unmarshal([]byte(raw), &chunk) != nil {
 		return false
@@ -214,29 +209,28 @@ func (s *chatStatsReader) parseSSEChunk(raw string) bool {
 	if chunk.Usage == nil {
 		return true
 	}
-	if chunk.Usage.PromptTokens != nil {
-		s.hasPromptTokens = true
-		s.promptTokens = *chunk.Usage.PromptTokens
+	// Use the same alias priority as aggregated replies. Retain only numeric
+	// observations if the upstream splits the usage across multiple frames.
+	u := chunk.Usage
+	if n, ok := usageToken(u["prompt_tokens"]); ok {
+		s.hasPromptTokens, s.promptTokens = true, int(n)
 	}
-	if chunk.Usage.CompletionTokens != nil {
-		s.hasCompletionTokens = true
-		s.completionTokens = *chunk.Usage.CompletionTokens
+	if n, ok := usageToken(u["completion_tokens"]); ok {
+		s.hasCompletionTokens, s.completionTokens = true, int(n)
 	}
-	if chunk.Usage.TotalTokens != nil {
-		s.hasTotalTokens = true
-		s.totalTokens = *chunk.Usage.TotalTokens
+	if n, ok := usageToken(u["total_tokens"]); ok {
+		s.hasTotalTokens, s.totalTokens = true, int(n)
 	}
-	if chunk.Usage.Credit != nil {
-		s.hasCredit = true
-		s.credit = *chunk.Usage.Credit
+	if c, ok := reportedCredit(u); ok {
+		s.hasCredit, s.credit = true, c
 	}
-	if chunk.Usage.PromptCacheHitTokens != nil {
-		s.hasCacheHit = true
-		s.cacheHit = *chunk.Usage.PromptCacheHitTokens
+	if n, ok := upstream.UsageCacheHitTokens(u); ok {
+		if valid, present := usageToken(n); present {
+			s.hasCacheHit, s.cacheHit = true, int(valid)
+		}
 	}
-	if chunk.Usage.PromptCacheMissTok != nil {
-		s.hasCacheMiss = true
-		s.cacheMiss = *chunk.Usage.PromptCacheMissTok
+	if n, ok := usageToken(u["prompt_cache_miss_tokens"]); ok {
+		s.hasCacheMiss, s.cacheMiss = true, int(n)
 	}
 	return true
 }
@@ -247,20 +241,20 @@ func (s *chatStatsReader) parseSSEChunk(raw string) bool {
 // 不反推会被误判为整段未命中）。两个方向都推导不出时 ok=false（不参与命中率
 // 统计）。
 func (s *chatStatsReader) CacheTokens() (hit, miss int64, ok bool) {
-	if !s.hasCacheHit && !s.hasCacheMiss {
+	return resolveCacheTokens(int64(s.promptTokens), s.hasPromptTokens, int64(s.cacheHit), s.hasCacheHit, int64(s.cacheMiss), s.hasCacheMiss)
+}
+
+func resolveCacheTokens(prompt int64, hasPrompt bool, hit int64, hasHit bool, miss int64, hasMiss bool) (int64, int64, bool) {
+	if !hasHit && !hasMiss {
 		return 0, 0, false
 	}
-	hit = int64(s.cacheHit)
-	miss = int64(s.cacheMiss)
-	if !s.hasCacheMiss {
-		if !s.hasPromptTokens || s.promptTokens < s.cacheHit {
-			return hit, 0, true
+	if !hasMiss {
+		if !hasPrompt || prompt < hit {
+			return 0, 0, false
 		}
-		miss = int64(s.promptTokens - s.cacheHit)
-	} else if s.cacheHit == 0 && s.hasPromptTokens && s.promptTokens > s.cacheMiss {
-		// hit 为 0 / 缺失但 miss 可信（prompt > miss，即确有命中量）→ 反推。
-		// prompt <= miss 时保持 hit=0，那是真实的整段未命中。
-		hit = int64(s.promptTokens - s.cacheMiss)
+		miss = prompt - hit
+	} else if hit == 0 && hasPrompt && prompt > miss {
+		hit = prompt - miss
 	}
 	return hit, miss, true
 }
@@ -357,18 +351,45 @@ func parseModelFromBody(body []byte) string {
 // 存在时，按 prompt - miss 反推 hit（issue #170）；prompt <= miss 时保持 hit=0
 // （真实的整段未命中）。两个方向都不可得时 ok=false。
 func cacheTokensFromUsage(usage map[string]any) (hit, miss int64, ok bool) {
-	h, okH := upstream.UsageCacheHitTokens(usage)
-	m, okM := upstream.UsageCacheMissTokens(usage)
-	switch {
-	case okH:
-		return int64(h), int64(m), true
-	case okM:
-		if p, okP := upstream.UsagePromptTokens(usage); okP && p > m {
-			return int64(p - m), int64(m), true
-		}
-		return 0, int64(m), true
+	raw, found := upstream.UsageCacheHitTokens(usage)
+	h, okH := usageToken(raw)
+	m, okM := usageToken(usage["prompt_cache_miss_tokens"])
+	p, okP := usageToken(usage["prompt_tokens"])
+	return resolveCacheTokens(p, okP, h, found && okH, m, okM)
+}
+
+// Missing credit is different from an explicitly reported free request.
+// A reported charge remains useful even if no reliable token total exists.
+func reportedCredit(usage map[string]any) (float64, bool) {
+	c, ok := usage["credit"].(float64)
+	if !ok || c < 0 || math.IsNaN(c) || math.IsInf(c, 0) {
+		return 0, false
 	}
-	return 0, 0, false
+	return c, true
+}
+
+func usageToken(v any) (int64, bool) {
+	switch n := v.(type) {
+	case float64:
+		if n >= 0 && n < math.MaxInt64 && math.Trunc(n) == n {
+			return int64(n), true
+		}
+	case float32:
+		return usageToken(float64(n))
+	case int:
+		if n >= 0 {
+			return int64(n), true
+		}
+	case int64:
+		if n >= 0 {
+			return n, true
+		}
+	case json.Number:
+		if i, err := n.Int64(); err == nil && i >= 0 {
+			return i, true
+		}
+	}
+	return 0, false
 }
 
 // usageDeltaFromResponse 从非流式聚合响应中提取明确存在的 token 字段。
@@ -378,27 +399,7 @@ func usageDeltaFromResponse(resp map[string]any) pool.TokenUsageDelta {
 	if !ok {
 		return delta
 	}
-	read := func(key string) (int64, bool) {
-		v, ok := u[key]
-		if !ok {
-			return 0, false
-		}
-		switch n := v.(type) {
-		case float64:
-			return int64(n), true
-		case float32:
-			return int64(n), true
-		case int:
-			return int64(n), true
-		case int64:
-			return n, true
-		case json.Number:
-			i, err := n.Int64()
-			return i, err == nil
-		default:
-			return 0, false
-		}
-	}
+	read := func(key string) (int64, bool) { return usageToken(u[key]) }
 	if n, ok := read("prompt_tokens"); ok {
 		delta.HasPromptTokens, delta.PromptTokens = true, n
 	}
@@ -534,6 +535,7 @@ func (t *requestTrace) event(status int) reqlog.Event {
 		if s.status != 0 {
 			e.Status = s.status
 		}
+		e.Realm = s.realm
 		e.Account = logfmt.Label(s.uid, s.nick)
 		// chat 路径以 stat 的模型为准（覆盖 trace.model）。
 		e.Model = s.model

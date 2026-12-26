@@ -32,14 +32,15 @@ import (
 
 // Config 面板依赖（main 装配注入）。
 type Config struct {
-	LoadCNModels func(refresh bool) ([]upstream.ModelInfo, upstream.CatalogStatus)
-	Pool         *pool.Pool
-	Upstream     *upstream.Client
-	Scheduler    *scheduler.Scheduler // 手动触发签到/保活；nil 时对应接口返回 501
-	AuthDir      string               // OAuth 登录完成后凭证落盘目录
-	AdminKey     string               // 只用于管理，空值拒绝所有管理 API 请求
-	RedisMode    string               // "upstash" / "noop"，仅观测透出
-	Version      string               // 面板版本号（展示用）
+	LoadGlobalModels func(refresh bool) ([]upstream.ModelInfo, upstream.CatalogStatus)
+	LoadCNModels     func(refresh bool) ([]upstream.ModelInfo, upstream.CatalogStatus)
+	Pool             *pool.Pool
+	Upstream         *upstream.Client
+	Scheduler        *scheduler.Scheduler // 手动触发签到/保活；nil 时对应接口返回 501
+	AuthDir          string               // OAuth 登录完成后凭证落盘目录
+	AdminKey         string               // 只用于管理，空值拒绝所有管理 API 请求
+	RedisMode        string               // "upstash" / "noop"，仅观测透出
+	Version          string               // 面板版本号（展示用）
 
 	// ConfigPath config.json 路径与加载器（配置页读写用）。
 	// LoadConfig 返回解析后的配置对象（前端展示/校验用，具体类型由 main 注入的闭包决定）；
@@ -415,11 +416,9 @@ func (p *Panel) nicknames() map[string]string {
 // 回答"该模型到底支持哪几档思考"。顺带刷新 client 的 effort 降级能力缓存。
 // 与 /v1/models 同口径的双域输出：CN 域模型加 "cn:" 前缀、global 域加 "global:" 前缀
 // （gateway 路由协议，前端显示的 id 就是调用时要填的完整 model 值）。
-// 各域独立探测、独立容错：某域无可用账号则整域跳过；两域全空时才报错
-// （有错误明细回 502，一个账号都没有回 503）。
+// 两域各自返回目录状态。没有可展示模型时保留状态，便于排查。
 func (p *Panel) models(w http.ResponseWriter, r *http.Request) {
 	out := make([]map[string]any, 0)
-	var fetchErrs []string
 
 	status := upstream.CatalogStatus{Source: "unavailable"}
 	if p.cfg.LoadCNModels != nil {
@@ -430,33 +429,16 @@ func (p *Panel) models(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// global 域：路由开关开且有可用 global 账号才查（独立目录端点，FetchGlobalModelInfos；
-	// Upstream.GlobalEnabled 是探测侧同一道闸，与 main 装配的 config global.enabled 一致）。
-	if p.cfg.Upstream.GlobalEnabled {
-		if uids := p.cfg.Pool.AvailableUIDsForRealm("global"); len(uids) > 0 {
-			if acct := p.cfg.Pool.AuthByUID(uids[0]); acct != nil {
-				infos := p.cfg.Upstream.FetchGlobalModelInfos(acct)
-				if len(infos) == 0 {
-					fetchErrs = append(fetchErrs, "global: 上游未返回可用模型")
-				} else {
-					efforts, defaults := p.cfg.Upstream.GlobalEffortSnapshot()
-					for _, mi := range infos {
-						out = append(out, panelModelEntry("global", mi, efforts[mi.ID], defaults[mi.ID], p.cfg.Upstream.HTTP))
-					}
-				}
-			}
+	var us *upstream.CatalogStatus
+	if p.cfg.Upstream.GlobalEnabled && p.cfg.LoadGlobalModels != nil {
+		rows, summary := p.cfg.LoadGlobalModels(r.URL.Query().Get("refresh") == "1")
+		us = &summary
+		efforts, defaults := p.cfg.Upstream.GlobalEffortSnapshot()
+		for _, mi := range rows {
+			out = append(out, panelModelEntry("global", mi, efforts[mi.ID], defaults[mi.ID], p.cfg.Upstream.HTTP))
 		}
 	}
-
-	if len(out) == 0 && p.cfg.LoadCNModels == nil {
-		if len(fetchErrs) > 0 {
-			writeErr(w, http.StatusBadGateway, "fetch models: "+strings.Join(fetchErrs, "; "))
-			return
-		}
-		writeErr(w, http.StatusServiceUnavailable, "没有可用账号：请先在面板添加账号再查询")
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "models": out, "cn_catalog": status})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "models": out, "cn_catalog": status, "global_catalog": us})
 }
 
 // panelModelEntry 构造单个模型条目（两域共用）：id 带 realm 前缀（调用值即显示值），
@@ -1069,5 +1051,5 @@ func (p *Panel) diagnostics(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid window")
 		return
 	}
-	writeJSON(w, http.StatusOK, p.cfg.RequestLog.Diagnostics(span))
+	writeJSON(w, http.StatusOK, p.cfg.RequestLog.ModelDiagnostics(span, r.URL.Query().Get("model")))
 }

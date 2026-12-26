@@ -2794,6 +2794,11 @@ func packageEffectiveEnd(deductionEndMS int64, expired, packageEnd, cycleEnd str
 // 周期字段算，否则按 Capacity 字段算——两条路径不能混，否则同一个包会被算两次。
 func (c *Client) CreditPackages(a *auth.Auth) ([]CreditPackage, int64, int64, error) {
 	now := time.Now()
+	if a != nil && !a.IsEnterprise() && c.globalOn(a) {
+		if packs, left, total, err := c.globalCreditPackages(a, now); err == nil {
+			return packs, left, total, nil
+		}
+	}
 	body := map[string]any{
 		"PageNumber":               1,
 		"PageSize":                 100,
@@ -3106,7 +3111,7 @@ func (c *Client) UserResourceSnapshot(a *auth.Auth, soon time.Duration) (remain,
 		if parseErr != nil {
 			return 0, 0, 0, time.Time{}, 0, nil, parseErr
 		}
-		ex, at, first, bk := cnExpiry(packs, left, now, soon)
+		ex, at, first, bk := creditExpiry(packs, left, now, soon)
 		c.notifyCredits(a, left, nil)
 		return left, capacity, ex, at, first, bk, nil
 	}

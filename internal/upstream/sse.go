@@ -49,8 +49,8 @@ func AggregateWithRedact(r io.Reader, tap *ExtraFieldsTap, toolNames *ToolNameMa
 	return aggregateReply(r, tap, toolNames, redact, false)
 }
 
-// AggregateCN rejects an early EOF before either a finish reason or [DONE].
-func AggregateCN(r io.Reader, tap *ExtraFieldsTap, toolNames *ToolNameMap, redact *RedactScope) (map[string]any, error) {
+// AggregateChecked rejects an early EOF before either a finish reason or [DONE].
+func AggregateChecked(r io.Reader, tap *ExtraFieldsTap, toolNames *ToolNameMap, redact *RedactScope) (map[string]any, error) {
 	return aggregateReply(r, tap, toolNames, redact, true)
 }
 

@@ -79,7 +79,7 @@ func TestCNPackageBalanceBoundsBeforeExpiry(t *testing.T) {
 	if len(got) != 2 || got[0].Remain != 50 || got[1].Remain != 50 || left != 100 {
 		t.Fatalf("total cap %+v", got)
 	}
-	_, _, _, b := cnExpiry(got, left, now, 7*24*time.Hour)
+	_, _, _, b := creditExpiry(got, left, now, 7*24*time.Hour)
 	if len(b) != 2 || b[0].Date != "2026-12-25" || b[1].Date != "2026-12-31" || b[0].Remain != 50 || b[1].Remain != 50 {
 		t.Fatalf("bad expiry %+v", b)
 	}
@@ -88,7 +88,7 @@ func TestCNPackageBalanceBoundsBeforeExpiry(t *testing.T) {
 	if len(got) != 2 || got[0].Remain != 100 || got[1].Remain != 0 || left != 100 {
 		t.Fatalf("per-code cap %+v", got)
 	}
-	_, _, _, b = cnExpiry(got, left, now, 7*24*time.Hour)
+	_, _, _, b = creditExpiry(got, left, now, 7*24*time.Hour)
 	if len(b) != 1 || b[0].Date != "2026-12-31" || b[0].Remain != 100 {
 		t.Fatalf("zeroed package counted %+v", b)
 	}

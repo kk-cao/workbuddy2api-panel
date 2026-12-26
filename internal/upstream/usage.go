@@ -45,42 +45,23 @@ func bestUsageCacheHitTokens(usage map[string]any) (float64, bool) {
 		{"input_tokens_details", "cached_tokens"},
 	}
 
+	var sawZero bool
 	for _, path := range paths {
-		var value any
-		if path.section == "" {
-			value = usage[path.key]
-		} else if details, ok := usage[path.section].(map[string]any); ok {
-			value = details[path.key]
+		fields := usage
+		if path.section != "" {
+			fields, _ = usage[path.section].(map[string]any)
 		}
-		if tokens, ok := positiveUsageNumber(value); ok {
-			return tokens, true
+		// An explicit zero is a reading, but a later positive alias wins.
+		if n, ok := usageNumber(fields, path.key); ok {
+			if n > 0 {
+				return n, true
+			}
+			if n == 0 {
+				sawZero = true
+			}
 		}
 	}
-	return 0, false
-}
-
-func positiveUsageNumber(value any) (float64, bool) {
-	switch n := value.(type) {
-	case float64:
-		return n, n > 0
-	case float32:
-		value := float64(n)
-		return value, value > 0
-	case int:
-		return float64(n), n > 0
-	case int64:
-		return float64(n), n > 0
-	case int32:
-		return float64(n), n > 0
-	case uint:
-		return float64(n), n > 0
-	case uint64:
-		return float64(n), n > 0
-	case uint32:
-		return float64(n), n > 0
-	default:
-		return 0, false
-	}
+	return 0, sawZero
 }
 
 func cloneUsageMap(usage map[string]any) map[string]any {
@@ -148,6 +129,16 @@ func usageNumber(usage map[string]any, key string) (float64, bool) {
 	case int:
 		return float64(n), true
 	case int64:
+		return float64(n), true
+	case int32:
+		return float64(n), true
+	case float32:
+		return float64(n), true
+	case uint:
+		return float64(n), true
+	case uint64:
+		return float64(n), true
+	case uint32:
 		return float64(n), true
 	case json.Number:
 		f, err := n.Float64()

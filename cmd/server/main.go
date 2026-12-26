@@ -34,7 +34,7 @@ import (
 )
 
 // appVersion 网关版本（fork 版：面板 + 任务体系），透出到 /panel/api/overview。
-const appVersion = "1.14.0-cn-rc.1"
+const appVersion = "1.14.0-rc.2"
 
 // usagePathFor 由 state 文件路径推出用量文件路径：同目录、文件名 usage.json。
 // 这样 config 里改 state_file 时用量数据跟着走，不需要额外配置项。
@@ -293,11 +293,16 @@ func main() {
 	log.Printf("[usage] 逐请求用量记录已启用: %s (%s)", usagePath, rec.Describe())
 
 	// 请求指标始终启用；JSONL 归档只写脱敏元数据，写盘失败不影响聊天请求。
+	diagnosticPath := ""
+	if cfg.Logging.DiagnosticsHistoryEnabled {
+		diagnosticPath = stateSibling(cfg.StateFile, "diagnostics-minute.json")
+	}
 	requestLog := reqlog.New(reqlog.Config{
-		Dir:           stateSibling(cfg.StateFile, "request-logs"),
-		Enabled:       cfg.Logging.RequestArchiveEnabled,
-		RetentionDays: cfg.Logging.RequestRetentionDays,
-		MaxBytes:      int64(cfg.Logging.RequestArchiveMaxMB) << 20,
+		DiagnosticPath: diagnosticPath,
+		Dir:            stateSibling(cfg.StateFile, "request-logs"),
+		Enabled:        cfg.Logging.RequestArchiveEnabled,
+		RetentionDays:  cfg.Logging.RequestRetentionDays,
+		MaxBytes:       int64(cfg.Logging.RequestArchiveMaxMB) << 20,
 	})
 	defer requestLog.Close()
 	rs := requestLog.Snapshot().Archive
@@ -317,6 +322,9 @@ func main() {
 	log.Printf("[credithist] 积分历史已启用: %s", stateSibling(cfg.StateFile, "credit-history.json"))
 
 	pn := panel.New(panel.Config{
+		LoadGlobalModels: func(refresh bool) ([]upstream.ModelInfo, upstream.CatalogStatus) {
+			return server.GlobalModels(p, up, refresh)
+		},
 		LoadCNModels: func(refresh bool) ([]upstream.ModelInfo, upstream.CatalogStatus) {
 			return server.CNModels(p, up, refresh)
 		},
@@ -640,7 +648,7 @@ func restartRequiredFields(_ *Config) []string {
 		"upstream.models_probe_ua_cn", "upstream.models_probe_ua_global", "upstream.client_name", "upstream.device_token", "upstream.device_token_file",
 		"upstream.passthrough_ip", "upstream.tls_fingerprint", "cn.chat_base", "upstash",
 		"session_sticky.enabled", "session_sticky.ttl", "session_sticky.gc_interval", "prompt.mode", "prompt.file",
-		"logging.request_archive_enabled", "logging.request_retention_days", "logging.request_archive_max_mb",
+		"logging.diagnostics_history_enabled", "logging.request_archive_enabled", "logging.request_retention_days", "logging.request_archive_max_mb",
 		"global.enabled", "global.chat_base", "global.billing_base",
 	}
 }

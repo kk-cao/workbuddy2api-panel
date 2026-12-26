@@ -165,7 +165,7 @@ func selectCNCredits(packs []CreditPackage, s cnSummary, now time.Time) ([]Credi
 
 // Aggregate in the same UTC+8 days as the panel. When details lag the authoritative
 // balance, never attribute more expiring credits than are actually available.
-func cnExpiry(packs []CreditPackage, remain int64, now time.Time, soon time.Duration) (expiring int64, earliest time.Time, first int64, buckets []ExpiryBucket) {
+func creditExpiry(packs []CreditPackage, remain int64, now time.Time, soon time.Duration) (expiring int64, earliest time.Time, first int64, buckets []ExpiryBucket) {
 	if remain <= 0 {
 		return
 	}

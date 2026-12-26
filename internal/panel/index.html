@@ -681,6 +681,38 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
  .diag-scroll tr td:first-child {grid-column:1/-1;font-weight:600;max-width:none}
  .diag-scroll td[data-col]::before {display:block;content:attr(data-col);font-size:11px;line-height:1.7;color:var(--ink-2)}
 }
+
+.diag #diagModel {width:auto;max-width:min(365px,100%);height:32px;font-size:12px}
+.diag-info {display:flex;align-items:center;justify-content:space-between;gap:9px;flex-wrap:wrap}
+.diag-storage {display:inline-flex;align-items:center;gap:7px;font-size:12px;color:var(--ink-2)}
+.diag-storage::before {content:"";width:7px;height:7px;border-radius:50%;background:var(--ok)}
+.diag-storage.off::before {background:var(--ink-3)}
+.diag-storage.err::before {background:var(--warn)}
+.diag-kpis {grid-template-columns:repeat(5,minmax(0,1fr));margin-bottom:17px}
+.diag-kpis small,.diag-extra {display:block;font-size:11.5px;color:var(--ink-2);font-weight:400;line-height:1.6}
+.diag-kpis strong {overflow-wrap:anywhere}
+.diag-switch {margin:10px 0}
+.diag-col.cache b {background:var(--ok)}
+.diag-col.credits b {background:var(--accent)}
+.diag-col.no-reading {background:none;border-bottom:2px dotted var(--ink-3)}
+.diag-plot {height:88px}
+.diag-scroll table {min-width:755px}
+.diag-scroll td {vertical-align:top}
+.diag-scroll .diag-extra {font-size:11px}
+#mdNote {white-space:pre-line;line-height:1.55}
+@media(max-width:900px) { .diag-kpis {grid-template-columns:repeat(3,minmax(0,1fr))} }
+@media(max-width:680px) {
+  .diag-kpis {grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+  .diag-kpis strong {font-size:21px}
+  .diag-kpis > div:last-child {grid-column:1/-1}
+  .diag #diagModel {max-width:67%}
+  .diag-scroll table {min-width:0}
+  .diag-scroll tr {row-gap:9px}
+  .diag-storage {font-size:11px}
+  .diag-plot {height:66px}
+  .diag-axis {font-size:10px}
+  #mdNote {width:100%;overflow-wrap:anywhere}
+}
 </style>
 <!-- 移动端适配：独立文件，必须在主 <style> 之后（@media 覆盖依赖层叠顺序） -->
 <link rel="stylesheet" href="mobile.css">
@@ -866,7 +898,7 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
         <header>
           <h3>模型能力</h3>
           <span class="grow"></span>
-          <span class="note" id="mdNote">读取国内模型目录</span>
+          <span class="note" id="mdNote">读取模型目录</span>
           <button class="xs" id="btnModels">刷新目录</button>
         </header>
         <div class="fbar" id="mdFilter">
@@ -1303,6 +1335,9 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
         <div class="box">
           <header><h3>日志</h3></header>
           <div class="pad">
+            <div class="switch"><span class="lb">保存诊断历史</span>
+              <input type="checkbox" name="diagnostics_history_enabled"></div>
+            <div class="hint">按分钟保存脱敏汇总，最长 14 天。与请求归档分开，修改后需重启。关闭不会删除之前的文件。</div>
             <div class="switch"><span class="lb">记录调用来源（客户端 IP / User-Agent）</span>
               <input type="checkbox" name="request_client_info"></div>
             <div class="hint">开启后，「运行日志」页的请求记录会显示每次调用来自哪个 IP、用什么客户端；
@@ -1325,6 +1360,7 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
       <div class="box diag" id="diagBox">
         <header>
           <h3>请求诊断</h3>
+          <select id="diagModel" aria-label="按模型查看诊断趋势"><option value="">全部模型</option></select>
           <span class="grow"></span>
           <div class="diag-controls" role="group" aria-label="诊断时间范围">
             <button data-window="1h" aria-pressed="false">1 小时</button>
@@ -1334,8 +1370,20 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
           </div>
         </header>
         <div class="pad">
-          <div id="diagPeriod" class="note" role="status">正在读取本次运行的统计…</div>
+          <div class="diag-info">
+            <div id="diagPeriod" class="note" role="status">正在读取诊断历史…</div>
+            <span id="diagStorage" class="diag-storage"></span>
+          </div>
           <div id="diagOverview"></div>
+          <div class="diag-line diag-switch">
+            <div class="diag-controls" role="group" aria-label="趋势指标">
+              <button data-metric="requests" aria-pressed="true">请求量</button>
+              <button data-metric="cache" aria-pressed="false">命中率</button>
+              <button data-metric="credits" aria-pressed="false">实扣积分</button>
+            </div>
+            <span class="note" id="diagScale"></span>
+          </div>
+          <div id="diagChart"></div>
           <div class="diag-split">
             <div><h4>未完成请求</h4><div id="diagProblems"></div></div>
             <div><h4>长上下文未命中</h4><div id="diagMisses"></div></div>
@@ -1350,8 +1398,9 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
           <div class="diag-scroll" id="diagGroups"></div>
           <details class="diag-help">
             <summary>怎么看这些数据</summary>
-            <p>仅统计本次运行的国内请求，最多保留最近 16,384 条内存样本。斜纹区表示当时没有采集数据。未完成包括主动取消、传输中断和错误。</p>
-            <p>上游明确报告完全未命中且未命中量达到 1,000 个输入 token 时记录一次。按同模型、同会话上次观测到的账号与间隔分组。最长命中间隔来自同一账号的实际样本，不代表官方缓存期限。这里的线索不等于额外扣费。</p>
+            <p>诊断历史只保存分钟汇总。可查看最近 7 天并与前一段等长时间比较。重启或容量限制导致样本不足时不作完整对比。斜纹表示缺少观测，未完成包括错误、中断和主动取消。</p>
+            <p>命中率按命中输入量除以有缓存记录的输入总量计算。实扣积分只累计上游明确返回的数值，未返回时显示横线。每万 token 成本按同批有计费和用量记录的请求计算，包含输入和输出。模型价格或请求长度改变都会影响成本，不能把变化全部归因于缓存。</p>
+            <p>未命中输入达到 1,000 token 且命中为零时记为一次长输入未命中，按同模型、同会话前一次观测到的账号与时间间隔分类。最长命中间隔为实测样本，不代表官方缓存期限。</p>
           </details>
         </div>
       </div>

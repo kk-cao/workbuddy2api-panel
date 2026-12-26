@@ -469,18 +469,10 @@ func (h *Handler) modelList() []map[string]any {
 	// global 模型名单：仅 GlobalEnabled=true 时列出（逃生门）。
 	// 名单只取真实探测结果。
 	if h.cfg.GlobalEnabled {
-		// global 域 effort 能力三级查找：探测下发桶（权威）→ 静态兜底表 → 省略。
-		// 先 fetchGlobalModels（内部探测并落 effort 桶），再按 id 取快照。
-		globalIDs, globalAccount := h.fetchGlobalModels()
-		// 探测对象形态的全字段条目（与 fetchGlobalModels 共享同一次探测缓存）：
-		// 命中 id 才透出富字段；窄表/失败 → nil，按裸 ID 条目输出（不编造字段）。
-		// globalAccount 为 nil（无 global 号）时返回 nil，跳过富字段映射。
-		globalInfos := map[string]upstream.ModelInfo{}
-		for _, mi := range h.cfg.Upstream.FetchGlobalModelInfos(globalAccount) {
-			globalInfos[mi.ID] = mi
-		}
+		globalInfos, _ := GlobalModels(h.cfg.Pool, h.cfg.Upstream, false)
 		globalEfforts, globalDefaults := h.cfg.Upstream.GlobalEffortSnapshot()
-		for _, id := range globalIDs {
+		for _, mi := range globalInfos {
+			id := mi.ID
 			if _, ok := hidden["global:"+id]; ok {
 				continue
 			}
@@ -491,11 +483,8 @@ func (h *Handler) modelList() []map[string]any {
 				"owned_by": "workbuddy",
 			}
 			// context_length / max_output_tokens 四级查找（与 CN 动态分支同口径）。
-			var remoteCtx, remoteOut int64
-			if mi, ok := globalInfos[id]; ok {
-				entry = applyModelInfoFields(entry, mi)
-				remoteCtx, remoteOut = mi.ContextWindow, mi.MaxTokens
-			}
+			remoteCtx, remoteOut := mi.ContextWindow, mi.MaxTokens
+			entry = applyModelInfoFields(entry, mi)
 			entry["context_length"] = upstream.ContextWindowListingV4(id, remoteCtx, h.cfg.Upstream.HTTP)
 			if mo, ok := upstream.MaxOutputTokensListingV4(id, remoteOut, h.cfg.Upstream.HTTP); ok {
 				entry["max_output_tokens"] = mo
@@ -512,18 +501,22 @@ func (h *Handler) modelList() []map[string]any {
 	return out
 }
 
-// fetchGlobalModels 返回 global 模型名单（纯动态探测结果）及被探测账号。
-// 缓存/失败回落封在 upstream.FetchGlobalModels（内部 1h + 5min 负缓存）。
-// 本方法只负责"何时探测"：池中无 global 账号 → 空名单 + nil 账号（零上游调用）。
-// 返回的 acct 供调用方在同一账号上取富 ModelInfo（FetchGlobalModelInfos 与
-// FetchGlobalModels 共享缓存，不会触发第二次上游探测）。
-// GlobalEnabled=false 时 modelList 已不进入本分支（逃生门在调用方 gate）。
-func (h *Handler) fetchGlobalModels() ([]string, *auth.Auth) {
-	acct := h.cfg.Pool.PickExcludingForRealm(nil, "", "global")
-	if acct == nil {
-		return nil, nil
+// GlobalModels shares one catalog between the admin and inference endpoints.
+func GlobalModels(p *pool.Pool, c *upstream.Client, force bool) ([]upstream.ModelInfo, upstream.CatalogStatus) {
+	if c == nil || !c.GlobalEnabled {
+		return nil, upstream.CatalogStatus{Source: "unavailable"}
 	}
-	return h.cfg.Upstream.FetchGlobalModels(acct), acct
+	ids := p.AvailableUIDsForRealm("global")
+	if len(ids) > 0 {
+		if acct := p.AuthByUID(ids[0]); acct != nil {
+			return c.GlobalDirectory(acct, force)
+		}
+	}
+	_, healthy, _, _, busy := p.CountsDetailedForRealm("global")
+	if healthy > 0 && healthy == busy {
+		return c.GlobalDirectory(nil, false)
+	}
+	return nil, upstream.CatalogStatus{Source: "unavailable"}
 }
 
 func (h *Handler) fetchDynamicModels() []upstream.ModelInfo {
@@ -691,6 +684,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 靠顺序传递会让将来重排代码时静默把速率算回旧的错口径。
 	recordAttempt := func(uid string, delta pool.TokenUsageDelta, credit float64, hasCredit bool, started time.Time, ttfb time.Duration) {
 		st.attempts++
+		st.credit, st.hasCredit = credit, hasCredit
 		if delta.HasPromptTokens {
 			st.promptTokens = delta.PromptTokens
 		}
@@ -699,7 +693,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 		if delta.HasTotalTokens {
 			st.totalTokens = delta.TotalTokens
-		} else if delta.HasPromptTokens || delta.HasCompletionTokens {
+		} else if delta.HasPromptTokens && delta.HasCompletionTokens {
 			st.totalTokens = st.promptTokens + st.completionTokens
 		}
 		delta.Model = bareModel
@@ -1037,6 +1031,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 		st.uid = acct.UID
+		st.realm = acct.Realm()
 		// 同步昵称：请求流水行只写 uid8 时无法直观看是哪一号，昵称随本次选号带入日志行。
 		st.nick = acct.Nickname
 		if crossRealm && h.cfg.Upstream != nil && acct.Realm() != realm {
@@ -1120,7 +1115,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			status = uerr.Status
 		}
 		if uerr == nil && terr != nil {
-			if acct.Realm() == "cn" && r.Context().Err() != nil {
+			if r.Context().Err() != nil {
 				// The downstream gave up before headers. Release via defer, retaining the binding.
 				st.status, st.outcome = 499, reqlog.OutcomeInterrupted
 				recordAttempt(acct.UID, pool.TokenUsageDelta{}, 0, false, attemptStarted, 0)
@@ -1421,7 +1416,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// 流式：透传结束后立即关闭上游 body，避免 defer 在轮转场景下堆积 fd。
 			st.status = http.StatusOK
 			stats := newChatStatsReaderSince(rc, st.start)
-			report := upstream.StreamReport{ExplicitErrors: acct.Realm() == "cn"}
+			report := upstream.StreamReport{ExplicitErrors: true}
 			wire := &responseObserver{ResponseWriter: w}
 			// gateway_hint（SSE）：成功状态 200 已开流，中途 error 帧透传时附加
 			// hint 字段（hintFn 惰性求值——正常流零开销，只有真撞到 error 帧才
@@ -1594,8 +1589,6 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// 成本账本：末帧 usage 带 credit 与 token 总数时记录实测单价，
 			// 供下次选号把免费/便宜的号排在前面。
 			if hasCredit {
-				st.credit = credit
-				st.hasCredit = true
 				if total, tok := stats.TotalTokens(); tok && total > 0 {
 					h.cfg.Pool.NoteModelCost(acct.UID, bareModel, credit, total)
 				}
@@ -1607,14 +1600,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		if h.extraFields != nil && sigScope != "" {
 			sigTap = upstream.NewExtraFieldsTap(h.extraFields, sigScope)
 		}
-		aggregate := upstream.AggregateWithRedact
-		if acct.Realm() == "cn" {
-			aggregate = upstream.AggregateCN
-		}
-		resp, err := aggregate(rc, sigTap, toolNames, redactScope)
+		resp, err := upstream.AggregateChecked(rc, sigTap, toolNames, redactScope)
 		rc.Close()
 		if err != nil {
-			if acct.Realm() == "cn" && (r.Context().Err() != nil || errors.Is(err, upstream.ErrStreamIdle) || errors.Is(err, upstream.ErrStreamRead)) {
+			if r.Context().Err() != nil || errors.Is(err, upstream.ErrStreamIdle) || errors.Is(err, upstream.ErrStreamRead) {
 				if r.Context().Err() != nil {
 					st.status, st.outcome = 499, reqlog.OutcomeInterrupted
 					w.WriteHeader(499)
@@ -1680,8 +1669,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				st.outcome = reqlog.OutcomeInterrupted
 			}
 		}
-		credit, total, hasCredit := usageCreditTotal(resp)
-		if usage, ok := resp["usage"].(map[string]any); ok {
+		usage, _ := resp["usage"].(map[string]any)
+		credit, hasCredit := reportedCredit(usage)
+		if usage != nil {
 			if hit, miss, okC := cacheTokensFromUsage(usage); okC {
 				st.cacheHit, st.cacheMiss, st.hasCache = hit, miss, true
 			}
@@ -1708,10 +1698,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			h.cfg.Session.Bind(sessKey, acct.UID)
 		}
 		// 成本账本（非流式）：从聚合响应的 usage 取 credit 与 token 总数。
-		if hasCredit {
-			st.credit = credit
-			st.hasCredit = true
-			h.cfg.Pool.NoteModelCost(acct.UID, bareModel, credit, total)
+		if hasCredit && st.totalTokens > 0 {
+			h.cfg.Pool.NoteModelCost(acct.UID, bareModel, credit, int(st.totalTokens))
 		}
 		return
 	}
@@ -1864,21 +1852,6 @@ func promptTooLongMessage(body string) string {
 		return "prompt is too long"
 	}
 	return body
-}
-
-// usageCreditTotal 从聚合响应取 usage.credit 与 total_tokens（成本台账非流式入口）。
-// 任一字段缺失/非法 → ok=false（不记录）。
-func usageCreditTotal(resp map[string]any) (credit float64, total int, ok bool) {
-	usage, _ := resp["usage"].(map[string]any)
-	if usage == nil {
-		return 0, 0, false
-	}
-	c, _ := usage["credit"].(float64)
-	t, _ := usage["total_tokens"].(float64)
-	if t <= 0 {
-		return 0, 0, false
-	}
-	return c, int(t), true
 }
 
 // rotateBackoff 轮转间指数退避 + 抖动（WAF 403 修复 P0-2）：第 i 次轮转失败

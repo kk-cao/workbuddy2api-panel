@@ -78,22 +78,22 @@ type summaryPackage struct {
 }
 
 type packageDetail struct {
-	PackageCode                  string    `json:"PackageCode"`
-	PackageName                  string    `json:"PackageName"`
-	DeductionEndTime             int64     `json:"DeductionEndTime"`
-	ExpiredTime                  string    `json:"ExpiredTime"`
-	CycleEndTime                 string    `json:"CycleEndTime"`
-	CapacitySize                 flexFloat `json:"CapacitySize"`
-	CapacityRemain               flexFloat `json:"CapacityRemain"`
-	CapacityUsed                 flexFloat `json:"CapacityUsed"`
-	CycleCapacitySize            flexFloat `json:"CycleCapacitySize"`
-	CycleCapacityRemain          flexFloat `json:"CycleCapacityRemain"`
-	CycleCapacityUsed            flexFloat `json:"CycleCapacityUsed"`
-	CapacitySizePrecise          flexFloat `json:"CapacitySizePrecise"`
-	CapacityRemainPrecise        flexFloat `json:"CapacityRemainPrecise"`
-	CycleCapacitySizePrecise     flexFloat `json:"CycleCapacitySizePrecise"`
-	CycleCapacityRemainPrecise   flexFloat `json:"CycleCapacityRemainPrecise"`
-	CapacityUnit                 string    `json:"CapacityUnit"`
+	PackageCode                string     `json:"PackageCode"`
+	PackageName                string     `json:"PackageName"`
+	DeductionEndTime           int64      `json:"DeductionEndTime"`
+	ExpiredTime                string     `json:"ExpiredTime"`
+	CycleEndTime               string     `json:"CycleEndTime"`
+	CapacitySize               flexFloat  `json:"CapacitySize"`
+	CapacityRemain             *flexFloat `json:"CapacityRemain"`
+	CapacityUsed               flexFloat  `json:"CapacityUsed"`
+	CycleCapacitySize          flexFloat  `json:"CycleCapacitySize"`
+	CycleCapacityRemain        *flexFloat `json:"CycleCapacityRemain"`
+	CycleCapacityUsed          flexFloat  `json:"CycleCapacityUsed"`
+	CapacitySizePrecise        flexFloat  `json:"CapacitySizePrecise"`
+	CapacityRemainPrecise      *flexFloat `json:"CapacityRemainPrecise"`
+	CycleCapacitySizePrecise   flexFloat  `json:"CycleCapacitySizePrecise"`
+	CycleCapacityRemainPrecise *flexFloat `json:"CycleCapacityRemainPrecise"`
+	CapacityUnit               string     `json:"CapacityUnit"`
 }
 
 type summaryReply struct {
@@ -119,129 +119,107 @@ func packageEndAtEx(deductionMS int64, expired, cycleEnd string) (end time.Time,
 	return t, ok, ok
 }
 
-// globalUserResource 国际版个人额度查询：summary 给总额与付费身份，paid/free 明细补到期批次。
+// The overview and detail screen must use the same US summary and package limits.
+// Never apply the CN subscription ranking to the US catalog.
 func (c *Client) globalUserResource(a *auth.Auth, soon time.Duration) (remain, total, expiring int64, earliestAt time.Time, earliestRemaining int64, buckets []ExpiryBucket, err error) {
+	now := time.Now()
+	packs, remain, total, err := c.globalCreditPackages(a, now)
+	if err != nil {
+		return
+	}
+	expiring, earliestAt, earliestRemaining, buckets = creditExpiry(packs, remain, now, soon)
+	c.notifyCredits(a, remain, nil)
+	return
+}
+
+func (c *Client) globalCreditPackages(a *auth.Auth, now time.Time) ([]CreditPackage, int64, int64, error) {
 	raw, err := c.billingJSON(a, "POST", billingSummaryPath, map[string]any{})
 	if err != nil {
-		return 0, 0, 0, time.Time{}, 0, nil, err
+		return nil, 0, 0, err
 	}
 	var sum summaryReply
-	if uerr := json.Unmarshal(raw, &sum); uerr != nil {
-		return 0, 0, 0, time.Time{}, 0, nil, fmt.Errorf("billing summary parse: %w", uerr)
+	if err := json.Unmarshal(raw, &sum); err != nil || sum.Packages == nil {
+		return nil, 0, 0, fmt.Errorf("missing or invalid US resource summary")
 	}
 	if a != nil && sum.IsPaidUser != nil {
 		c.NotePaidUser(a.UID, *sum.IsPaidUser)
 	}
-	now := time.Now()
-	remainByCode := make(map[string]int64, len(sum.Packages))
+	var remain, total int64
+	budgets := map[string]int64{}
+	codes := []string{}
 	for _, p := range sum.Packages {
 		if !isCreditUnit(p.CapacityUnit) {
 			continue
 		}
-		r := int64(p.CycleRemainCapacity)
-		s := int64(p.CycleTotalCapacity)
-		if r < 0 {
-			r = 0
+		available, capacity := max(int64(p.CycleRemainCapacity), 0), max(int64(p.CycleTotalCapacity), 0)
+		if capacity > 0 {
+			available = min(available, capacity)
 		}
-		if r > s && s > 0 {
-			r = s
-		}
-		remain += r
-		total += s
-		if p.PackageCode != "" {
-			remainByCode[p.PackageCode] = r
-		}
-	}
-
-	codes := make([]string, 0, len(sum.Packages))
-	for _, p := range sum.Packages {
-		if !isCreditUnit(p.CapacityUnit) {
-			continue
-		}
-		if p.PackageCode != "" {
-			codes = append(codes, p.PackageCode)
+		total += max(capacity, available)
+		remain += available
+		if code := strings.TrimSpace(p.PackageCode); code != "" {
+			if _, ok := budgets[code]; !ok {
+				codes = append(codes, code)
+			}
+			budgets[code] += available
 		}
 	}
-	details := c.globalPackageDetails(a, codes)
-
-	type pick struct {
-		d   packageDetail
-		end time.Time
-	}
-	type cycleKey struct {
+	type cycle struct {
 		code string
 		end  int64
 	}
-	merged := make(map[cycleKey]pick, len(details))
-	cycleFallback := 0
-	for _, d := range details {
-		end, fromCycle, ok := packageEndAtEx(d.DeductionEndTime, d.ExpiredTime, d.CycleEndTime)
-		if !ok || !end.After(now) {
-			continue
-		}
-		if fromCycle {
-			cycleFallback++
-		}
-		k := cycleKey{d.PackageCode, end.Unix()}
-		if cur, seen := merged[k]; seen {
-			if d.balanceRemain() > cur.d.balanceRemain() {
-				merged[k] = pick{d: d, end: end}
+	unique := map[cycle]CreditPackage{}
+	missing := map[cycle]bool{}
+	if len(codes) > 0 && remain > 0 {
+		for _, d := range c.globalPackageDetails(a, codes) {
+			if budgets[d.PackageCode] <= 0 {
+				continue
 			}
-			continue
-		}
-		merged[k] = pick{d: d, end: end}
-	}
-	if cycleFallback > 0 && estimatedExpiryWarnDue(a.UID, now) {
-		log.Printf("WARN: [billing] %d 个积分类的到期日只能按计量周期（CycleEndTime）推算，非真实扣费截止（acct=%s）",
-			cycleFallback, logfmt.Label(a.UID, nicknameOf(a)))
-	}
-
-	futurePerCode := make(map[string]int, len(merged))
-	for k := range merged {
-		futurePerCode[k.code]++
-	}
-	byDate := make(map[string]*ExpiryBucket)
-	for k, p := range merged {
-		r := int64(p.d.balanceRemain())
-		if r <= 0 && futurePerCode[k.code] == 1 {
-			if sr, ok := remainByCode[k.code]; ok {
-				r = sr
+			end, estimated, ok := packageEndAtEx(d.DeductionEndTime, d.ExpiredTime, d.CycleEndTime)
+			if !ok || !end.After(now) {
+				continue
 			}
-		}
-		if r <= 0 {
-			continue
-		}
-		end := p.end
-		if earliestAt.IsZero() || end.Before(earliestAt) {
-			earliestAt = end
-		}
-		day := end.In(softRateResetLoc).Format("2006-01-02")
-		b, seen := byDate[day]
-		if !seen {
-			b = &ExpiryBucket{Date: day, ExpireAt: end}
-			byDate[day] = b
-		} else if end.Before(b.ExpireAt) {
-			b.ExpireAt = end
-		}
-		b.Remain += r
-		if soon > 0 && !end.After(now.Add(soon)) {
-			expiring += r
+			if estimated && estimatedExpiryWarnDue(a.UID, now) {
+				log.Printf("WARN: [billing] US expiry based on billing cycle (acct=%s)", logfmt.Label(a.UID, nicknameOf(a)))
+			}
+			k := cycle{d.PackageCode, end.UnixMilli()}
+			size, n, cyclic, known := d.currentAmounts()
+			if prev, ok := unique[k]; ok && prev.Remain >= n && (!missing[k] || !known) {
+				continue
+			}
+			missing[k] = !known
+			unique[k] = CreditPackage{Name: d.PackageName, PackageCode: d.PackageCode, Size: size, Remain: n, ExpiresAt: k.end, EndTime: end.In(softRateResetLoc).Format(time.RFC3339), Cycle: cyclic}
 		}
 	}
-	dates := make([]string, 0, len(byDate))
-	for d := range byDate {
-		dates = append(dates, d)
+	packs := make([]CreditPackage, 0, len(unique)+len(codes))
+	count := map[string]int{}
+	for _, p := range unique {
+		packs = append(packs, p)
+		count[p.PackageCode]++
 	}
-	sort.Strings(dates)
-	if len(dates) > 0 {
-		buckets = make([]ExpiryBucket, 0, len(dates))
-		for _, d := range dates {
-			buckets = append(buckets, *byDate[d])
+	sort.Slice(packs, func(i, j int) bool {
+		if packs[i].ExpiresAt == packs[j].ExpiresAt {
+			return packs[i].PackageCode < packs[j].PackageCode
 		}
-		earliestRemaining = buckets[0].Remain
+		return packs[i].ExpiresAt < packs[j].ExpiresAt
+	})
+	pending := remain
+	for i := range packs {
+		p := &packs[i]
+		if missing[cycle{p.PackageCode, p.ExpiresAt}] && count[p.PackageCode] == 1 {
+			p.Remain = budgets[p.PackageCode]
+		}
+		p.Remain = min(p.Remain, budgets[p.PackageCode])
+		budgets[p.PackageCode] -= p.Remain
+		pending -= p.Remain
+		p.Size = max(p.Size, p.Remain)
+		p.Used = p.Size - p.Remain
 	}
-	c.notifyCredits(a, remain, nil)
-	return remain, total, expiring, earliestAt, earliestRemaining, buckets, nil
+	// Preserve authoritative balances when the detail endpoint is unavailable.
+	if pending > 0 {
+		packs = append(packs, CreditPackage{Name: "汇总余额（到期时间未确认）", Remain: pending, Size: pending})
+	}
+	return packs, remain, total, nil
 }
 
 func (c *Client) globalPackageDetails(a *auth.Auth, codes []string) []packageDetail {
@@ -298,19 +276,28 @@ func (c *Client) globalPackageDetails(a *auth.Auth, codes []string) []packageDet
 	return out
 }
 
-func (d packageDetail) balanceRemain() float64 {
-	prefer := func(precise, plain, preciseCycle, plainCycle flexFloat) float64 {
-		if preciseCycle > 0 || plainCycle > 0 {
-			if preciseCycle > 0 {
-				return float64(preciseCycle)
-			}
-			return float64(plainCycle)
-		}
-		if precise > 0 {
-			return float64(precise)
-		}
-		return float64(plain)
+// Keep capacity and balance on the same period. A zero balance must not
+// fall back to a positive whole-package balance or acquire an expiry by guess.
+func (d packageDetail) currentAmounts() (size, remain int64, cyclic, known bool) {
+	capacity, precise := d.CapacitySize, d.CapacitySizePrecise
+	balance, exact := d.CapacityRemain, d.CapacityRemainPrecise
+	// Single-use packages can carry blank (zero) cycle placeholders.
+	cyclic = d.CycleCapacitySize > 0 || d.CycleCapacitySizePrecise > 0
+	if !cyclic && capacity <= 0 && precise <= 0 {
+		cyclic = d.CycleCapacityRemain != nil || d.CycleCapacityRemainPrecise != nil
 	}
-	return prefer(d.CapacityRemainPrecise, d.CapacityRemain,
-		d.CycleCapacityRemainPrecise, d.CycleCapacityRemain)
+	if cyclic {
+		capacity, precise = d.CycleCapacitySize, d.CycleCapacitySizePrecise
+		balance, exact = d.CycleCapacityRemain, d.CycleCapacityRemainPrecise
+	}
+	if precise > 0 {
+		capacity = precise
+	}
+	if exact != nil {
+		balance = exact
+	}
+	if balance != nil {
+		remain = max(0, int64(*balance))
+	}
+	return max(remain, int64(capacity)), remain, cyclic, balance != nil
 }

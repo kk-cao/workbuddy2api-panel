@@ -47,12 +47,13 @@ const (
 
 // Config 归档参数。Enabled=false 时仍保留内存指标。
 type Config struct {
-	Dir           string
-	Enabled       bool
-	RetentionDays int
-	MaxBytes      int64
-	FileMaxBytes  int64
-	QueueSize     int
+	DiagnosticPath string // 独立的分钟汇总，空路径只保留内存指标。
+	Dir            string
+	Enabled        bool
+	RetentionDays  int
+	MaxBytes       int64
+	FileMaxBytes   int64
+	QueueSize      int
 }
 
 // Event 是一条脱敏请求记录。Account 只保存“昵称(uid8)”标签，不保存完整 UID。
@@ -62,6 +63,7 @@ type Config struct {
 // 归档里不会出现来源字段）——来源信息比 token 计数敏感，运营可自行决定是否落盘。
 // 仍然不写提示词、响应正文、Authorization 或其它凭证。
 type Event struct {
+	Realm            string    `json:"realm,omitempty"`
 	Problem          string    `json:"problem,omitempty"`
 	CacheReason      string    `json:"cache_reason,omitempty"`
 	CacheGapSec      int64     `json:"cache_gap_sec,omitempty"`
@@ -129,6 +131,7 @@ type Snapshot struct {
 
 // Recorder 并发安全的有界请求指标与归档记录器。
 type Recorder struct {
+	disk        *diagnosticDisk
 	history     history
 	mu          sync.Mutex
 	started     time.Time
@@ -141,7 +144,7 @@ type Recorder struct {
 	archive     *archiveWriter
 }
 
-// New 创建记录器；Dir 为空或 Enabled=false 时只启用内存指标。
+// New 创建记录器。逐条归档与分钟汇总可独立启用。
 func New(cfg Config) *Recorder {
 	if cfg.FileMaxBytes <= 0 {
 		cfg.FileMaxBytes = defaultFileMax
@@ -151,6 +154,7 @@ func New(cfg Config) *Recorder {
 	}
 	r := &Recorder{started: time.Now(), recent: make([]Event, 0, recentLimit)}
 	r.archive = newArchiveWriter(cfg)
+	r.startDiagnostics(cfg.DiagnosticPath)
 	return r
 }
 
@@ -242,10 +246,15 @@ func (r *Recorder) ReadArchive(limit int, filter Filter) ([]Event, error) {
 
 // Close 刷盘并停止后台归档。
 func (r *Recorder) Close() {
-	if r == nil || r.archive == nil {
+	if r == nil {
 		return
 	}
-	r.archive.close()
+	if r.disk != nil {
+		r.disk.once.Do(func() { close(r.disk.stop); <-r.disk.done })
+	}
+	if r.archive != nil {
+		r.archive.close()
+	}
 }
 
 func round1(v float64) float64 {
