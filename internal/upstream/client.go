@@ -823,8 +823,9 @@ type apiEnvelope struct {
 
 // Client 上游 HTTP 客户端。Base 字段可覆盖便于测试。
 type Client struct {
-	HTTP        *http.Client
-	Maintenance MaintenancePolicy
+	DirectoryBase string
+	HTTP          *http.Client
+	Maintenance   MaintenancePolicy
 
 	// ChatHTTP 聊天 SSE 专用 client：无总时长上限（Timeout=0），首字节由
 	// Transport.ResponseHeaderTimeout 约束，流中空闲由 IdleTimeout 约束。
@@ -3412,6 +3413,8 @@ func truncate(s string, n int) string {
 
 // CatalogStatus describes the provenance of the displayed CN directory.
 type CatalogStatus struct {
+	Reason    string     `json:"reason,omitempty"`
+	Disk      bool       `json:"disk,omitempty"`
 	Source    string     `json:"source"`
 	UpdatedAt *time.Time `json:"updated_at,omitempty"`
 	RetryAt   *time.Time `json:"retry_at,omitempty"`

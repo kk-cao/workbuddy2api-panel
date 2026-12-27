@@ -60,6 +60,7 @@ type fetchGlobalModelsCache struct {
 	infos    []ModelInfo // 成功缓存：对象形态的全字段条目（窄表/失败形态为 nil）
 	fetched  time.Time
 	lastFail time.Time
+	reason   string
 }
 
 // globalModelsTTL / globalModelsFailCooldown 探测缓存时长：成功 1h，失败 5min 负缓存。
@@ -147,6 +148,7 @@ func (c *Client) GlobalDirectory(a *auth.Auth, force bool) ([]ModelInfo, Catalog
 	if retry := m.lastFail.Add(globalModelsFailCooldown); retry.After(time.Now()) {
 		state.Source = "fallback"
 		state.RetryAt = &retry
+		state.Reason = m.reason
 	}
 	if a == nil {
 		state.Source = "busy"
@@ -189,6 +191,7 @@ func (c *Client) fetchGlobalCatalog(a *auth.Auth, force bool) (names []string, i
 		c.globalModels.Lock()
 		if !errors.Is(err, ErrMaintenancePaused) {
 			c.globalModels.lastFail = time.Now()
+			c.globalModels.reason = CatalogFailure(err)
 		}
 		names, infos = c.globalModels.snapshotLocked()
 		c.globalModels.Unlock()

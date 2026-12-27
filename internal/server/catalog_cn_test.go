@@ -51,3 +51,54 @@ func TestCNDirectoryStatusAndVisibility(t *testing.T) {
 		t.Fatalf("expired data still visible %+v", status)
 	}
 }
+
+func TestDirectoryPrefersRecentSuccessAndSkipsRevoked(t *testing.T) {
+	p := testPoolWith(&auth.Auth{UID: "a", AccessToken: "one", ExpiresAt: 9999999999}, &auth.Auth{UID: "b", AccessToken: "two", ExpiresAt: 9999999999})
+	up := newFakeUpstream(t, func(string) (int, string, bool) { panic("selection must be local") })
+	NewHandler(Config{Pool: p, Upstream: up})
+	pick := func() *auth.Auth { return catalogAccount(p, up, p.AvailableUIDsForRealm("cn")) }
+	p.NoteSuccess("b")
+	if got := pick(); got == nil || got.UID != "b" {
+		t.Fatal("ignored recent success")
+	}
+	p.MarkRenewDead("b", "revoked")
+	if got := pick(); got == nil || got.UID != "a" {
+		t.Fatal("used revoked renewal")
+	}
+	p.MarkRenewDead("a", "revoked")
+	if pick() != nil {
+		t.Fatal("all renewals revoked")
+	}
+}
+
+func TestDirectory401AfterRestart(t *testing.T) {
+	clear := func() {
+		dynamicModelsCache.Lock()
+		defer dynamicModelsCache.Unlock()
+		dynamicModelsCache.ids = nil
+		dynamicModelsCache.fetched = time.Time{}
+		dynamicModelsCache.lastFail = time.Time{}
+		dynamicModelsCache.reason = ""
+	}
+	clear()
+	defer clear()
+	var calls atomic.Int32
+	up := newFakeUpstream(t, func(string) (int, string, bool) { calls.Add(1); return 401, "<html>private</html>", false })
+	up.DirectoryBase = t.TempDir() + "/directory"
+	at := time.Now().Add(-time.Hour)
+	up.DirectorySnapshot("cn", []upstream.ModelInfo{{ID: "persisted"}}, upstream.CatalogStatus{Source: "upstream", UpdatedAt: &at})
+	p := testPoolWith(&auth.Auth{UID: "a", AccessToken: "one", ExpiresAt: 9999999999}, &auth.Auth{UID: "b", AccessToken: "two", ExpiresAt: 9999999999})
+	NewHandler(Config{Pool: p, Upstream: up})
+	for i := 0; i < 2; i++ {
+		rows, s := CNModels(p, up, true)
+		if len(rows) != 1 || rows[0].ID != "persisted" || !s.Disk || s.Reason != "status 401" || s.RetryAt == nil || !s.UpdatedAt.Equal(at) || s.Source != "fallback" {
+			t.Fatalf("bad fallback %+v", s)
+		}
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("expected one pair of probes, got %d", calls.Load())
+	}
+	if len(cachedModelsSnapshot()) != 0 {
+		t.Fatal("display cache leaked into routing hints")
+	}
+}

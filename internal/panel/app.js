@@ -883,17 +883,18 @@ async function loadModels(force = false) {
     mdAll = d.models || [];
     const sources = [['CN',d.cn_catalog],['US',d.global_catalog]].filter(entry => entry[1]);
     $('mdNote').textContent = sources.map(([region,meta]) => {
-      const state = meta.expired ? '目录已过期' : ({ fallback:'上游暂不可用',busy:'账号忙碌',unavailable:'暂无可用账号',cache:'已缓存',upstream:'刚刚更新' })[meta.source] || '';
+      const state = meta.expired ? '目录已过期' : ({ fallback:'刷新失败',busy:'暂无可用于刷新目录的账号，请检查登录状态或稍后重试',unavailable:'暂无可用账号',cache:'已缓存',upstream:'刚刚更新' })[meta.source] || '';
       const last = meta.updated_at ? new Date(meta.updated_at).toLocaleString('zh-CN', { timeZone:'Asia/Shanghai', hour12:false }) : '';
-      return [region,state,meta.stale && !meta.expired ? '沿用旧快照' : '',last ? '上次成功 ' + last : '尚无快照',
-        meta.retry_at ? '下次尝试 ' + new Date(meta.retry_at).toLocaleTimeString('zh-CN', {timeZone:'Asia/Shanghai', hour12:false}) : ''].filter(Boolean).join(' · ');
+      const why = ({'status 401':'上游认证失败（401），请检查账号登录状态','status 403':'上游拒绝访问（403）','status 429':'上游限流（429）',empty:'上游目录为空',failed:'上游请求失败'})[meta.reason] || meta.reason;
+      return [region,state,why,meta.disk ? '使用磁盘快照' : meta.stale && !meta.expired ? '沿用旧快照' : '',last ? '上次成功 ' + last : '尚无快照',
+        meta.retry_at ? '可重试时间 ' + new Date(meta.retry_at).toLocaleTimeString('zh-CN', {timeZone:'Asia/Shanghai', hour12:false}) : ''].filter(Boolean).join(' · ');
     }).join('\n');
     $('mdNote').classList.toggle('warn',sources.some(([,meta]) => meta.stale || meta.retry_at));
     mdProbes = pr.probes || {};
     mdLocks = Array.isArray(st.model_locks) ? st.model_locks : [];
     mdRecent = Array.isArray(rm.recent) ? rm.recent : [];
     if (!mdAll.length) {
-      tb.innerHTML = '<tr><td colspan="7"><div class="empty">上游未返回模型</div></td></tr>';
+      tb.innerHTML = '<tr><td colspan="7"><div class="empty">暂无可用目录，请查看上方状态</div></td></tr>';
       $('mdCount').textContent = '';
 
       return;

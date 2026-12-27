@@ -334,6 +334,7 @@ func countsMapFrom(total, healthy, cooling, disabled, inFlightFull int) map[stri
 
 // dynamicModelsCache 动态模型缓存。
 var dynamicModelsCache struct {
+	reason string
 	sync.RWMutex
 	ids      []upstream.ModelInfo
 	fetched  time.Time // 最近一次成功拉取时间
@@ -506,6 +507,10 @@ func GlobalModels(p *pool.Pool, c *upstream.Client, force bool) ([]upstream.Mode
 	if c == nil || !c.GlobalEnabled {
 		return nil, upstream.CatalogStatus{Source: "unavailable"}
 	}
+	rows, status := liveGlobalModels(p, c, force)
+	return c.DirectorySnapshot("global", rows, status)
+}
+func liveGlobalModels(p *pool.Pool, c *upstream.Client, force bool) ([]upstream.ModelInfo, upstream.CatalogStatus) {
 	ids := p.AvailableUIDsForRealm("global")
 	if acct := catalogAccount(p, c, ids); acct != nil {
 		return c.GlobalDirectory(acct, force)

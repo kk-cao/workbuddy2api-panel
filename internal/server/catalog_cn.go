@@ -2,7 +2,7 @@ package server
 
 import (
 	"errors"
-	"fmt"
+
 	"log"
 	"sync"
 	"time"
@@ -18,15 +18,28 @@ var catalogFetch sync.Mutex
 
 // Filter locally before any I/O. A real upstream refusal never causes rotation.
 func catalogAccount(p *pool.Pool, c *upstream.Client, ids []string) *auth.Auth {
+	var best *auth.Auth
+	var last time.Time
+	var failures int
 	for _, id := range ids {
 		if a := p.AuthByUID(id); c.CanFetchCatalog(a) {
-			return a
+			s, ok := p.Status(id)
+			if !ok || s.RenewDead {
+				continue
+			}
+			if best == nil || s.ConsecutiveFails < failures || (s.ConsecutiveFails == failures && s.LastSuccessTime.After(last)) {
+				best, failures, last = a, s.ConsecutiveFails, s.LastSuccessTime
+			}
 		}
 	}
-	return nil
+	return best
 }
 
 func CNModels(p *pool.Pool, c *upstream.Client, refresh bool) ([]upstream.ModelInfo, upstream.CatalogStatus) {
+	snapshot := func(source string) ([]upstream.ModelInfo, upstream.CatalogStatus) {
+		rows, status := cnSnapshot(source)
+		return c.DirectorySnapshot("cn", rows, status)
+	}
 	catalogFetch.Lock()
 	defer catalogFetch.Unlock()
 	ids := p.AvailableUIDsForRealm("cn")
@@ -35,7 +48,7 @@ func CNModels(p *pool.Pool, c *upstream.Client, refresh bool) ([]upstream.ModelI
 		if healthy == 0 || healthy != busy {
 			return nil, upstream.CatalogStatus{Source: "unavailable"}
 		}
-		return cnSnapshot("busy")
+		return snapshot("busy")
 	}
 	dynamicModelsCache.RLock()
 	fresh := len(dynamicModelsCache.ids) > 0 && time.Since(dynamicModelsCache.fetched) < dynamicModelsTTL
@@ -44,28 +57,27 @@ func CNModels(p *pool.Pool, c *upstream.Client, refresh bool) ([]upstream.ModelI
 	canRefresh := refresh && time.Since(dynamicModelsCache.fetched) >= 30*time.Second
 	dynamicModelsCache.RUnlock()
 	if cooldown {
-		return cnSnapshot("fallback")
+		return snapshot("fallback")
 	}
 	if fresh && !canRefresh {
-		return cnSnapshot("cache")
+		return snapshot("cache")
 	}
 	a := catalogAccount(p, c, ids)
 	if a == nil {
-		return cnSnapshot("busy")
+		return snapshot("busy")
 	}
 	infos, err := c.FetchModels(a)
 	if errors.Is(err, upstream.ErrMaintenancePaused) {
-		return cnSnapshot("busy")
+		return snapshot("busy")
 	}
 	if err != nil || len(infos) == 0 {
-		if err == nil {
-			err = fmt.Errorf("models api returned empty list")
-		}
+
 		dynamicModelsCache.Lock()
 		dynamicModelsCache.lastFail = time.Now()
+		dynamicModelsCache.reason = upstream.CatalogFailure(err)
 		dynamicModelsCache.Unlock()
-		out, status := cnSnapshot("fallback")
-		log.Printf("WARN: [server] /v1/models: CN 模型目录拉取失败（%s 后重试，沿用 %d 个目录条目）: %v", modelsFetchFailCooldown, len(out), err)
+		out, status := snapshot("fallback")
+		log.Printf("WARN: [server] /v1/models: CN 模型目录拉取失败（%s 后重试，沿用 %d 个目录条目）: %v", modelsFetchFailCooldown, len(out), status.Reason)
 		return out, status
 	}
 	dynamicModelsCache.Lock()
@@ -73,7 +85,7 @@ func CNModels(p *pool.Pool, c *upstream.Client, refresh bool) ([]upstream.ModelI
 	dynamicModelsCache.fetched = time.Now()
 	dynamicModelsCache.lastFail = time.Time{}
 	dynamicModelsCache.Unlock()
-	return cnSnapshot("upstream")
+	return snapshot("upstream")
 }
 
 func cnSnapshot(source string) ([]upstream.ModelInfo, upstream.CatalogStatus) {
@@ -90,6 +102,7 @@ func cnSnapshot(source string) ([]upstream.ModelInfo, upstream.CatalogStatus) {
 		retry := dynamicModelsCache.lastFail.Add(modelsFetchFailCooldown)
 		if retry.After(time.Now()) {
 			result.RetryAt = &retry
+			result.Reason = dynamicModelsCache.reason
 		}
 	}
 	return catalogSnapshotLocked(), result

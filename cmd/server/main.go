@@ -142,6 +142,7 @@ func main() {
 	}
 
 	up := upstream.New()
+	up.DirectoryBase = stateSibling(cfg.StateFile, "model-directory")
 
 	// 积分保底的「收费」兜底判据：接上游模型目录的积分倍率表。本地实测台账无观测
 	// 时用它判收费——否则「没学过」恒等于「放行」，高价新模型会把触底号一笔打穿
@@ -453,12 +454,12 @@ func warmModelRates(ctx context.Context, up *upstream.Client, p *pool.Pool) {
 	if ctx.Err() != nil {
 		return
 	}
-	if infos, _ := server.CNModels(p, up, false); len(infos) > 0 {
+	if infos, status := server.CNModels(p, up, false); status.Source == "upstream" && len(infos) > 0 {
 		log.Printf("[upstream] warm model rates: cn ok (%d models)", len(infos))
 	}
 	// global：独立目录端点（workbuddy.ai），倍率按 "global" 域键存储。
 	if up.GlobalEnabled && ctx.Err() == nil {
-		if infos, _ := server.GlobalModels(p, up, false); len(infos) > 0 {
+		if infos, status := server.GlobalModels(p, up, false); status.Source == "upstream" && len(infos) > 0 {
 			log.Printf("[upstream] warm model rates: global ok (%d models)", len(infos))
 		}
 	}
