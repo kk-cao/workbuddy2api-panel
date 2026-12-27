@@ -37,7 +37,7 @@ func RefreshDeadKind(err error) string {
 	if isRefreshHTMLPage(lower) {
 		return "gateway401"
 	}
-	if strings.Contains(lower, "revoked") || strings.Contains(msg, "已吊销") || strings.Contains(msg, "吊销") {
+	if IsRevokedRefresh(err) || !hasUE && (strings.Contains(lower, "revoked") || strings.Contains(msg, "已吊销") || strings.Contains(msg, "已撤销")) {
 		return "revoked"
 	}
 	if strings.Contains(lower, "expired") || strings.Contains(msg, "已过期") ||
@@ -71,4 +71,26 @@ func hasRefresh12153(msg, lower string) bool {
 	}
 	// JSON 响应里只认结构化 code 字段，避免 requestId 等字段数字串误撞 12153。
 	return !strings.Contains(msg, "{") && reRefreshStandalone12153.MatchString(msg)
+}
+
+// IsRevokedRefresh is deliberately stricter than the diagnostic label.
+// Only a complete token exchange error can quarantine a credential.
+func IsRevokedRefresh(err error) bool {
+	var ue *Error
+	if !errors.As(err, &ue) || ue.LocalStop || ue.restricted || ue.Kind == ErrWafBlock {
+		return false
+	}
+	if ue.Status >= 500 || ue.Status == 429 {
+		return false
+	}
+	msg := ue.businessMsg
+	if msg == "" {
+		msg = ue.Msg
+	}
+	s := strings.ToLower(msg)
+	if isRefreshHTMLPage(s) || strings.Contains(s, "not revoked") || strings.Contains(s, "not been revoked") || strings.Contains(s, "未吊销") || strings.Contains(s, "未撤销") {
+		return false
+	}
+	return (ue.Kind == ErrSessionDead || ue.Code == 12153 || strings.Contains(s, "refresh token") || strings.Contains(s, "refresh_token") || strings.Contains(s, "invalid_grant") || strings.Contains(s, "刷新令牌")) &&
+		(strings.Contains(s, "revoked") || strings.Contains(s, "已吊销") || strings.Contains(s, "已撤销"))
 }

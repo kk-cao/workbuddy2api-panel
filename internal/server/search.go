@@ -70,8 +70,8 @@ func (h *Handler) runSearch(ctx context.Context, query string, maxResults int, m
 		if wait, paused := h.restrict.paused(acct.Realm()); paused {
 			return nil, &searchFailure{status: 503, msg: "search temporarily paused for this region", stop: &upstream.Error{RetryAfter: wait}}
 		}
-		if h.wafIP.active() {
-			return nil, &searchFailure{status: 503, msg: "upstream firewall hold", stop: &upstream.Error{NoRetry: true}}
+		if wait := h.wafIP.remaining(); wait > 0 {
+			return nil, &searchFailure{status: 503, msg: "upstream firewall hold", stop: &upstream.Error{NoRetry: true, RetryAfter: wait}}
 		}
 		if wait := h.OperationWait(acct, upstream.OpSearch); wait > 0 {
 			return nil, &searchFailure{status: 429, msg: "search temporarily paused", stop: &upstream.Error{RetryAfter: wait}}
@@ -142,6 +142,10 @@ func (h *Handler) runSearch(ctx context.Context, query string, maxResults int, m
 		}
 		// meta 在循环外构造（会话头透传 + 轮级聚合键），此处直接复用：
 		// 同一次搜索的换号重试属于同一请求，必须复用同一组会话 ID。
+		if stop := h.BeforeSend(acct, upstream.OpSearch); stop != nil {
+			h.cfg.Pool.Release(acct.UID)
+			return nil, &searchFailure{status: stop.Status, msg: stop.Msg, stop: stop}
+		}
 		out, serr := h.cfg.Upstream.Search(ctx, acct, query, maxResults, meta)
 		h.cfg.Pool.Release(acct.UID)
 		if serr == nil {
@@ -149,7 +153,6 @@ func (h *Handler) runSearch(ctx context.Context, query string, maxResults int, m
 		}
 		if stop := h.stopOnRefusal(acct, upstream.OpSearch, serr); stop != nil {
 			if stop.Kind == upstream.ErrWafBlock {
-				h.wafIP.noteWaf(acct.UID)
 				h.applyErrorPolicy(acct.UID, stop.Kind, stop.Msg, "", stop)
 			}
 			return nil, &searchFailure{status: stop.Status, msg: stop.Msg, stop: stop}

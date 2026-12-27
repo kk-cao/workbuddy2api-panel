@@ -246,7 +246,7 @@ func TestOrphanMarkupReturns502WithoutPenalty(t *testing.T) {
 	}
 }
 
-func TestStreamAbortDoesNotPolluteRescueMemory(t *testing.T) {
+func TestPolicyRefusalStopsBeforeSecondStream(t *testing.T) {
 	p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999})
 	var calls atomic.Int32
 	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
@@ -259,11 +259,8 @@ func TestStreamAbortDoesNotPolluteRescueMemory(t *testing.T) {
 	body := `{"model":"glm-5.2","stream":true,"messages":[{"role":"system","content":"First sentence. Second sentence."},{"role":"user","content":"hi"}]}`
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(body)))
-	if calls.Load() != 2 {
-		t.Fatalf("calls=%d want 2 (content rescue triggered then aborted stream)", calls.Load())
-	}
-	if !h.rescue.empty() {
-		t.Fatal("aborted stream must not remember content rescue stage")
+	if calls.Load() != 1 || rec.Code != 400 || rec.Header().Get("X-Should-Retry") != "false" {
+		t.Fatalf("calls=%d status=%d retry=%q", calls.Load(), rec.Code, rec.Header().Get("X-Should-Retry"))
 	}
 }
 

@@ -71,13 +71,16 @@ func TestRenewDeadClearOnReviveAndCredentialChangeOnly(t *testing.T) {
 	oldAuth := &auth.Auth{UID: "u1", AccessToken: "at-1", RefreshToken: "rt-1", ExpiresAt: 9999999999}
 	p.Add(oldAuth)
 
-	// ReviveDisabled 清 renewDead + renewDeadKind。
+	// Neither form of manual intervention may reactivate a revoked credential.
 	p.MarkRenewDead("u1", "revoked")
-	p.Disable("u1", "test")
 	p.ReviveDisabled("u1")
-	if st, _ := p.Status("u1"); st.Disabled || st.RenewDead || st.RenewDeadKind != "" {
-		t.Fatalf("ReviveDisabled should clear renewDead/kind, got %+v", st)
+	if p.Revive("u1") {
+		t.Fatal("revoked token revived")
 	}
+	if st, _ := p.Status("u1"); !st.Disabled || !st.RenewDead || st.RenewDeadKind != "revoked" {
+		t.Fatalf("lost revocation: %+v", st)
+	}
+	p.Add(&auth.Auth{UID: "u1", AccessToken: "at-1", RefreshToken: "rt-other", ExpiresAt: 9999999999})
 
 	// Revive 清 renewDead + renewDeadKind。
 	p.MarkRenewDead("u1", "expired")
@@ -88,6 +91,7 @@ func TestRenewDeadClearOnReviveAndCredentialChangeOnly(t *testing.T) {
 		t.Fatalf("Revive should clear renewDead/kind, got %+v", st)
 	}
 
+	p.Add(oldAuth)
 	// 凭证未变：Add 与 SyncToDir 绝不能清 renewDead / renewDeadKind / sessionDeadFails。
 	p.MarkRenewDead("u1", "revoked")
 	p.NoteSessionDead("u1")

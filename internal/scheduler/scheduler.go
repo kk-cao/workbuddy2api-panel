@@ -727,7 +727,12 @@ func (s *Scheduler) runKeepalive(ctx context.Context, spread bool) {
 			continue
 		}
 		credGen := s.cfg.Pool.CredGen(st.UID)
+		rt := a.RefreshTokenValue()
 		if err := s.cfg.Upstream.RefreshToken(a); err != nil {
+			if upstream.IsRevokedRefresh(err) {
+				s.cfg.Pool.RevokeRefresh(a, rt)
+				continue
+			}
 			s.cfg.Upstream.ObserveRefreshError(a, err)
 			var ue *upstream.Error
 			// 错峰等待期间账号状态可能已变化（如 chat 确认 401 记了 SessionDeadFails），重读最新快照。

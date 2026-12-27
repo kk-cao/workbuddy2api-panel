@@ -16,7 +16,6 @@ import (
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
-	"github.com/linguo2625469/workbuddy2api-panel/internal/prompt"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/redisstore"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/session"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/upstream"
@@ -1503,78 +1502,6 @@ func TestStatusRequiresAuth(t *testing.T) {
 	}
 }
 
-// TestContentBlockedTriggersDegradedRetry passthrough 模式下首请求 400（11128 文案）
-// → 降级重试（Degraded）→ 200，客户端无感。验证第二次出站 body 为 Degraded。
-func TestContentBlockedTriggersDegradedRetry(t *testing.T) {
-	// 记录每次出站请求体，断言第二次为 Degraded 文本。
-	var bodies [][]byte
-	up := &upstream.Client{
-		HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-			raw, _ := io.ReadAll(r.Body)
-			bodies = append(bodies, raw)
-			// 首次（body 含原始 system）返回 400 内容拦截；后续返回 200。
-			if len(bodies) == 1 {
-				return &http.Response{
-					StatusCode: 400,
-					Header:     http.Header{"Content-Type": []string{"application/json"}},
-					Body:       io.NopCloser(strings.NewReader(`{"code":"11-128","msg":"blocked by security policy"}`)),
-				}, nil
-			}
-			return &http.Response{
-				StatusCode: 200,
-				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
-				Body:       io.NopCloser(strings.NewReader(sseOK)),
-			}, nil
-		})},
-		ChatBaseCN: "https://fake.example",
-	}
-	p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999})
-	h := NewHandler(Config{Pool: p, Upstream: up, PromptMode: "passthrough"})
-
-	req := httptest.NewRequest("POST", "/v1/chat/completions",
-		strings.NewReader(`{"model":"glm-5.2","stream":true,"messages":[{"role":"system","content":"原始指纹"},{"role":"user","content":"hi"}]}`))
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-	if rec.Code != 200 {
-		t.Fatalf("code=%d body=%s (want 200 after degraded retry)", rec.Code, rec.Body)
-	}
-	if len(bodies) != 2 {
-		t.Fatalf("want 2 upstream calls (first 400 + retry), got %d", len(bodies))
-	}
-	// 第二次出站 body：单句无法拆句，走 MoveSystemToUser，system 换为 Degraded，原指令搬入 user 保留语义。
-	if !strings.Contains(string(bodies[1]), prompt.Degraded) {
-		t.Errorf("second body should contain Degraded prompt: %s", bodies[1])
-	}
-	if !strings.Contains(string(bodies[1]), "原始指纹") {
-		t.Errorf("second body should preserve original system text in user message: %s", bodies[1])
-	}
-}
-
-// TestContentBlockedStickyDegraded 抢救成功后，仅同输入键记忆成功步骤，不再重复撞 400。
-func TestContentBlockedStickyDegraded(t *testing.T) {
-	var firstCall bool
-	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
-		if !firstCall {
-			firstCall = true
-			return 400, `{"code":"11-128","msg":"blocked by security policy"}`, false
-		}
-		return 200, sseOK, true
-	})
-	p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999})
-	h := NewHandler(Config{Pool: p, Upstream: up, PromptMode: "passthrough"})
-
-	// 首请求触发降级 → 200。
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
-		strings.NewReader(`{"model":"glm-5.2","stream":true,"messages":[{"role":"system","content":"x"},{"role":"user","content":"hi"}]}`)))
-	if rec.Code != 200 {
-		t.Fatalf("first req code=%d", rec.Code)
-	}
-	if h.rescue.lookup(rescueKey([]byte(`{"messages":[{"role":"system","content":"x"}]}`), "cn", "glm-5.2", "passthrough", ""), time.Now()) == 0 {
-		t.Fatal("successful rescue should be remembered for this key")
-	}
-}
-
 // TestContentBlockedCustomModeDoesNotDegrade custom 模式不触发降级重试
 // （custom 已用自有提示词替换，不应再有 system 来源误报）；仍拦则直接回
 // 400 content_blocked 防火墙文案（不轮转、不暴露账号/上游错误码）。
@@ -1610,9 +1537,6 @@ func TestContentBlockedCustomModeDoesNotDegrade(t *testing.T) {
 	}
 	if !strings.Contains(rec.Body.String(), "gateway_hint") {
 		t.Errorf("content_blocked should carry gateway_hint: %s", rec.Body.String())
-	}
-	if !h.rescue.empty() {
-		t.Error("rescue memory should remain empty in custom mode")
 	}
 }
 

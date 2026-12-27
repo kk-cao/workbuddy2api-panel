@@ -192,57 +192,86 @@ func (p *Pool) ClearExpiringSnapshots() {
 func (p *Pool) Cooldown(uid string, kind CoolKind, d time.Duration, reason string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if e, ok := p.byUID[uid]; ok {
+	if e, ok := p.byUID[uid]; ok && !e.disabled {
 		e.until = time.Now().Add(d)
 		e.coolKind = kind
 		e.reason = reason
-		// 非模型级冷却入口：清空会参与路由的模型级冷却，避免上一次
-		// 模型豁免泄漏到账号级冷却上；AuditOnly 条目不影响路由，保留展示。
-		clearRoutingModelCooldownsLocked(e)
+		e.enforceDeadline(time.Now())
+		e.clearLocalModels(true)
 		p.dirty.Store(true)
 	}
 }
 
-// CooldownSoftForModel 429 的**模型级**软冷却入口（issue #31）：把该模型的冷却截止
-// 精确对齐到上游重置墙钟（不做指数堆加、不做 softStreak 计数）。
-//
-//   - resetAt 非零（带解析时间）→ modelCooldowns[model].Until = min(resetAt,
-//     now+softRateMax)，ResetAt 记录上游原始墙钟（台账 ResetAt）。不写 until
-//     （全账号级冷却不受模型级限流污染），切模型即可用（模型豁免）。
-//   - resetAt 零值（无时间文案）→ 有界退避：base 起按 softStreak 翻倍、封顶
-//     softRateMax，且**在软冷却中**（until 未到期）时不推进/不延长（兜底探测不再把
-//     冷却越堆越厚）。不记录模型（不豁免）。
-//
-// 与旧实现的差异：有上游重置时间时绝对不做指数堆加；无重置时间时，「冷却中兜底
-// 探测再 429」不再 softStreak++ 翻倍——这正是用户「全池被推到 2h 封顶」的元凶。
+// CooldownSoftForModel applies an upstream model reset. Without a reset, the
+// ordinary 6004 fallback is account-wide and uses local exponential backoff.
 func (p *Pool) CooldownSoftForModel(uid string, base time.Duration, resetAt time.Time, model, reason string) {
+	if resetAt.IsZero() {
+		p.CooldownSoftRate(uid, base, resetAt, reason)
+		return
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if e, ok := p.byUID[uid]; ok {
-		now := time.Now()
-		if !resetAt.IsZero() {
-			// 有上游重置时间：冷却截止 = min(resetAt, now+softRateMax)，不做指数放大。
-			if e.modelCooldowns == nil {
-				e.modelCooldowns = map[string]modelCooldown{}
-			}
-			e.modelCooldowns[model] = modelCooldown{
-				Until:   p.cappedSoftUntilLocked(now, resetAt),
-				ResetAt: resetAt,
-				Reason:  reason,
-			}
-		} else {
-			// 无解析时间（普通软冷却）：有界退避（base 起按 softStreak 翻倍、封顶
-			// softRateMax）。注意：**在软冷却中**（until 未到期）时不推进/不延长。
-			if e.coolKind != CoolSoft || !now.Before(e.until) {
-				d := p.softDurationLocked(base, e.softStreak+1)
-				e.softStreak++
-				e.until = now.Add(d)
-			}
-			e.coolKind = CoolSoft
-			e.reason = reason
-			clearRoutingModelCooldownsLocked(e)
-		}
-		p.dirty.Store(true)
+	e := p.byUID[uid]
+	if e == nil {
+		return
+	}
+	old := e.modelCooldowns[model]
+	if !old.AuditOnly && !resetAt.After(old.ResetAt) {
+		return
+	}
+	if e.modelCooldowns == nil {
+		e.modelCooldowns = map[string]modelCooldown{}
+	}
+	// A longer local estimate can be cleared by a late success. Preserve
+	// the independent upstream floor even if the account was just disabled.
+	if !old.AuditOnly && old.Until.After(resetAt) {
+		old.ResetAt, old.ResetReason = resetAt, reason
+		e.modelCooldowns[model] = old
+	} else {
+		e.modelCooldowns[model] = modelCooldown{Until: resetAt, ResetAt: resetAt, Reason: reason}
+	}
+	p.dirty.Store(true)
+}
+
+// ModelBackoff estimates the wait for a model-pool limit without a reset.
+func (p *Pool) ModelBackoff(uid, model string, base time.Duration, reason string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e := p.byUID[uid]
+	if e == nil || e.disabled {
+		return
+	}
+	e.setLocalModelWait(model, modelCooldown{Until: time.Now().Add(min(base, p.softRateMaxOr())), Reason: reason})
+	p.dirty.Store(true)
+}
+
+func (e *entry) setLocalModelWait(model string, local modelCooldown) {
+	old := e.modelCooldowns[model]
+	if !old.AuditOnly && old.Until.After(local.Until) {
+		return
+	}
+	if !old.AuditOnly && old.ResetAt.After(time.Now()) {
+		local.ResetAt, local.ResetReason = old.ResetAt, old.explicitReason()
+	}
+	if e.modelCooldowns == nil {
+		e.modelCooldowns = map[string]modelCooldown{}
+	}
+	e.modelCooldowns[model] = local
+}
+
+func (mc modelCooldown) explicitReason() string {
+	if mc.ResetReason != "" {
+		return mc.ResetReason
+	}
+	return mc.Reason
+}
+
+func (e *entry) dropModelEstimate(model string, now time.Time) {
+	mc := e.modelCooldowns[model]
+	if !mc.AuditOnly && now.Before(mc.ResetAt) {
+		e.modelCooldowns[model] = modelCooldown{Until: mc.ResetAt, ResetAt: mc.ResetAt, Reason: mc.explicitReason()}
+	} else {
+		delete(e.modelCooldowns, model)
 	}
 }
 
@@ -278,12 +307,12 @@ func (p *Pool) RecordModelRateLimitAudit(uid, model, reason string) {
 	p.dirty.Store(true)
 }
 
-// clearRoutingModelCooldownsLocked 删除参与选号豁免的模型冷却，保留 AuditOnly 台账。
-// 调用方必须已持有 p.mu 写锁。
-func clearRoutingModelCooldownsLocked(e *entry) {
-	for model, mc := range e.modelCooldowns {
-		if !mc.AuditOnly {
-			delete(e.modelCooldowns, model)
+// A local reset can drop inference and optionally audit rows, never upstream waits.
+func (e *entry) clearLocalModels(keepAudit bool) {
+	now := time.Now()
+	for name, mc := range e.modelCooldowns {
+		if !keepAudit || !mc.AuditOnly {
+			e.dropModelEstimate(name, now)
 		}
 	}
 	if len(e.modelCooldowns) == 0 {
@@ -305,10 +334,7 @@ const (
 // 写 modelCooldowns[model]，Until 为指数退避 TTL，选号侧 healthyForModel 自动对该
 // 账号避开该模型。
 //
-// 语义与 6004 正交：6004 是「模型被限流、对齐重置墙钟」，本入口是「官方确定该后端
-// 无此模型、重试无意义，只能换模型/换账号」。resetAt 无需传（11102 无重置文案），
-// ResetAt 保持零值，与 6004 台账共用 Until 判定——11102 条目会以 11102 reason 出现在
-// /status 台账，运维可见。
+// A simultaneous explicit limit is tracked independently of the local estimate.
 func (p *Pool) BlockModelBackoff(uid, model, reason string) {
 	if uid == "" || model == "" {
 		return
@@ -320,25 +346,14 @@ func (p *Pool) BlockModelBackoff(uid, model, reason string) {
 		return
 	}
 	now := time.Now()
-	hits := 0
-	if e.modelCooldowns != nil {
-		hits = e.modelCooldowns[model].Hits
-	}
-	hits++
+	hits := e.modelCooldowns[model].Hits + 1
 	ttl := modelBlockBaseTTL
 	if d := ttl * (1 << uint(min(hits-1, modelBlockShift))); d < modelBlockMaxTTL {
 		ttl = d
 	} else {
 		ttl = modelBlockMaxTTL
 	}
-	if e.modelCooldowns == nil {
-		e.modelCooldowns = map[string]modelCooldown{}
-	}
-	e.modelCooldowns[model] = modelCooldown{
-		Until:  now.Add(ttl),
-		Reason: reason,
-		Hits:   hits,
-	}
+	e.setLocalModelWait(model, modelCooldown{Until: now.Add(ttl), Reason: reason, Hits: hits})
 	p.dirty.Store(true)
 }
 
@@ -359,7 +374,7 @@ func (p *Pool) BlockModelClear(uid, model string) {
 	if !exists || (!strings.HasPrefix(mc.Reason, "11102") && !strings.HasPrefix(mc.Reason, "11158")) {
 		return
 	}
-	delete(e.modelCooldowns, model)
+	e.dropModelEstimate(model, time.Now())
 	if len(e.modelCooldowns) == 0 {
 		e.modelCooldowns = nil
 	}
@@ -436,51 +451,56 @@ func (p *Pool) ModelBlockedForRealm(model, realm string) ModelBlockStatus {
 	return st
 }
 
-// CooldownSoftRate 429/限流文案的**账号级**软冷却入口（handler.applyErrorPolicy 调用）。
-//
-// 语义：
-//   - resetAt 非零（上游带权威重置时间，无论 6004 还是 11140 rate-limiting）→
-//     账号级直到该墙钟（截断到 softRateMax，绝不指数堆加）；**不**在
-//     modelCooldowns 记模型（账号级语义，不产生切模型豁免——普通账号级限流不该
-//     因切模型绕过）。
-//   - resetAt 零值且**不在冷却中**（首次/恢复后的新限流）→ 有界退避：按 softStreak
-//     指数退避并封顶 softRateMax。softStreak 只在真正进入一次新冷却时计数，由
-//     NoteSuccess/reviveCoolingLocked 清零（既有恢复语义）。
-//   - resetAt 零值且**已在软冷却中**（兜底探测再次撞 429）→ 不推进 streak、不延长
-//     until：用户重试/并发兜底探测不得把冷却越堆越厚——这正是旧实现「越重试越冷、
-//     全池被推到 2h 封顶」的元凶（每次探测都 softStreak++ 指数翻倍）。
+// CooldownSoftRate keeps the latest explicit account deadline. The local
+// exponential backoff cap only applies when the server gave no deadline.
 func (p *Pool) CooldownSoftRate(uid string, base time.Duration, resetAt time.Time, reason string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if e, ok := p.byUID[uid]; ok {
-		now := time.Now()
-		if !resetAt.IsZero() {
-			e.until = p.cappedSoftUntilLocked(now, resetAt)
-		} else if e.coolKind != CoolSoft || !now.Before(e.until) {
-			// 新限流（不在有效软冷却中）：推进有界退避；兜底探测（仍在软冷却中）不翻倍。
+	e := p.byUID[uid]
+	if e == nil {
+		return
+	}
+	now := time.Now()
+	if !resetAt.IsZero() {
+		if !resetAt.After(e.upstreamUntil) {
+			return
+		}
+		e.upstreamUntil = resetAt
+		p.dirty.Store(true)
+		if e.disabled || (e.coolKind == CoolHard && e.until.After(resetAt)) {
+			e.enforceDeadline(now)
+			return
+		}
+		e.until = resetAt
+	} else {
+		if e.disabled {
+			return
+		}
+		if e.coolKind != CoolSoft || !now.Before(e.until) {
 			d := p.softDurationLocked(base, e.softStreak+1)
 			e.softStreak++
 			e.until = now.Add(d)
 		}
-		e.coolKind = CoolSoft
-		e.reason = reason
-		clearRoutingModelCooldownsLocked(e) // 账号级软冷却：清路由豁免，保留审计台账
-		p.dirty.Store(true)
 	}
+	e.coolKind = CoolSoft
+	e.reason = reason
+	e.enforceDeadline(now)
+	e.clearLocalModels(true)
+	p.dirty.Store(true)
 }
 
-// cappedSoftUntilLocked 把上游重置墙钟截断到 softRateMax（now+softRateMax 与 resetAt
-// 取较早者）。resetAt 已过期（时钟偏移/文案过期）时时长钳到时间零点附近，立即恢复。
-// 调用方必须已持有 p.mu。
-func (p *Pool) cappedSoftUntilLocked(now, resetAt time.Time) time.Time {
-	cap := now.Add(p.softRateMaxOr())
-	if resetAt.After(cap) {
-		return cap
+// Local operations and late responses must not shorten a server deadline.
+func (e *entry) enforceDeadline(now time.Time) {
+	if !now.Before(e.upstreamUntil) {
+		return
 	}
-	if resetAt.After(now) {
-		return resetAt
+	if e.until.Before(e.upstreamUntil) || e.coolKind == CoolHard && e.until.Equal(e.upstreamUntil) {
+		e.until = e.upstreamUntil
+		e.coolKind = CoolSoft
+		if !e.disabled {
+			e.reason = "upstream rate limit"
+		}
 	}
-	return now.Add(time.Millisecond)
 }
 
 // softRateMaxOr 返回生效的 softRateMax（未注入时按默认 2h），供封顶计算。

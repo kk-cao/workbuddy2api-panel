@@ -40,7 +40,7 @@ const (
 	ErrSessionDead                      // 401 + 12153 offline session 失效 → 禁用
 	ErrNotFound                         // 404 上游偶发 → 短冷却，不累计错误计数（防雪崩）
 	ErrServer                           // 5xx 上游故障
-	ErrContentBlocked                   // 内容策略拦截（400 + 审核文案）→ 不罚账号，走降级重试
+	ErrContentBlocked                   // 内容策略拦截（400 + 审核文案）→ 不罚账号，不重试
 	ErrBadParams                        // 请求体解析失败（400 + Unmarshal chat params failed / 11101 / 11129 / 11152）→ 请求级错误：不罚号、不轮转，末端 400 透传原文
 	ErrEmptyContent                     // 11151「a message has empty content」→ 请求级错误：不罚号、不轮转，末端 400
 	ErrToolMismatch                     // 11148「tool_call_sequence_broken / tool calls and tool results do not match」→ 请求级错误：不罚号、不轮转，末端 400
@@ -112,6 +112,7 @@ type Error struct {
 	// RetryAfter 决定「罚多久」，同为上游响应的一等公民。
 	RetryAfter time.Duration
 	NoRetry    bool   // explicit upstream prohibition, independent of error class
+	LocalStop  bool   // no network attempt, never feed a refusal back into the pool
 	Operation  string // fixed maintenance family, never a request path
 	restricted bool   // confirmed from the complete error, before truncating Msg
 }
@@ -193,7 +194,7 @@ func isChannelRefused(body string) bool {
 // 定位：上游按逐字精确指纹审核，system 来源的模板句（如 Claude Code/Codex
 // 注入指令）触发 HTTP 400 + 以下文案。这是「误报」（合法流量被审核误杀），
 // 非账号问题——该账号余额健康、未限流、session 未死，故 ErrContentBlocked
-// 在 applyErrorPolicy 中不罚账号（无冷却/熔断/NoteError），改由网关降级重试。
+// 在 applyErrorPolicy 中不罚账号（无冷却/熔断/NoteError），立即结束请求。
 var contentBlockedMarkers = []string{
 	"blocked by security policy",
 	"unapproved channel",
@@ -781,7 +782,7 @@ func Classify(status int, body string) ErrKind {
 		}
 	}
 	// 内容策略拦截（HTTP 400 + 审核文案）：判在通用 ErrClient 之前。
-	// 这是误报信号，不罚账号，由网关降级重试处理（见 handler.applyErrorPolicy）。
+	// 内容拒绝不罚账号，不自动改写重试。
 	if status >= 400 {
 		for _, m := range contentBlockedMarkers {
 			if strings.Contains(lower, m) {
@@ -1506,9 +1507,15 @@ func (c *Client) refreshSingleFlight(a *auth.Auth, checkWithin *time.Duration) (
 	if f, ok := c.refreshInFlight[key]; ok {
 		c.refreshMu.Unlock()
 		<-f.done
-		if f.ok && a != f.origin {
+		if a != f.origin {
 			a.Lock()
-			if f.expiresAt == 0 || f.expiresAt >= a.ExpiresAt {
+			defer a.Unlock()
+			// Another waiter can have copied this very exchange already.
+			// Never apply an old result to an unrelated replacement login.
+			if a.RefreshToken != f.originalRT && (!f.ok || a.RefreshToken != f.rt) {
+				return false, &Error{Status: 409, Kind: ErrClient, LocalStop: true, NoRetry: true, Msg: "credential changed during refresh"}
+			}
+			if f.ok && (f.expiresAt == 0 || f.expiresAt >= a.ExpiresAt) {
 				if f.at != "" {
 					a.AccessToken = f.at
 				}
@@ -1525,11 +1532,10 @@ func (c *Client) refreshSingleFlight(a *auth.Auth, checkWithin *time.Duration) (
 					a.Nickname = f.nick
 				}
 			}
-			a.Unlock()
 		}
 		return f.refreshed, f.err
 	}
-	f := &refreshFlight{done: make(chan struct{}), origin: a}
+	f := &refreshFlight{done: make(chan struct{}), origin: a, originalRT: a.RefreshTokenValue()}
 	c.refreshInFlight[key] = f
 	c.refreshMu.Unlock()
 
@@ -1543,7 +1549,7 @@ func (c *Client) refreshSingleFlight(a *auth.Auth, checkWithin *time.Duration) (
 		} else {
 			refreshed = true
 			err = c.refreshTokenOnce(a)
-			if err != nil && isSessionDead(err) && adoptNewerTokensFromDisk(a) {
+			if err != nil && isSessionDead(err) && !IsRevokedRefresh(err) && Refusal(err) == nil && adoptNewerTokensFromDisk(a) {
 				// 跨进程竞态：磁盘 RT 已被别的进程 rotate 过，用新 RT 再试一次。
 				c.clearSavedRefresh(a)
 				c.clearUncertainRefresh(key)
@@ -1578,16 +1584,17 @@ func (c *Client) refreshSingleFlight(a *auth.Auth, checkWithin *time.Duration) (
 
 // refreshFlight 是同一账号一次 refresh 的单飞票据：done 关闭即结果就绪。
 type refreshFlight struct {
-	done      chan struct{}
-	origin    *auth.Auth
-	refreshed bool
-	ok        bool
-	at        string
-	rt        string
-	expiresAt int64
-	domain    string
-	nick      string
-	err       error
+	originalRT string
+	done       chan struct{}
+	origin     *auth.Auth
+	refreshed  bool
+	ok         bool
+	at         string
+	rt         string
+	expiresAt  int64
+	domain     string
+	nick       string
+	err        error
 }
 
 // isSessionDead 判定错误是否为上游 12153（会话 / RT 失效）。
@@ -1668,8 +1675,16 @@ func (c *Client) refreshTokenOnce(a *auth.Auth) error {
 	c.RefreshHeaders(req, &hdrSnapshot)
 
 	// 第 1 步网络 I/O（锁外）：启用写包前后追踪，区分未发包可重试与已发包不可重试。
+	if stop := c.beforeSend(a, OpRefresh); stop != nil {
+		return stop
+	}
 	data, err := c.doJSONAttempt(req, true)
 	if err != nil {
+		if IsRevokedRefresh(err) {
+			if guard, ok := c.Maintenance.(dispatchPolicy); ok {
+				guard.RevokeRefresh(a, rtSnapshot)
+			}
+		}
 		var ps *preSendRefreshError
 		var ue *Error
 		deterministicResp := (errors.As(err, &ue) && ue.Status > 0 && ue.Status < 500) || isSessionDead(err)
@@ -1869,6 +1884,9 @@ func (c *Client) ChatStreamContextWithRedact(ctx context.Context, a *auth.Auth, 
 		// 从调用方 ctx 派生：保留取消传播（父 ctx 取消 → 本 ctx 取消），
 		// 首字节阶段由 hdrTimer 独立约束，拿到响应头后立即停表不截断后续流式读取，
 		// 同时 monitorBody.Close 仍能独立 cancel 本分支（空闲掐流）。
+		if stop := c.beforeSend(a, ""); stop != nil {
+			return nil, stop.Status, nil, nil, stop
+		}
 		reqCtx, cancel := context.WithCancel(ctx)
 		req = req.WithContext(reqCtx)
 		var (

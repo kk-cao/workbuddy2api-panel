@@ -22,6 +22,19 @@ type MaintenancePolicy interface {
 	MaintenanceRefused(*auth.Auth, *Error, bool)
 }
 
+// Implemented by the gateway. Standalone clients may have no account pool.
+type dispatchPolicy interface {
+	BeforeSend(*auth.Auth, string) *Error
+	RevokeRefresh(*auth.Auth, string)
+}
+
+func (c *Client) beforeSend(a *auth.Auth, op string) *Error {
+	if guard, ok := c.Maintenance.(dispatchPolicy); ok {
+		return guard.BeforeSend(a, op)
+	}
+	return nil
+}
+
 // Store only stable endpoint families. User-controlled path components never
 // become state keys. A v2 alias must not bypass the original endpoint's wait.
 const (
@@ -92,7 +105,7 @@ func (e *interruptedResponse) Unwrap() error { return e.cause }
 func MaintenanceStopped(err error) bool {
 	var e *Error
 	return errors.As(err, &e) && (e.NoRetry || e.RetryAfter > 0 || e.Status == 403 ||
-		e.Status == 429 || e.Code == 403 || e.Code == 429 || e.Kind == ErrSoftRate || e.Kind == ErrWafBlock)
+		e.Status == 429 || e.Code == 403 || e.Code == 429 || e.Kind == ErrSoftRate || e.Kind == ErrWafBlock || e.Kind == ErrContentBlocked || e.Kind == ErrChannelRefused)
 }
 
 // Refusal returns a private copy, since refresh callers can share one response.
@@ -119,7 +132,7 @@ func Refusal(err error) *Error {
 func (e *Error) AccountRestricted() bool { return e.restricted }
 
 func (c *Client) ObserveRefreshError(a *auth.Auth, err error) {
-	if e := Refusal(err); e != nil && c.Maintenance != nil {
+	if e := Refusal(err); e != nil && !e.LocalStop && c.Maintenance != nil {
 		e.Operation = OpRefresh
 		c.Maintenance.MaintenanceRefused(a, e, e.restricted)
 	}

@@ -118,3 +118,23 @@ func TestRefreshDeadKind(t *testing.T) {
 		})
 	}
 }
+
+func TestConfirmedRefreshRevocation(t *testing.T) {
+	for _, tc := range []struct {
+		e    *Error
+		want bool
+	}{
+		{&Error{Status: 400, Code: 12153, businessMsg: "refresh token revoked"}, true},
+		{&Error{Status: 200, Code: 12153, businessMsg: "刷新令牌已撤销"}, true},
+		{&Error{Status: 401, Msg: "unauthorized"}, false},
+		{&Error{Status: 401, Kind: ErrSessionDead, Msg: "token has not been revoked"}, false},
+		{&Error{Status: 401, Kind: ErrSessionDead, Msg: "offline user session not found"}, false},
+		{&Error{Status: 401, Code: 12153, businessMsg: "刷新令牌未撤销"}, false},
+		{&Error{Status: 403, Kind: ErrWafBlock, Msg: "<html>refresh token revoked</html>"}, false},
+		{&Error{Status: 500, Msg: "refresh token revoked"}, false},
+	} {
+		if got := IsRevokedRefresh(tc.e); got != tc.want || (RefreshDeadKind(tc.e) == "revoked") != tc.want {
+			t.Errorf("error=%v confirmed=%t label=%s", tc.e, got, RefreshDeadKind(tc.e))
+		}
+	}
+}

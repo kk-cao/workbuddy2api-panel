@@ -127,6 +127,8 @@ func (p *Pool) load() {
 	if json.Unmarshal(raw, &sf) != nil {
 		return
 	}
+	p.stops = sf.Stops
+	p.routeHolds = activeRoutes(sf.RouteHolds, time.Now())
 	p.applyAccountsLocked(sf.Accounts)
 	p.restoreSchedulingLocked(sf.Scheduling)
 }
@@ -187,6 +189,16 @@ func (p *Pool) applyAccountsLocked(accounts map[string]stateAccount) {
 		}
 		// 熔断器持久化恢复：breakerUntil 未过期才恢复（过期不复活），retryCount 仅在
 		// 熔断仍有效时保留（否则归零，不保留无用退避指数）。
+		if s.Disabled && isRestrictedReason(s.Reason) {
+			p.setRestrictionLocked(uid)
+		}
+		if p.stops[stopKey(uid)].Restricted {
+			e.restricted, e.disabled, e.reason = true, true, restrictedReason
+		}
+		if s.UpstreamUntil != nil && now.Before(*s.UpstreamUntil) {
+			e.upstreamUntil = *s.UpstreamUntil
+			e.enforceDeadline(now)
+		}
 		e.operationHolds = activeHolds(s.OperationHolds, now)
 		if s.MaintenanceUntil != nil && now.Before(*s.MaintenanceUntil) {
 			e.maintenanceUntil = *s.MaintenanceUntil
@@ -202,13 +214,16 @@ func (p *Pool) applyAccountsLocked(accounts map[string]stateAccount) {
 		// 模型级独立冷却（6004 重置墙钟 / 11102 负缓存）：惰性过滤已过期条目。
 		if len(s.ModelCooldowns) > 0 {
 			for m, mc := range s.ModelCooldowns {
+				if !mc.AuditOnly && mc.ResetAt.After(mc.Until) {
+					mc.Until = mc.ResetAt // recover pre-upgrade capped model waits
+				}
 				if mc.Until.IsZero() || !now.Before(mc.Until) {
 					continue
 				}
 				if e.modelCooldowns == nil {
 					e.modelCooldowns = map[string]modelCooldown{}
 				}
-				e.modelCooldowns[m] = modelCooldown{Until: mc.Until, ResetAt: mc.ResetAt, Reason: mc.Reason, AuditOnly: mc.AuditOnly}
+				e.modelCooldowns[m] = modelCooldown{Until: mc.Until, ResetAt: mc.ResetAt, ResetReason: mc.ResetReason, Reason: mc.Reason, AuditOnly: mc.AuditOnly}
 			}
 		}
 		// 成本账本：惰性过滤过期（modelCostTTL 外不恢复）+ 剔除结构破损条目
@@ -239,6 +254,8 @@ func (p *Pool) adoptSnapshot(s snapshot) {
 }
 func (p *Pool) applySnapshotLocked(s snapshot) {
 	p.byUID = map[string]*entry{}
+	p.stops = s.Stops
+	p.routeHolds = activeRoutes(s.RouteHolds, time.Now())
 	p.applyAccountsLocked(s.Accounts)
 	p.restoreSchedulingLocked(s.Scheduling)
 }
@@ -279,6 +296,7 @@ func (p *Pool) saveLocked() {
 // 恢复成功的日志由 saveLocked 在成功路径统一打。与 redisstore 三处异步写的
 // "失败仅打日志、不向上抛"范式对齐，但落盘失败对运维是盲区，故多一层节流（notification）。
 func (p *Pool) notePersistFail(err error) {
+	p.dirty.Store(true) // retry even if there is no more traffic
 	if p.persistFails == 0 {
 		log.Printf("pool: state.json 落盘失败: %v", err)
 	} else if p.persistFails%persistLogEvery == 0 {
@@ -290,7 +308,7 @@ func (p *Pool) notePersistFail(err error) {
 // stateOverviewLocked 收集当前内存状态为 stateFile（供落盘 + 快照镜像复用）。调用方必须已持 p.mu。
 func (p *Pool) stateOverviewLocked() stateFile {
 	now := time.Now()
-	sf := stateFile{Accounts: map[string]stateAccount{}, Scheduling: p.scheduling}
+	sf := stateFile{Accounts: map[string]stateAccount{}, Scheduling: p.scheduling, Stops: p.stops, RouteHolds: activeRoutes(p.routeHolds, now)}
 	for uid, e := range p.byUID {
 		s := stateAccount{
 			Credits:                  e.credits,
@@ -315,6 +333,10 @@ func (p *Pool) stateOverviewLocked() stateFile {
 			CreditsExpiryBuckets:     append([]ExpiryBucket(nil), e.expiryBuckets...),
 		}
 		// 熔断截止：仅未过期才落盘（指针 nil 才能被 omitempty 真省略）。
+		if now.Before(e.upstreamUntil) {
+			u := e.upstreamUntil
+			s.UpstreamUntil = &u
+		}
 		s.OperationHolds = activeHolds(e.operationHolds, now)
 		if now.Before(e.maintenanceUntil) {
 			u := e.maintenanceUntil
@@ -333,13 +355,16 @@ func (p *Pool) stateOverviewLocked() stateFile {
 		// 模型级独立冷却：惰性过滤已过期条目（Hits 不落盘，重启后 11102 退避从基数重学）。
 		if len(e.modelCooldowns) > 0 {
 			for m, mc := range e.modelCooldowns {
+				if !mc.AuditOnly && mc.ResetAt.After(mc.Until) {
+					mc.Until = mc.ResetAt // recover pre-upgrade capped model waits
+				}
 				if mc.Until.IsZero() || !now.Before(mc.Until) {
 					continue
 				}
 				if s.ModelCooldowns == nil {
 					s.ModelCooldowns = map[string]stateModelCooldown{}
 				}
-				s.ModelCooldowns[m] = stateModelCooldown{Until: mc.Until, ResetAt: mc.ResetAt, Reason: mc.Reason, AuditOnly: mc.AuditOnly}
+				s.ModelCooldowns[m] = stateModelCooldown{Until: mc.Until, ResetAt: mc.ResetAt, ResetReason: mc.ResetReason, Reason: mc.Reason, AuditOnly: mc.AuditOnly}
 			}
 		}
 		// 成本账本：惰性过滤过期观测（modelCostTTL 外不写——陈旧价格不复活）。

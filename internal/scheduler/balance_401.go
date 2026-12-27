@@ -37,7 +37,12 @@ func (s *Scheduler) noteBalanceAuthFailure(a *auth.Auth, uid string, probeErr er
 		return
 	}
 	credGen := s.cfg.Pool.CredGen(uid)
+	rt := a.RefreshTokenValue()
 	rerr := s.cfg.Upstream.RefreshToken(a)
+	if upstream.IsRevokedRefresh(rerr) {
+		s.cfg.Pool.RevokeRefresh(a, rt)
+		return
+	}
 	if rerr != nil {
 		s.cfg.Upstream.ObserveRefreshError(a, rerr)
 	}

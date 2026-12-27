@@ -93,19 +93,16 @@ func (p *Pool) MarkRenewDeadForGen(uid string, gen uint64, kind string) bool {
 	if !ok || e.credGen != gen {
 		return false
 	}
-	e.renewDead = true
-	e.renewDeadKind = kind
+	p.markRenewDeadLocked(e, kind)
 	return true
 }
 
-// MarkRenewDead 标记「refresh token 已被上游判死、access token 仍有效」（#296），并更新死因标签 kind。
-// 不改选号与罚号口径，只供面板提醒运维在 AT 到期前重登；refresh 成功、换凭证或手工复活清零。
+// MarkRenewDead records renewal failure. A confirmed revocation stops use of that credential.
 func (p *Pool) MarkRenewDead(uid, kind string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if e, ok := p.byUID[uid]; ok {
-		e.renewDead = true
-		e.renewDeadKind = kind
+		p.markRenewDeadLocked(e, kind)
 	}
 }
 
@@ -125,7 +122,7 @@ func (p *Pool) ClearSessionDeadForGen(uid string, gen uint64) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	e, ok := p.byUID[uid]
-	if !ok || e.credGen != gen {
+	if !ok || e.credGen != gen || e.protected() {
 		return false
 	}
 	if e.sessionDeadFails != 0 {
@@ -142,7 +139,7 @@ func (p *Pool) ClearSessionDeadForGen(uid string, gen uint64) bool {
 func (p *Pool) ClearSessionDead(uid string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if e, ok := p.byUID[uid]; ok {
+	if e, ok := p.byUID[uid]; ok && !e.protected() {
 		if e.sessionDeadFails != 0 {
 			e.sessionDeadFails = 0
 			p.dirty.Store(true)
@@ -152,14 +149,12 @@ func (p *Pool) ClearSessionDead(uid string) {
 	}
 }
 
-// ReviveDisabled 人工/端点复活入口：清除 disabled + reason + 连续 12153 计数，
-// 账号回到池子（若无其他冷却/熔断则立即可选，健康检查自然接管）。
-// **不改** Disabled 在选号/状态端点的既有语义：disabled 号依然不参与选号，
-// 直到被本方法复活。不存在的 uid 为空操作。
+// ReviveDisabled only clears a local disable. It does not authorize
+// a restricted account or bring back a revoked credential.
 func (p *Pool) ReviveDisabled(uid string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if e, ok := p.byUID[uid]; ok && e.disabled {
+	if e, ok := p.byUID[uid]; ok && e.disabled && !e.protected() {
 		e.disabled = false
 		e.reason = ""
 		e.sessionDeadFails = 0
@@ -169,27 +164,18 @@ func (p *Pool) ReviveDisabled(uid string) {
 	}
 }
 
-// Revive 运维口径的"无条件恢复"：清禁用、冷却（含软退避计数）与熔断运行态。
-// 与 ReviveDisabled（只清禁用）和 ReenableIfCredits（只清冷却、不动熔断）的区别：
-// 本方法清除全部惩罚状态，供管理面板"解冻"按钮使用——人工判断该号可用时一键恢复。
-// uid 不存在返回 false（供调用方区分"账号不存在"与"已复活"）。
+// Revive clears local intervention only. Platform stops and explicit deadlines survive.
 func (p *Pool) Revive(uid string) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	e, ok := p.byUID[uid]
-	if !ok {
+	if !ok || e.protected() {
 		return false
 	}
-	e.disabled = false
-	e.paused = false // 解冻是全清：暂停选号一并解除
-	e.until = time.Time{}
-	e.coolKind = 0
-	e.reason = ""
-	e.softStreak = 0
-	e.modelCooldowns = nil // 模型级限流豁免随冷却一并清（防泄漏到后续账号级限流）
+	e.disabled, e.paused = false, false
+	e.clearCoolingLocked()
 	e.sessionDeadFails = 0
-	e.renewDead = false
-	e.renewDeadKind = ""
+	e.renewDead, e.renewDeadKind = false, ""
 	e.fails = 0
 	e.retryCount = 0
 	e.breakerUntil = time.Time{}
@@ -268,10 +254,7 @@ func (p *Pool) NoteError(uid string) {
 // 额外清 softStreak：成功是账号已恢复的最强证据，连续软限流计数就此归零、退避回到基数。
 // 同样清 sessionDeadFails 与连败降权计数（consecutiveFails/degradeUntil，issue #114）：
 // 成功证明账号当前可用，连败计数与临时出池截止一并归零。
-// **不碰 modelCooldowns**：6004 模型级 limit 每模型独立计时，其他模型成功不得抹掉
-// 本模型的冷却截止（这正是"每模型独立"的语义）。模型级冷却只由到期/复活/账号级
-// 冷却（Cooldown/reviveCoolingLocked）清除。11102 条目的成功清理由 handler 在
-// 成功且模型命中时显式调 BlockModelClear（6004 不清，语义不同）。
+// Success on another request cannot clear an explicit rate-limit deadline.
 func (p *Pool) NoteSuccess(uid string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -686,6 +669,7 @@ func (p *Pool) List() []Status {
 	}
 	return out
 }
+
 // IsPureInFlightFull 在单次读锁内原子判定指定 realm 是否纯粹因在途并发占满而无可用号
 // （无禁用/暂停/冷却/降权/熔断/模型冷却/积分硬软线拦截，且至少 1 个活跃号全部占满）。
 func (p *Pool) IsPureInFlightFull(realm, model string, now time.Time) (bool, int) {
@@ -766,24 +750,25 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 		// 拷贝一份：List 返回后 JSON 序列化在锁外进行，不能与 NoteModelCost 的
 		// 原地扣减共享底层数组（数据竞争）。
 		CreditsExpiryBuckets: append([]ExpiryBucket(nil), e.expiryBuckets...),
-		Cooling:                  now.Before(e.until) || now.Before(e.breakerUntil),
-		Disabled:                 e.disabled,
-		Paused:                   e.paused,
-		SuccessCount:             e.successCount,
-		ErrTotal:                 e.errTotal,
-		CheckinDone:              e.lastCheckinDay == now.Format("2006-01-02"),
-		TokenUsage:               e.tokenUsage,
-		LastSuccessTime:          e.lastSuccess,
-		LastErrTime:              e.lastErr,
-		Until:                    e.until,
-		SoftStreak:               e.softStreak,
-		ModelCosts:               p.modelCostsStatusLocked(e, now),
-		ConsecutiveFails:         e.consecutiveFails,
-		DegradeUntil:             e.degradeUntil,
-		InFlight:                 int(e.inFlight.Load()),
-		InFlightMax:              p.inFlightLimit(e),
-		BreakerFails:             e.fails,
-		BreakerUntil:             e.breakerUntil,
+		Cooling:              now.Before(e.until) || now.Before(e.breakerUntil),
+		Disabled:             e.disabled,
+		UpstreamRestricted:   e.restricted,
+		Paused:               e.paused,
+		SuccessCount:         e.successCount,
+		ErrTotal:             e.errTotal,
+		CheckinDone:          e.lastCheckinDay == now.Format("2006-01-02"),
+		TokenUsage:           e.tokenUsage,
+		LastSuccessTime:      e.lastSuccess,
+		LastErrTime:          e.lastErr,
+		Until:                e.until,
+		SoftStreak:           e.softStreak,
+		ModelCosts:           p.modelCostsStatusLocked(e, now),
+		ConsecutiveFails:     e.consecutiveFails,
+		DegradeUntil:         e.degradeUntil,
+		InFlight:             int(e.inFlight.Load()),
+		InFlightMax:          p.inFlightLimit(e),
+		BreakerFails:         e.fails,
+		BreakerUntil:         e.breakerUntil,
 	}
 	// reason 仅在冷却/禁用中透出（issue #171）：软冷却按 until 到期恢复，
 	// 但 until/coolKind/reason 字段按设计不主动清理（NoteSuccess 注释：
@@ -883,7 +868,7 @@ func (p *Pool) rateLimitedModelsLocked(e *entry, now time.Time) []RateLimitedMod
 				Until:  mc.Until,
 				Reason: mc.Reason,
 			}
-			// 上游原始重置墙钟：截断后 until==resetAt 时省略（omitempty），台账只显示真实恢复时刻。
+			// 上游原始重置墙钟：until==resetAt 时省略（omitempty），台账只显示真实恢复时刻。
 			if !mc.ResetAt.IsZero() && !mc.ResetAt.Equal(mc.Until) {
 				row.ResetAt = mc.ResetAt
 			}

@@ -178,3 +178,15 @@ func TestRefreshDoesNotRetryWhenDiskTokenUnchanged(t *testing.T) {
 		t.Errorf("refresh attempts = %d, want 1 (no retry when disk token unchanged)", got)
 	}
 }
+
+func TestRefreshWaiterDoesNotInheritStaleRevocation(t *testing.T) {
+	old := &auth.Auth{UID: "same", RefreshToken: "old"}
+	fresh := &auth.Auth{UID: "same", RefreshToken: "new"}
+	f := &refreshFlight{origin: old, originalRT: "old", done: make(chan struct{}), err: &Error{Status: 400, Kind: ErrSessionDead, Msg: "refresh token revoked"}}
+	close(f.done)
+	c := &Client{refreshInFlight: map[string]*refreshFlight{"same": f}}
+	err := c.RefreshToken(fresh)
+	if IsRevokedRefresh(err) || Refusal(err) == nil || !Refusal(err).LocalStop || fresh.RefreshTokenValue() != "new" {
+		t.Fatalf("stale refresh leaked into new login: %v", err)
+	}
+}

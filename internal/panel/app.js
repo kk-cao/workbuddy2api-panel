@@ -529,7 +529,8 @@ function renderAccounts(list) {
     const rateLimits = rateLimitRowsHtml(s.rate_limited_models, Date.now());
     // 不可续期（#296）：refresh token 已失效，access token 到期即断服，需在到期前重登。
     const renewExpMs = parseAPITime(s.access_expires);
-    const renewText = renewExpMs > 0
+    const revoked = s.renew_dead_kind === 'revoked';
+    const renewText = revoked ? '已停用该凭据，请重新登录' : renewExpMs > 0
       ? (renewExpMs <= Date.now()
         ? 'access token 已到期，需重新登录'
         : esc(pkExpiryText(renewExpMs)) + '后断服务，需重新登录')
@@ -596,7 +597,9 @@ function renderAccounts(list) {
         '<button class="xs ghost" data-a="balance" data-u="' + esc(s.uid) + '"' + (s.enterprise ? ' title="刷新企业版已分配额度（上游 get-enterprise-user-usage）"' : '') + '>' + (s.enterprise ? '额度' : '余额') + '</button>' +
         (s.enterprise ? '' :
           '<button class="xs ghost" data-a="tasks" data-u="' + esc(s.uid) + '">任务</button>') +
-        (frozen ? '<button class="xs primary" data-a="revive" data-u="' + esc(s.uid) + '">解冻</button>'
+        (s.upstream_restricted ? '<span class="hint">平台限制中，请联系官方</span>' :
+          revoked ? '<span class="hint">需要重新登录</span>' :
+          frozen ? '<button class="xs primary" title="解除本地停用，保留上游等待期限" data-a="revive" data-u="' + esc(s.uid) + '">解冻</button>'
                 : (s.paused ? '<button class="xs primary" data-a="resume" data-u="' + esc(s.uid) + '">恢复选号</button>'
                             : '<button class="xs ghost" data-a="pause" data-u="' + esc(s.uid) + '" title="' + '暂停选号和后台维护' + '">暂停选号</button>')) +
         (s.disabled ? '' : '<button class="xs ghost" data-a="disable" data-u="' + esc(s.uid) + '">禁用</button>') +
@@ -695,7 +698,7 @@ $('accBody').addEventListener('click', async ev => {
   const b = ev.target.closest('button[data-a]');
   if (!b) return;
   const u = b.dataset.u, a = b.dataset.a;
-  if (a === 'remove' && !confirm('移除账号将删除池状态与 auths/ 下的凭证文件，且不可恢复。确认移除？')) return;
+  if (a === 'remove' && !confirm('移除账号将删除本地凭据和账号记录，且不可恢复。仍会保留平台限制及已撤销凭据的摘要。确认移除？')) return;
   if (a === 'disable' && !confirm('禁用后该账号停止选号和后台任务，需手动解冻才能恢复。确认禁用？')) return;
   b.disabled = true;
   try {
@@ -707,7 +710,7 @@ $('accBody').addEventListener('click', async ev => {
       toast('余额已更新：' + r.credits + (r.credits_total > 0 ? ' / ' + r.credits_total : ''), 'ok');
     } else if (a === 'revive') {
       await api('accounts/' + encodeURIComponent(u) + '/revive', { method: 'POST' });
-      toast('已解冻', 'ok');
+      toast('已解除本地停用，上游等待期限仍有效', 'ok');
     } else if (a === 'disable') {
       await api('accounts/' + encodeURIComponent(u) + '/disable', { method: 'POST' });
       toast('已禁用', 'ok');

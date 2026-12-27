@@ -536,19 +536,22 @@ func (p *Panel) modelProbes(w http.ResponseWriter, r *http.Request) {
 // 账号运维
 // ---------------------------------------------------------------------------
 
-// accountRevive 手动复活：清禁用 + 冷却 + 熔断（运维口径无条件恢复）。
+// accountRevive 只解除本地禁用和退避，保留平台限制、凭据撤销和上游等待时间。
 func (p *Panel) accountRevive(w http.ResponseWriter, r *http.Request) {
 	uid := r.PathValue("uid")
 	if _, ok := p.cfg.Pool.Status(uid); !ok {
 		writeErr(w, http.StatusNotFound, "account not found")
 		return
 	}
-	p.cfg.Pool.Revive(uid)
-	log.Printf("panel: revive uid=%s（人工清除禁用/冷却/熔断）", uid)
+	if !p.cfg.Pool.Revive(uid) {
+		writeErr(w, http.StatusConflict, "平台限制或凭据撤销仍然生效，无法通过解冻解除")
+		return
+	}
+	log.Printf("panel: revive uid=%s（仅解除本地停用，保留上游期限）", uid)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-// accountDisable 人工禁用（不再参与选号，需面板 revive 或重登恢复）。
+// accountDisable 人工禁用（不再参与选号，需在面板解除本地禁用）。
 func (p *Panel) accountDisable(w http.ResponseWriter, r *http.Request) {
 	uid := r.PathValue("uid")
 	if _, ok := p.cfg.Pool.Status(uid); !ok {
@@ -569,7 +572,7 @@ func (p *Panel) accountPause(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "account not found")
 		return
 	}
-	log.Printf("panel: pause uid=%s（暂停选号，保号任务照常）", uid)
+	log.Printf("panel: pause uid=%s（暂停选号和后台维护）", uid)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 

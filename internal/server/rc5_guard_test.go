@@ -25,6 +25,7 @@ func TestPolicyStopsBeforeRetry(t *testing.T) {
 			{"bodyWait", 503, `{"data":{"retry_policy":{"retry":false,"retry_after":"125"}}}`, "125", 503},
 			{"queueVeto", 429, `{"code":6020,"data":{"retry_after":1},"retry_policy":{"retry":false}}`, "1", 503},
 			{"throttled", 429, `{"code":6006,"msg":"rate limited"}`, "", 429},
+			{"topLevelNoRetry", 500, `{"retry":false}`, "", 500},
 			{"noRetry", 500, `{"retry_policy":{"retry":false}}`, "", 500},
 			{"nestedVeto", 503, `{"retry_policy":{"retry":true},"error":{"error":{"retry_policy":{"retry":false}}}}`, "", 503},
 		} {

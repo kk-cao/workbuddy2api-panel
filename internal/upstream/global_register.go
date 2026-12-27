@@ -74,13 +74,20 @@ func (c *Client) globalRegisterReq(method, url, token string, body any) (*http.R
 }
 
 // globalRegisterJSON 发注册链路请求并解外层信封（code/msg）。
-func (c *Client) globalRegisterJSON(uid string, req *http.Request) (code int, msg string, raw json.RawMessage, err error) {
-	resp, err := c.httpClientFor(uid).Do(req)
+func (c *Client) globalRegisterJSON(a *auth.Auth, req *http.Request) (code int, msg string, raw json.RawMessage, err error) {
+	resp, err := c.maintenanceRequest(a, req)
 	if err != nil {
 		return 0, "", nil, err
 	}
 	defer resp.Body.Close()
-	data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	data, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	parsed, failed, _ := decodeMaintenanceEnvelope(data)
+	if readErr != nil || resp.StatusCode >= 400 || failed {
+		problem := c.maintenanceError(a, req, resp, data, readErr, parsed)
+		if readErr != nil || resp.StatusCode >= 400 || MaintenanceStopped(problem) {
+			return 0, "", nil, problem
+		}
+	}
 	var env struct {
 		Code int             `json:"code"`
 		Msg  string          `json:"msg"`
@@ -102,7 +109,7 @@ func (c *Client) GlobalFetchCountries(a *auth.Auth, intlOnly bool) ([]GlobalCoun
 	if err != nil {
 		return nil, err
 	}
-	code, msg, raw, err := c.globalRegisterJSON(authUID(a), req)
+	code, msg, raw, err := c.globalRegisterJSON(a, req)
 	if err != nil {
 		return nil, err
 	}
@@ -156,7 +163,7 @@ func (c *Client) GlobalRegisterStatus(a *auth.Auth) (activated bool, needsRegion
 		return false, false, "", err
 	}
 	req.Header.Set("X-User-Id", a.UID)
-	code, m, _, err := c.globalRegisterJSON(authUID(a), req)
+	code, m, _, err := c.globalRegisterJSON(a, req)
 	if err != nil {
 		return false, false, "", err
 	}
@@ -185,7 +192,7 @@ func (c *Client) GlobalSubmitRegion(a *auth.Auth, country GlobalCountry) error {
 	if err != nil {
 		return err
 	}
-	code, msg, _, err := c.globalRegisterJSON(authUID(a), req)
+	code, msg, _, err := c.globalRegisterJSON(a, req)
 	if err != nil {
 		return err
 	}

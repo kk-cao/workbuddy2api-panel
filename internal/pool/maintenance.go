@@ -6,8 +6,21 @@ import (
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
 )
 
-// DispatchStillAllowed rechecks only account identity and administrative
-// stops after a refresh. Normal chat retains its own per-model routing.
+// ExplicitWait returns the upstream floor separately from local backoff.
+func (p *Pool) ExplicitWait(a *auth.Auth, model string) time.Duration {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if e := p.byUID[a.UID]; e != nil && e.a == a {
+		until := e.upstreamUntil
+		if mc := e.modelCooldowns[model]; model != "" && !mc.AuditOnly && mc.ResetAt.After(until) {
+			until = mc.ResetAt
+		}
+		return max(0, time.Until(until))
+	}
+	return 0
+}
+
+// DispatchStillAllowed rechecks identity and administrative stops after refresh.
 func (p *Pool) DispatchStillAllowed(a *auth.Auth) bool {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
@@ -37,7 +50,7 @@ func (p *Pool) CanMaintain(a *auth.Auth) bool {
 	defer p.mu.RUnlock()
 	e := p.byUID[a.UID]
 	now := time.Now()
-	if e == nil || e.a != a || e.disabled || e.paused || now.Before(e.maintenanceUntil) ||
+	if e == nil || e.a != a || e.disabled || e.paused || now.Before(e.maintenanceUntil) || now.Before(e.upstreamUntil) ||
 		now.Before(e.breakerUntil) || now.Before(e.degradeUntil) ||
 		(e.coolKind != CoolHard && now.Before(e.until)) {
 		return false
@@ -67,7 +80,7 @@ func (p *Pool) HoldOperation(a *auth.Auth, op string, wait time.Duration) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	e := p.byUID[a.UID]
-	if e == nil || e.a != a || e.disabled {
+	if e == nil || e.a != a {
 		return
 	}
 	until := time.Now().Add(wait)
@@ -104,7 +117,7 @@ func (p *Pool) RetryAfter(realm, model string) time.Duration {
 			continue
 		}
 		until := e.until
-		for _, t := range []time.Time{e.breakerUntil, e.degradeUntil} {
+		for _, t := range []time.Time{e.upstreamUntil, e.breakerUntil, e.degradeUntil} {
 			if t.After(until) {
 				until = t
 			}
@@ -131,11 +144,11 @@ func (p *Pool) StopMaintenance(a *auth.Auth, wait time.Duration, restricted bool
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	e := p.byUID[a.UID]
-	if e == nil || e.a != a || e.disabled {
+	if e == nil || e.a != a || restricted && e.restricted {
 		return false
 	}
 	if restricted {
-		p.disableLocked(e, "account restricted by upstream (11140)")
+		p.disableLocked(e, restrictedReason)
 		return true
 	}
 	if until := time.Now().Add(wait); wait > 0 && until.After(e.maintenanceUntil) {

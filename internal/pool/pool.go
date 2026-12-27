@@ -12,10 +12,12 @@ import (
 )
 
 type Pool struct {
-	mu      sync.RWMutex
-	byUID   map[string]*entry
-	stateFp string
-	dirty   atomic.Bool // 内存有变更待落盘
+	stops      map[string]accountStop
+	routeHolds map[string]RouteHold
+	mu         sync.RWMutex
+	byUID      map[string]*entry
+	stateFp    string
+	dirty      atomic.Bool // 内存有变更待落盘
 	// store 池状态快照镜像（redisstore.Store）；nil = 无需镜像（未配置 Redis / Noop 之外也可能 nil）。
 	// SaveState/LoadState 经它接线，与本地 state.json 并存作启动恢复备份。
 	store StoreSnapshotter
@@ -448,6 +450,7 @@ func (p *Pool) Remove(uid string) *auth.Auth {
 // upsertLocked 更新或插入单个账号；已存在则只换凭证、保留 credits/cooling 状态。
 // 调用方必须已持有 p.mu；Add 与 SyncToDir 共用此 upsert 逻辑。
 func (p *Pool) upsertLocked(a *auth.Auth) {
+	defer p.restoreStopLocked(a)
 	if e, ok := p.byUID[a.UID]; ok {
 		if e.a != nil && e.a != a {
 			if e.a.RefreshTokenValue() != a.RefreshTokenValue() || e.a.AccessTokenValue() != a.AccessTokenValue() {

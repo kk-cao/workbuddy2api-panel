@@ -28,6 +28,9 @@ func (h *Handler) OperationWait(a *auth.Auth, op string) time.Duration {
 }
 
 func (h *Handler) MaintenanceRefused(a *auth.Auth, e *upstream.Error, restricted bool) {
+	if e != nil && e.Kind == upstream.ErrWafBlock {
+		h.wafIP.noteWaf(a.UID)
+	}
 	if restricted {
 		if h.cfg.Pool.StopMaintenance(a, 0, true) {
 			h.noteAccountRestriction(a.Realm(), a.UID)
@@ -67,8 +70,8 @@ func (h *Handler) MaintenanceRefused(a *auth.Auth, e *upstream.Error, restricted
 // exchange protocol and the session-death checks stay with the existing client.
 func (h *Handler) stopOnRefusal(a *auth.Auth, op string, err error) *upstream.Error {
 	e := upstream.Refusal(err)
-	if e == nil {
-		return nil
+	if e == nil || e.LocalStop {
+		return e
 	}
 	e.Operation = op
 	h.MaintenanceRefused(a, e, e.AccountRestricted())
@@ -94,7 +97,15 @@ func (h *Handler) refreshForDispatch(a *auth.Auth) (bool, error, *upstream.Error
 	if wait := h.OperationWait(a, upstream.OpRefresh); wait > 0 {
 		return false, nil, &upstream.Error{Status: 429, Kind: upstream.ErrSoftRate, Msg: "credential refresh is temporarily paused", RetryAfter: wait, NoRetry: true}
 	}
+	if stop := h.BeforeSend(a, upstream.OpRefresh); stop != nil {
+		return false, nil, stop
+	}
+	rt := a.RefreshTokenValue()
 	did, err := h.cfg.Upstream.RefreshTokenIfNeeded(a, h.cfg.RefreshSkew)
+	if upstream.IsRevokedRefresh(err) {
+		h.RevokeRefresh(a, rt)
+		return false, err, &upstream.Error{Status: 403, Kind: upstream.ErrSessionDead, NoRetry: true, Msg: "refresh credential revoked; sign in again"}
+	}
 	return did, err, h.stopOnRefusal(a, upstream.OpRefresh, err)
 }
 
@@ -104,4 +115,40 @@ func (h *Handler) pauseMaintenanceOnChatError(a *auth.Auth, e *upstream.Error) {
 	if e != nil && e.Kind == upstream.ErrWafBlock {
 		h.MaintenanceRefused(a, e, false)
 	}
+}
+
+// FirewallWait is used by account-less login requests on the same gateway.
+func (h *Handler) FirewallWait() time.Duration { return h.wafIP.remaining() }
+
+func (h *Handler) firewallStop() *dispatchRefusal {
+	if wait := h.wafIP.remaining(); wait > 0 {
+		return &dispatchRefusal{503, "waf_ip_blocked", "Upstream firewall hold is active.", wait}
+	}
+	return nil
+}
+
+// BeforeSend rechecks queued work at the transport boundary. A local stop
+// must not count as a new refusal or change the release time.
+func (h *Handler) BeforeSend(a *auth.Auth, op string) *upstream.Error {
+	wait := h.wafIP.remaining()
+	if wait == 0 {
+		wait, _ = h.restrict.paused(a.Realm())
+	}
+	if wait == 0 && op != "" {
+		wait = h.OperationWait(a, op)
+	}
+	if wait > 0 {
+		return &upstream.Error{Status: 503, Kind: upstream.ErrClient, Msg: "dispatch temporarily paused", NoRetry: true, LocalStop: true, RetryAfter: wait}
+	}
+	if wait := h.cfg.Pool.ExplicitWait(a, ""); wait > 0 {
+		return &upstream.Error{Status: 429, Kind: upstream.ErrSoftRate, Msg: "upstream wait is active", NoRetry: true, LocalStop: true, RetryAfter: wait}
+	}
+	if !h.cfg.Pool.DispatchStillAllowed(a) {
+		return &upstream.Error{Status: 403, Kind: upstream.ErrClient, Msg: "account unavailable", NoRetry: true, LocalStop: true}
+	}
+	return nil
+}
+
+func (h *Handler) RevokeRefresh(a *auth.Auth, token string) {
+	h.cfg.Pool.RevokeRefresh(a, token)
 }

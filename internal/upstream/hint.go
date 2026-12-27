@@ -65,8 +65,7 @@ func GatewayHint(kind ErrKind, msg string, ctx HintContext) string {
 	case ErrAccountFault:
 		return "account-level fault at upstream (auth/quota state); the gateway will rotate or disable this account"
 	case ErrChannelRefused:
-		// 11128 通道校验失败：账号健康，问题在请求指纹/出口通道。给可操作的排查指向。
-		return "upstream rejected the request channel (it may not look like the official client); check user-agent/headers or an intercepting proxy, then retry"
+		return "upstream rejected the request channel; use an authorized client"
 	case ErrSessionDead:
 		return "account session expired at upstream; the account is disabled until re-login"
 	case ErrHardCredit:
@@ -185,6 +184,8 @@ func FrameError(payload string) *Error {
 		if kind == ErrUpstreamBusy {
 			ue.Status = http.StatusServiceUnavailable
 		}
+	case ErrContentBlocked, ErrChannelRefused:
+		ue.Status, ue.NoRetry = http.StatusBadRequest, true
 	case ErrAccountFault:
 		if IsAccountRestriction(payload) {
 			ue.Status = http.StatusForbidden

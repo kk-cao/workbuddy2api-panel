@@ -532,9 +532,11 @@ func TestMixedBlockingReasonsStay503NoHealthyAccount(t *testing.T) {
 	})
 }
 
-func TestPreRefreshRenewDeadLogsRefreshDeadKind(t *testing.T) {
+func TestPreRefreshRevokedStopsBeforeChat(t *testing.T) {
+	var attempts int
 	up := &upstream.Client{
 		HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			attempts++
 			if strings.Contains(r.URL.Path, "refresh") || strings.Contains(r.URL.Path, "token") {
 				return &http.Response{
 					StatusCode: http.StatusBadRequest,
@@ -567,21 +569,15 @@ func TestPreRefreshRenewDeadLogsRefreshDeadKind(t *testing.T) {
 		RefreshSkew: 10 * time.Minute,
 	})
 
-	var rec *httptest.ResponseRecorder
-	logs := captureStdLog(t, func() {
-		rec = httptest.NewRecorder()
-		h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
-			strings.NewReader(`{"model":"glm-5.2","stream":false,"messages":[{"role":"user","content":"hi"}]}`)))
-	})
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status=%d want 200 (fallback to valid AT), body=%s", rec.Code, rec.Body.String())
+	for i := 0; i < 3; i++ {
+		rec := protectedChat(h, "cn:glm-5.2", "", false, "")
+		if i == 0 && (rec.Code != 403 || rec.Header().Get("X-Should-Retry") != "false") {
+			t.Fatalf("initial response=%d headers=%v", rec.Code, rec.Header())
+		}
 	}
 	st, ok := p.Status(acct.UID)
-	if !ok || !st.RenewDead {
-		t.Fatalf("expected account marked RenewDead=true, got %+v", st)
-	}
-	if !strings.Contains(logs, "reason=revoked") {
-		t.Fatalf("expected pre-refresh log to contain reason=revoked, got:\n%s", logs)
+	if !ok || !st.RenewDead || st.RenewDeadKind != "revoked" || !st.Disabled || attempts != 1 {
+		t.Fatalf("requests=%d status=%+v", attempts, st)
 	}
 }
 

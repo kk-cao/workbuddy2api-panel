@@ -124,14 +124,11 @@ const ServiceName = "workbuddy2api"
 
 // Handler 主路由。
 type Handler struct {
-	dispatch      dispatchState
-	cfg           Config
-	mux           *http.ServeMux
-	rescue        rescueMemory
-	channelRescue rescueMemory
-	extraFields   *upstream.ExtraFieldsStore
-	// wafIP WAF IP 级拦截状态机（fail-fast，wafip.go）：短窗多号 WAF 403 →
-	// 激活期轮转遇 WAF 403 直接终止（不放大请求量）。进程内状态、重启清零。
+	dispatch    dispatchState
+	cfg         Config
+	mux         *http.ServeMux
+	extraFields *upstream.ExtraFieldsStore
+	// Shared by chat, search, refresh and maintenance on this gateway.
 	wafIP    wafIPGate
 	restrict restrictionGate
 }
@@ -171,6 +168,7 @@ func NewHandler(cfg Config) *Handler {
 		mux:         http.NewServeMux(),
 		extraFields: upstream.NewExtraFieldsStore(),
 	}
+	h.dispatch.restore(cfg.Pool)
 	h.mux.HandleFunc("POST /v1/chat/completions", h.withAuth(h.chatCompletions))
 	// 联网搜索（Anthropic Messages 兼容形态，见 messages.go）。路径刻意不占用
 	// /v1/messages——那是 Anthropic 模型对话的标准路径，留给未来的 chat 转发。
@@ -618,6 +616,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if stop := h.firewallStop(); stop != nil {
+		stop.reply(w, st)
+		return
+	}
 	ticket, refusal := h.dispatch.begin(r.Header, body, time.Now())
 	if refusal != nil {
 		refusal.reply(w, st)
@@ -775,24 +777,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// 系统提示词改写（出站前、轮转前；每个请求一次）。
-	//   - custom：用自有提示词替换客户端 system/developer（从源头消灭 system 指纹误报）。
-	//   - append：开头连续 system/developer 块后插自有提示词，既有消息逐字不动
-	//     （客户端项目规范/工具约定与网关提示词并用，issue #129）。
-	//   - passthrough + 降级期：换 Degraded 中性提示词直达，不再先撞 400。
-	//   - passthrough / append 非降级期：透传客户端原始 system（append 则再插一条网关 system）。
-	// 降级裁决：append 在降级期退化为 replace（Rewrite(Degraded)）——append 带
-	// 指纹原文重试是确定性再撞墙，replace 是一次性最小抢救（issue #129 设计 §4）。
-	// 记忆 key 需整段解码 body，只在表非空或触发抢救时按需计算（#301 + b8c466db），
-	// 落在改写前原文与目标裸模型上，按 (realm, model, mode, promptText, system, tools) 严格隔离。
-	origBody := body
-	rescueKeyValue := ""
-	rescueKeyOf := func() string {
-		if rescueKeyValue == "" {
-			rescueKeyValue = rescueKey(origBody, realm, bareModel, h.cfg.PromptMode, h.cfg.PromptText)
-		}
-		return rescueKeyValue
-	}
+	// Apply the configured prompt mode once. Policy refusals are terminal.
 	if h.cfg.PromptMode == "custom" && h.cfg.PromptText != "" {
 		body = prompt.Rewrite(body, h.cfg.PromptText)
 	} else if h.cfg.PromptMode == "append" && h.cfg.PromptText != "" {
@@ -818,8 +803,6 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// baseBody 固定为 PromptMode + bareModel + toolNames 改写后的不可变基线：每层抢救均独立基于 baseBody 计算，
-	// 避免 Stage 1 拆句后 Stage 2 漏搬后句，或 Stage 2 搬入 user 后 Stage 3 无法清除 user 内指纹。
 	baseBody := body
 	var checkedFailure, reduceFanout bool
 	var failedKey [32]byte
@@ -841,82 +824,6 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			h.dispatch.rememberFailure(failedKey, time.Now())
 		}
 	}()
-	rescueStage, rescueAttempts := 0, 0
-	rescueRemembered, rescueInvalidated := false, false
-	if !h.rescue.empty() {
-		if step := h.rescue.lookup(rescueKeyOf(), time.Now()); step > 0 {
-			if transformed, ok := applyRescueStep(baseBody, step); ok {
-				body = transformed
-				rescueStage = step
-				rescueAttempts = 1
-				rescueRemembered = true
-				log.Printf("content rescue: replaying confirmed stage=%d", rescueStage)
-			}
-		}
-	}
-	chRescueStage, chRescueAttempts := 0, 0
-	chRescueRemembered, chRescueInvalidated := false, false
-	if rescueStage == 0 && !h.channelRescue.empty() {
-		if step := h.channelRescue.lookup(rescueKeyOf(), time.Now()); step > 0 {
-			if transformed, ok := applyChannelRescueStep(baseBody, step); ok {
-				body = transformed
-				chRescueStage = step
-				chRescueAttempts = 1
-				chRescueRemembered = true
-				log.Printf("channel rescue: replaying confirmed stage=%d", chRescueStage)
-			}
-		}
-	}
-	learnRescue := func(servedRealm string) {
-		if !rescueInvalidated && servedRealm == realm && rescueStage > 0 {
-			h.rescue.remember(rescueKeyOf(), rescueStage, time.Now())
-		}
-		if !chRescueInvalidated && servedRealm == realm && chRescueStage > 0 {
-			h.channelRescue.remember(rescueKeyOf(), chRescueStage, time.Now())
-		}
-	}
-	rescueBlocked := func() bool {
-		if rescueRemembered {
-			h.rescue.forget(rescueKeyOf())
-			rescueInvalidated = true
-		}
-		if chRescueRemembered {
-			h.channelRescue.forget(rescueKeyOf())
-			chRescueInvalidated = true
-		}
-		if rescueKeyOf() == "" || rescueAttempts >= 3 {
-			return false
-		}
-		for rescueStage < 3 {
-			rescueStage++
-			if transformed, ok := applyRescueStep(baseBody, rescueStage); ok {
-				body = transformed
-				rescueAttempts++
-				log.Printf("content rescue: retry stage=%d attempt=%d", rescueStage, rescueAttempts)
-				return true
-			}
-		}
-		return false
-	}
-	rescueChannel := func() bool {
-		if chRescueRemembered {
-			h.channelRescue.forget(rescueKeyOf())
-			chRescueInvalidated = true
-		}
-		if chRescueAttempts >= 2 {
-			return false
-		}
-		for chRescueStage < 2 {
-			chRescueStage++
-			if transformed, ok := applyChannelRescueStep(baseBody, chRescueStage); ok {
-				body = transformed
-				chRescueAttempts++
-				log.Printf("channel rescue: retry stage=%d attempt=%d", chRescueStage, chRescueAttempts)
-				return true
-			}
-		}
-		return false
-	}
 
 	// 会话头族（issue #35）：后台按 X-Conversation-Request-ID（对话轮级）聚合请求，
 	// 官方客户端一次 user send 内所有 tool call/重试/换号复用同一个 ID。此处**轮转
@@ -988,6 +895,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	for i := 0; i < h.cfg.MaxRotate; i++ {
 		if r.Context().Err() != nil {
 			break
+		}
+		if stop := h.firewallStop(); stop != nil {
+			stop.reply(w, st)
+			return
 		}
 		if st.attempts+ticket.used >= maxChatAttempts || probe != nil {
 			if lastErr != nil {
@@ -1121,7 +1032,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 		heldUID = acct.UID
 
-		// token 临近过期 → 先 refresh（失败冷却换号；RT 判死但 AT 仍有效且未确认 401 时标不可续期继续本次请求）
+		// A confirmed revocation stops this request even if the access token has time left.
 		credGen := h.cfg.Pool.CredGen(acct.UID)
 		didRefresh, refreshErr, denied := h.refreshForDispatch(acct)
 		if denied != nil {
@@ -1177,6 +1088,14 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			sendBody, sigInjected = h.extraFields.Inject(body, sigScope)
 		}
 		// 客户端 IP 按请求传递（PassthroughIP 开启时注入；消除共享字段竞态）。
+		if stop := h.firewallStop(); stop != nil {
+			stop.reply(w, st)
+			return
+		}
+		if wait := h.cfg.Pool.ExplicitWait(acct, bareModel); wait > 0 {
+			dispatchRefusal{429, "upstream_cooldown", "Waiting for upstream recovery.", wait}.reply(w, st)
+			return
+		}
 		probe, refusal = h.dispatch.acquireProbe(st.realm, bareModel, time.Now())
 		if refusal != nil {
 			refusal.reply(w, st)
@@ -1189,6 +1108,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		// （terr 为 nil 但 status>=400，如 ErrNone 兜底）回落本地 Classify，双保险。
 		var uerr *upstream.Error
 		if errors.As(terr, &uerr) {
+			if uerr.LocalStop {
+				dispatchRefusal{uerr.Status, "dispatch_paused", uerr.Msg, uerr.RetryAfter}.reply(w, st)
+				return
+			}
 			status = uerr.Status
 		}
 		if uerr == nil && terr != nil {
@@ -1250,6 +1173,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			}
 			// Evaluate an upstream veto before every local retry branch,
 			// including queue waits, body repairs and account changes.
+			if kind == upstream.ErrContentBlocked || kind == upstream.ErrChannelRefused {
+				uerr.NoRetry = true
+			}
 			restricted := kind == upstream.ErrAccountFault && upstream.IsAccountRestriction(string(respBody))
 			queueWait := kind == upstream.ErrUpstreamBusy && status == 429 && !uerr.NoRetry && probe == nil && upstream.QueueWaiting(respBody)
 			if !queueWait && (probe != nil || uerr.NoRetry || restricted || status == 403 || status == 429 || kind == upstream.ErrSoftRate || uerr.RetryAfter > 0) {
@@ -1260,9 +1186,6 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				}
 				if restricted {
 					h.noteAccountRestriction(st.realm, acct.UID)
-				}
-				if kind == upstream.ErrWafBlock {
-					h.wafIP.noteWaf(acct.UID)
 				}
 				code := kind.String()
 				switch {
@@ -1281,6 +1204,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				}
 				writeRetryAfter(w, uerr)
 				msg := strings.TrimSpace(string(respBody))
+				if kind == upstream.ErrContentBlocked || kind == upstream.ErrChannelRefused {
+					msg = enrichErrMsg(msg)
+				}
 				if msg == "" {
 					msg = http.StatusText(status)
 				}
@@ -1290,48 +1216,6 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			}
 			if kind != upstream.ErrUpstreamBusy {
 				incident.note(&h.dispatch, st.realm, bareModel, uerr)
-			}
-			// 11128 unapproved channel：进入破坏性系统提示词拆分/降级前，先尝试最温和的开场白加逗号，
-			// 尽量保留原 system 槽位与 harness 语义；未命中开场白或逗号后仍被拒再无缝接回既有 3 级抢救。
-			if kind == upstream.ErrContentBlocked && rescueStage == 0 && chRescueStage == 0 &&
-				upstream.IsChannelPromptRefused(string(respBody)) {
-				if transformed, ok := upstream.CommaPauseOpeners(baseBody); ok {
-					body = transformed
-					chRescueStage = 1
-					chRescueAttempts = 1
-					log.Printf("channel rescue: gentle comma retry before content rescue")
-					delete(tried, acct.UID)
-					releaseHeld()
-					i--
-					continue
-				}
-			}
-			// 三层作用域化抢救有独立 3 次预算（Split → Move → Degraded）；账号/模型失败仍走 MaxRotate。
-			if kind == upstream.ErrContentBlocked && rescueBlocked() {
-				// 已升级到 content rescue，清掉前置逗号标记以免同时记两份记忆。
-				chRescueStage = 0
-				delete(tried, acct.UID)
-				releaseHeld()
-				i--
-				continue
-			}
-			if kind == upstream.ErrContentBlocked {
-				// 内容命中网关内容防火墙：立即回客户端，**不轮转**——换任何账号都会撞同一
-				// 审核，轮转纯属浪费时间。不罚账号（ErrContentBlocked 分支无冷却/熔断/NoteError）。
-				// error-passthrough：message 装上游 body 原文（code/msg/requestId 原样），
-				// 不再改写成网关固定文案——客户端必须看到真实错误才能排查。
-				h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel, uerr)
-				fail(acct.UID)
-				msg := enrichErrMsg(string(respBody))
-				if strings.TrimSpace(msg) == "" {
-					// 空 body 兜底：无上游原文可透传，保留可读分类文案（不编造原文）。
-					msg = "content blocked by upstream content firewall"
-				}
-				writeOpenAIErrorHint(w, http.StatusBadRequest, "content_blocked", msg,
-					h.hintOf(upstream.ErrContentBlocked, string(respBody), bareModel, reqHasImage, uerr))
-				st.status = http.StatusBadRequest
-				st.outcome = reqlog.OutcomeHTTPError
-				return
 			}
 			// 11115「prompt is too long」：立即透传上游原文回客户端，**不罚号不轮转**
 			// ——上下文超限是请求的问题（同一 body 换任何号都超限，白扔健康号配额；
@@ -1434,13 +1318,6 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					continue
 				}
 			}
-			// 11128 未知渠道提示词拒绝：先试开场白加逗号 → 再试搬移 system 至 <instructions>，同号重试（不罚号、不轮转）。
-			if kind == upstream.ErrChannelRefused && upstream.IsChannelPromptRefused(string(respBody)) && rescueChannel() {
-				releaseHeld()
-				delete(tried, acct.UID)
-				i--
-				continue
-			}
 			// 11133 偶发抖动（在 11159 检查之后）：钉死同号等待重试一次，不占 MaxRotate、不罚号、不解绑粘性。
 			if !paramInvalidRetried && kind == upstream.ErrModelParamInvalid && upstream.IsModelParamInvalid(string(respBody)) {
 				paramInvalidRetried = true
@@ -1462,7 +1339,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			// 11128 / 11151 / 11148 / 11133：请求级/通道指纹级确定性错误，不罚号、不轮转，直接回 400。
-			if kind == upstream.ErrChannelRefused || kind == upstream.ErrEmptyContent ||
+			if kind == upstream.ErrEmptyContent ||
 				kind == upstream.ErrToolMismatch || kind == upstream.ErrModelParamInvalid {
 				h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel, uerr)
 				fail(acct.UID)
@@ -1501,13 +1378,6 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			lastErr = &upstream.Error{Kind: kind, Status: status, Msg: string(respBody), RetryAfter: uerr.RetryAfter}
 			h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel, uerr)
 			fail(acct.UID)
-			// WAF IP 级 fail-fast（优先于 rotateBackoff 退避——IP 级拦截时退避无意义）：
-			// 该次 WAF 403 喂入 IP 级状态机，若激活（短窗多号命中，IP 被拦而非账号）
-			// 则立即终止轮转——继续换号只会把请求放大 MaxRotate 倍打同一出口 IP，
-			// 加重风控。账号级软冷却已在上方 applyErrorPolicy 照常记账。
-			if kind == upstream.ErrWafBlock && h.wafIP.noteWaf(acct.UID) {
-				break
-			}
 			if (status >= 500 && skipExtraRetries()) || i+1 >= h.cfg.MaxRotate || ticket.used+st.attempts >= maxChatAttempts {
 				break
 			}
@@ -1593,12 +1463,6 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				kind := frameErr.Kind
 				incident.note(&h.dispatch, st.realm, bareModel, frameErr)
 				noteProblem(w, kind.String())
-				if kind == upstream.ErrContentBlocked {
-					h.rescue.forget(rescueKeyOf())
-					rescueInvalidated = true
-					h.channelRescue.forget(rescueKeyOf())
-					chRescueInvalidated = true
-				}
 				h.pauseMaintenanceOnChatError(acct, frameErr)
 				h.applyErrorPolicy(acct.UID, kind, errFrame, bareModel, frameErr)
 				if upstream.IsAccountRestriction(errFrame) {
@@ -1672,7 +1536,6 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				if sigTap != nil {
 					sigTap.Finish()
 				}
-				learnRescue(acct.Realm())
 				if stats.SawToolCalls() && !stats.HasUsage() && !stats.SawErrorFrame() && peek.IncludeUsage {
 					// 工具调用流在末帧 usage 到达前结束：HTTP 200 与出站字节不变，
 					// 但归为 interrupted 并打脱敏 WARN，避免将缺 usage 的工具流记成 success。
@@ -1767,9 +1630,6 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			if upstream.IsOrphanMarkupError(err) {
 				log.Printf("WARN: [server] non-stream acct=%s model=%s: orphan native markup error (502, account not penalized): %v",
 					logfmt.Label(acct.UID, acct.Nickname), bareModel, err)
-			} else {
-				h.rescue.forget(rescueKeyOf())
-				h.channelRescue.forget(rescueKeyOf())
 			}
 			recordAttempt(acct.UID, pool.TokenUsageDelta{}, 0, false, attemptStarted, 0)
 			if aggErr != nil {
@@ -1851,7 +1711,6 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		if sigTap != nil {
 			sigTap.Finish()
 		}
-		learnRescue(acct.Realm())
 		// 非流式同理：聚合成功（无 error 帧、非空流）才算这一跳成功，事后才记成功/绑粘性。
 		h.cfg.Pool.NoteSuccess(acct.UID)
 		h.cfg.Pool.BlockModelClear(acct.UID, bareModel)
@@ -2087,7 +1946,7 @@ func isUpstreamTimeout(err error, clientGone bool) bool {
 //     基数经 jitterDur 抖动（防多账号同相位冷却到期再聚团）。
 //   - ErrNotFound → Cooldown(CoolSoft, notFoundCooldown 固定 60s)：短冷却防雪崩。
 //   - ErrSessionDead → Disable：session 死亡，永久禁用（需人工重登）。
-//   - ErrContentBlocked → 不罚账号；passthrough 首遇触发降级重试，最终仍拦则回 400。
+//   - ErrContentBlocked → 不罚账号，立即终止请求。
 //   - ErrBadParams → 不罚账号，且与 ErrPromptTooLong/ErrImageInvalid 同待遇：
 //     调用方在轮转循环内即刻 400 透传原文终止（换号必然同样失败）。
 //   - ErrPromptTooLong → 11115：请求的问题不是账号的问题。零动作（不冷却/不熔断/
@@ -2113,6 +1972,11 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 	case upstream.ErrSoftRate:
 		d := h.softCooldown()
 		resetAt, hasReset := upstream.ParseRateReset(body)
+		if uerr != nil && uerr.RetryAfter > 0 && hasReset {
+			if deadline := time.Now().Add(uerr.RetryAfter); deadline.After(resetAt) {
+				resetAt = deadline
+			}
+		}
 		if upstream.IsModelPoolLimit(body) && model != "" {
 			// 14024 模型池限流：无论有无重置时间均走模型级冷却，避免误伤该账号其他模型。
 			until := resetAt
@@ -2120,7 +1984,8 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 				if uerr != nil && uerr.RetryAfter > 0 {
 					until = time.Now().Add(uerr.RetryAfter)
 				} else {
-					until = time.Now().Add(d)
+					h.cfg.Pool.ModelBackoff(uid, model, d, "14024 model pool limit")
+					return
 				}
 			}
 			h.cfg.Pool.CooldownSoftForModel(uid, d, until, model, "14024 model pool limit")
@@ -2139,8 +2004,7 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 			h.cfg.Pool.CooldownSoftRate(uid, d, resetAt, "429 rate limit")
 			return
 		}
-		// body 无重置文案但带 Retry-After 头 → 冷却到该时刻（不做指数堆加）。
-		// 头优先于「有界退避」，但低于 body 重置文案（文案是上游更权威的口径）。
+		// With no reset in the body, honor any explicit Retry-After.
 		if uerr != nil && uerr.RetryAfter > 0 {
 			h.cfg.Pool.CooldownSoftRate(uid, d, time.Now().Add(uerr.RetryAfter), "429 rate limit (retry-after)")
 			if modelRateLimited {
@@ -2190,8 +2054,7 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 		// 5xx 上游故障：Classify 已把 ≥500 判为 ErrServer，在此喂熔断计数（不再手写 status>=500）。
 		h.cfg.Pool.NoteError(uid)
 	case upstream.ErrContentBlocked:
-		// 内容策略拦截（误报）：内容问题非账号问题，不罚账号（无冷却/熔断/NoteError）。
-		// passthrough 模式由 chatCompletions 内降级重试处理；custom 模式本不会到此分支。
+		// Policy rejection ends the operation without penalizing the account.
 	case upstream.ErrPromptTooLong:
 		// 11115「prompt is too long」：请求的问题不是账号的问题（同一 body 换任何
 		// 号都超限）。零动作（不冷却/不熔断/不 NoteError，同 ErrContentBlocked 待遇），

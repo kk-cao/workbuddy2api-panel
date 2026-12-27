@@ -147,6 +147,9 @@ func (c *Client) Search(ctx context.Context, a *auth.Auth, query string, maxResu
 		return nil, err
 	}
 	c.SearchHeaders(req, a, "", meta)
+	if stop := c.beforeSend(a, OpSearch); stop != nil {
+		return nil, stop
+	}
 	return c.doSearch(req)
 }
 

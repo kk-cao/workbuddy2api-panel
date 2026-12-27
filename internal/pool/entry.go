@@ -69,10 +69,11 @@ type ExpiryBucket struct {
 
 // Status 单个账号对外暴露的状态（脱敏）。
 type Status struct {
-	UID          string `json:"uid"`
-	Nickname     string `json:"nickname,omitempty"`
-	Credits      int64  `json:"credits"`
-	CreditsTotal int64  `json:"credits_total,omitempty"` // 积分总额度（各套餐聚合）；0 = 未知（旧 state/查询失败）
+	UpstreamRestricted bool   `json:"upstream_restricted,omitempty"`
+	UID                string `json:"uid"`
+	Nickname           string `json:"nickname,omitempty"`
+	Credits            int64  `json:"credits"`
+	CreditsTotal       int64  `json:"credits_total,omitempty"` // 积分总额度（各套餐聚合）；0 = 未知（旧 state/查询失败）
 	// CreditsExpiring / CreditsEarliestExpiry / CreditsEarliestRemaining 描述当前积分中
 	// 的到期压力。CreditsExpiring 是配置窗口内的剩余积分；后两者是全部未来到期批次中
 	// 最早的一批及其剩余量，供 WorkDaddy 同口径的“最早到期优先”路由使用。
@@ -105,7 +106,7 @@ type Status struct {
 	Enterprise bool `json:"enterprise,omitempty"`
 	// SessionDeadFails 连续 12153 / 401+refresh 失败计数（#296 用于判定 AT 是否已确认失效）。
 	SessionDeadFails int `json:"session_dead_fails"`
-	// RenewDead 上游已判死 refresh token 但 access token 仍有效（chat 还能用，到期即断服，#296）。
+	// RenewDead 续期不可用。明确撤销时立即停用该凭据，其他情况按访问令牌有效期处理。
 	RenewDead bool `json:"renew_dead,omitempty"`
 	// RenewDeadKind refresh token 判死的具体原因标签（如 revoked/expired，#296）。
 	RenewDeadKind string `json:"renew_dead_kind,omitempty"`
@@ -158,11 +159,11 @@ type RateLimitedModel struct {
 	Model string `json:"model"`
 	// Kind 区分限流与模型不可用：6004 是 rate_limit，11102 是 model_unavailable。
 	Kind string `json:"kind"`
-	// Until 冷却到期时刻 = 该模型的独立冷却截止（modelCooldowns[m].Until，截断后），
+	// Until 冷却到期时刻 = 该模型的独立冷却截止（modelCooldowns[m].Until），
 	// 多模型限流时不再等于 Status.Until（账号级）。
 	Until time.Time `json:"until,omitempty"`
 	// ResetAt 上游「将在 … 重置」的原始墙钟（未经 soft_rate_max 截断）；
-	// 截断后 Until==ResetAt 时省略 ResetAt 让台账自然减少一列。
+	// Until==ResetAt 时省略 ResetAt 让台账自然减少一列。
 	ResetAt time.Time `json:"reset_at,omitempty"`
 	// Reason 触发原因（运维可读文案）。
 	Reason string `json:"reason,omitempty"`
@@ -174,11 +175,12 @@ type RateLimitedModel struct {
 //   - 11102 该后端无此模型：Until 为指数退避 TTL（6h 起、封顶 24h）；Hits 记录
 //     累计命中次数驱动退避（6004 无 hits 概念，Hits 恒 0）。
 type modelCooldown struct {
-	// Until 该模型的冷却截止（6004：now+min(resetAt-now, soft_rate_max)；11102：now+退避 TTL）。
+	ResetReason string // reason for the explicit deadline underneath a longer local block
+	// Until 该模型的冷却截止（6004：上游重置时间；11102：now+退避 TTL）。
 	Until time.Time
 	// ResetAt 上游「将在 … 重置」的原始墙钟（未经 soft_rate_max 截断）。
-	// 与 Until 的区别同：Until 可能截断，ResetAt 是上游权威恢复时刻。
-	// 11102 无重置文案，ResetAt 恒零值。
+	// 历史记录中 Until 可能被截断，加载时应恢复原始截止时间。
+	// 11102 可能与另外一条仍然有效的模型限流同时存在。
 	ResetAt time.Time
 	// Reason 触发原因（透出运维可读文案，同 Status.Reason）。
 	Reason string
@@ -230,6 +232,8 @@ type entry struct {
 	lastCheckinDay string
 	coolKind       CoolKind
 	until          time.Time // 冷却截止（即时冷却：CoolSoft 429 / CoolHard 余额耗尽）
+	restricted     bool
+	upstreamUntil  time.Time // explicit account deadline, independent of local backoff
 	disabled       bool
 	// 暂停选号也暂停后台请求，恢复选号不清除上游要求的等待时间。
 	maintenanceUntil  time.Time
@@ -268,7 +272,7 @@ type entry struct {
 	sessionDeadFails int
 	// credGen 凭证代次：新建或 RefreshToken/AccessToken 变更时自增，防旧凭证刷新结果跨代次污染新凭证。
 	credGen uint64
-	// renewDead 上游已判死 refresh token 但 access token 仍未过期（运行态不落盘，#296）。
+	// renewDead 不可续期标记。已撤销凭据通过独立的 account_stops 恢复。
 	renewDead     bool
 	renewDeadKind string
 	// stickyFloorLogs 粘性保底解绑 WARN 按 (uid, model, credits) 10 分钟去重限频（运行态，不持久化）。
@@ -317,7 +321,7 @@ func (e *entry) healthy(now time.Time) bool {
 	if e.disabled || e.paused {
 		return false
 	}
-	if !e.until.IsZero() && now.Before(e.until) {
+	if now.Before(e.upstreamUntil) || now.Before(e.until) {
 		return false
 	}
 	if !e.breakerUntil.IsZero() && now.Before(e.breakerUntil) {
@@ -422,6 +426,7 @@ func (e *entry) pruneExpiredModelCooldowns(now time.Time) {
 
 // stateAccount 单个账号的持久化状态（JSON tag 全小写下划线，向后兼容：缺字段零值）。
 type stateAccount struct {
+	UpstreamUntil    *time.Time           `json:"upstream_until,omitempty"`
 	Credits          int64                `json:"credits"`
 	CreditsTotal     int64                `json:"credits_total,omitempty"`
 	Disabled         bool                 `json:"disabled"`
@@ -488,10 +493,11 @@ type stateAccount struct {
 // modelCooldown 同构（Until/ResetAt/Reason 字段名与语义对齐），落盘/恢复往返无损。
 // Hits 不落盘（重启后 11102 退避从 6h 基数重新学习，同 modelCost 口径）。
 type stateModelCooldown struct {
-	Until     time.Time `json:"until"`
-	ResetAt   time.Time `json:"reset_at,omitempty"`
-	Reason    string    `json:"reason,omitempty"`
-	AuditOnly bool      `json:"audit_only,omitempty"`
+	ResetReason string    `json:"reset_reason,omitempty"`
+	Until       time.Time `json:"until"`
+	ResetAt     time.Time `json:"reset_at,omitempty"`
+	Reason      string    `json:"reason,omitempty"`
+	AuditOnly   bool      `json:"audit_only,omitempty"`
 }
 
 // stateModelCost 单个 (账号, 模型) 的成本观测持久化记录，与运行态 modelCostEntry
@@ -504,6 +510,8 @@ type stateModelCost struct {
 
 // stateFile 持久化格式。
 type stateFile struct {
+	Stops      map[string]accountStop    `json:"account_stops,omitempty"`
+	RouteHolds map[string]RouteHold      `json:"route_holds,omitempty"`
 	Accounts   map[string]stateAccount   `json:"accounts"`
 	Scheduling map[string]scheduleCursor `json:"scheduling,omitempty"`
 }

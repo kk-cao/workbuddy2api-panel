@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/reqlog"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/upstream"
 )
@@ -22,6 +23,7 @@ const toolReplayWindow = 2 * time.Minute
 const maxDispatchEntries = 1024
 
 type dispatchState struct {
+	pool     *pool.Pool
 	mu       sync.Mutex
 	requests map[[32]byte]*requestEntry
 	pauses   map[string]loadSignal
@@ -188,6 +190,20 @@ func (t requestTicket) finish(st *chatStat, tool bool, now time.Time) {
 	}
 }
 
+// Restore explicit deadlines only. An expired wait must not recreate a probe.
+func (d *dispatchState) restore(p *pool.Pool) {
+	d.pool = p
+	if p == nil {
+		return
+	}
+	for key, hold := range p.RouteHolds() {
+		if d.pauses == nil {
+			d.pauses = make(map[string]loadSignal)
+		}
+		d.pauses[key] = loadSignal{until: hold.Until, status: hold.Status}
+	}
+}
+
 // Short circuit repeated overloads for the affected model and region only.
 // A late success cannot erase a hold activated by simultaneous requests.
 func (d *dispatchState) loadFailure(realm, model string, status int, explicit time.Duration, now time.Time) {
@@ -210,6 +226,9 @@ func (d *dispatchState) loadFailure(realm, model string, status int, explicit ti
 		if len(d.pauses) >= maxDispatchEntries {
 			return
 		}
+	}
+	if explicit > 0 && d.pool != nil {
+		d.pool.HoldRoute(key, pool.RouteHold{Status: status, Until: now.Add(explicit)})
 	}
 	if now.Before(s.until) {
 		if until := now.Add(explicit); explicit > 0 && until.After(s.until) {
@@ -266,7 +285,7 @@ func (d *dispatchState) noteOverload(realm, model string, ue *upstream.Error) {
 		d.loadFailure(realm, model, 403, ue.RetryAfter, time.Now())
 	case ue.Kind == upstream.ErrSoftRate || ue.Status == 429 && ue.Kind == upstream.ErrClient && ue.RetryAfter > 0:
 		d.loadFailure(realm, model, 429, ue.RetryAfter, time.Now())
-	case ue.Kind == upstream.ErrUpstreamBusy || ue.Status == 503 && (ue.Kind == upstream.ErrServer || ue.RetryAfter > 0):
+	case ue.Kind == upstream.ErrUpstreamBusy || ue.Status == 503 && ue.Kind == upstream.ErrServer || ue.Status >= 500 && ue.RetryAfter > 0:
 		d.loadFailure(realm, model, 503, ue.RetryAfter, time.Now())
 	}
 }
@@ -328,7 +347,7 @@ func (i *incidents) note(d *dispatchState, realm, model string, ue *upstream.Err
 	d.noteOverload(realm, model, ue)
 }
 func isOverload(ue *upstream.Error) bool {
-	return ue.Kind == upstream.ErrSoftRate || ue.Kind == upstream.ErrUpstreamBusy || ue.Kind == upstream.ErrServer && ue.Status == 503 || ue.RetryAfter > 0 && (ue.Status == 403 || ue.Status == 429 || ue.Status == 503)
+	return ue.Kind == upstream.ErrSoftRate || ue.Kind == upstream.ErrUpstreamBusy || ue.Kind == upstream.ErrServer && ue.Status == 503 || ue.RetryAfter > 0 && (ue.Status == 403 || ue.Status == 429 || ue.Status >= 500)
 }
 
 func toolConflictCode(err error) string {

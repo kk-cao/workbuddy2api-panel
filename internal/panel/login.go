@@ -129,11 +129,17 @@ type apiEnvelope struct {
 
 const loginAttempts = 3
 
-func doJSON(method, fullURL string, extra map[string]string, body []byte, site loginSite) (json.RawMessage, int, error) {
+func (p *Panel) doJSON(method, fullURL string, extra map[string]string, body []byte, site loginSite) (json.RawMessage, int, error) {
 	var lastErr error
 	for attempt := 0; attempt < loginAttempts; attempt++ {
 		if attempt > 0 {
 			time.Sleep(time.Duration(attempt) * 400 * time.Millisecond)
+		}
+		// OAuth exchanges have no pool identity yet but share the same egress.
+		if up := p.cfg.Upstream; up != nil {
+			if gate, ok := up.Maintenance.(interface{ FirewallWait() time.Duration }); ok && gate.FirewallWait() > 0 {
+				return nil, http.StatusServiceUnavailable, errors.New("upstream firewall hold is active")
+			}
 		}
 		data, status, err := doJSONOnce(method, fullURL, extra, body, site)
 		if err == nil {
@@ -216,7 +222,7 @@ func (p *Panel) loginStart(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	epState, _, _, _ := loginEndpointsFor(site)
-	data, status, err := doJSON(http.MethodPost, epState, stateHeaders(site, loginDeviceToken(p.cfg.Upstream)), []byte("{}"), site)
+	data, status, err := p.doJSON(http.MethodPost, epState, stateHeaders(site, loginDeviceToken(p.cfg.Upstream)), []byte("{}"), site)
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, fmt.Sprintf("auth state (upstream %d): %v", status, err))
 		return
@@ -293,7 +299,7 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 	}
 	_, epToken, epAcct, _ := loginEndpointsFor(pollSite)
 
-	tokRaw, _, err := doJSON(http.MethodGet, epToken+state, tokenHeaders(pollSite), nil, pollSite)
+	tokRaw, _, err := p.doJSON(http.MethodGet, epToken+state, tokenHeaders(pollSite), nil, pollSite)
 	if err != nil {
 		var envErr *loginEnvelopeError
 		if errors.As(err, &envErr) && loginCodeFatal(envErr.Code) {
@@ -329,7 +335,7 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 		EnterpriseID string `json:"enterpriseId"`
 		Nickname     string `json:"nickname"`
 	}
-	acctRaw, _, errAcct := doJSON(http.MethodGet, epAcct+state, accountHeaders(pollSite, tok.AccessToken), nil, pollSite)
+	acctRaw, _, errAcct := p.doJSON(http.MethodGet, epAcct+state, accountHeaders(pollSite, tok.AccessToken), nil, pollSite)
 	if errAcct == nil {
 		_ = json.Unmarshal(acctRaw, &acct)
 	} else {
@@ -390,13 +396,15 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "save auth: "+err.Error())
 		return
 	}
-	p.cfg.Pool.Add(a)
-	p.cfg.Pool.Revive(acct.UID)
+	p.cfg.Pool.AddLogin(a)
 
 	checkinMsg := ""
 	remain := int64(-1)
 	total := int64(0)
-	if sess.realm == "global" {
+	allowMaintenance := p.cfg.Pool.CanMaintain(a) && p.cfg.Upstream.AllowMaintenance(a)
+	if !allowMaintenance {
+		checkinMsg = "凭据已保存，账号仍在暂停或限制中，本次未发起维护请求。"
+	} else if sess.realm == "global" {
 		if activated, err := p.cfg.Upstream.GlobalCompleteRegistration(a); err != nil {
 			checkinMsg = "注册激活失败: " + err.Error()
 			log.Printf("panel: global 注册激活 uid=%s: %v", acct.UID, err)
@@ -429,12 +437,14 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	balanceErr := ""
-	if rm, tt, err := p.cfg.Upstream.UserResource(a); err == nil {
-		remain, total = rm, tt
-		p.cfg.Pool.ReenableIfCredits(acct.UID, rm, tt)
-	} else {
-		balanceErr = err.Error()
-		log.Printf("panel: 登录后余额校验失败 uid=%s: %v", acct.UID, err)
+	if allowMaintenance {
+		if rm, tt, err := p.cfg.Upstream.UserResource(a); err == nil {
+			remain, total = rm, tt
+			p.cfg.Pool.ReenableIfCredits(acct.UID, rm, tt)
+		} else {
+			balanceErr = err.Error()
+			log.Printf("panel: 登录后余额校验失败 uid=%s: %v", acct.UID, err)
+		}
 	}
 
 	p.loginMu.Lock()

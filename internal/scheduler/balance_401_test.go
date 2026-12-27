@@ -216,7 +216,7 @@ func captureLogs(t *testing.T) *lockedBuffer {
 
 func TestBalanceProbe401SessionDeadButUsableBackoffAndLogOnce(t *testing.T) {
 	logs := captureLogs(t)
-	f := &healFake{sessionDie: true, dieMsg: "refresh token revoked"}
+	f := &healFake{sessionDie: true, dieMsg: "refresh token expired"}
 	srv := f.server(t)
 	a := &auth.Auth{
 		UID:          "u1",
@@ -226,7 +226,7 @@ func TestBalanceProbe401SessionDeadButUsableBackoffAndLogOnce(t *testing.T) {
 	}
 	s := healScheduler(t, srv.URL, a)
 
-	// 第 1 轮：SessionDeadButUsable 命中，标 RenewDead、进退避窗口、日志带 kind=revoked。
+	// 第 1 轮：SessionDeadButUsable 命中，标 RenewDead、进退避窗口、日志带 kind=expired。
 	s.RunBalanceRefreshNow()
 	st, _ := s.cfg.Pool.Status("u1")
 	if !st.RenewDead || st.Disabled || st.SessionDeadFails != 0 {
@@ -235,8 +235,8 @@ func TestBalanceProbe401SessionDeadButUsableBackoffAndLogOnce(t *testing.T) {
 	if f.refresh != 1 {
 		t.Fatalf("首次 refresh=%d want 1", f.refresh)
 	}
-	if !strings.Contains(logs.String(), "kind=revoked") {
-		t.Fatalf("RT 失效日志缺少 kind=revoked: %s", logs.String())
+	if !strings.Contains(logs.String(), "kind=expired") {
+		t.Fatalf("RT 失效日志缺少 kind=expired: %s", logs.String())
 	}
 
 	// 第 2~4 轮（退避窗口内）：不重复调 RefreshToken，跳过日志仅打印 1 条。

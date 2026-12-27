@@ -75,14 +75,16 @@ func (e *Error) readChatPolicy(h http.Header, raw []byte) {
 		data, _ := node["data"].(map[string]any)
 		for _, env := range []map[string]any{node, data} {
 			policy, _ := env["retry_policy"].(map[string]any)
-			switch v := policy["retry"].(type) {
-			case bool:
-				if !v {
-					e.NoRetry = true
-				}
-			case string:
-				if strings.EqualFold(strings.TrimSpace(v), "false") {
-					e.NoRetry = true
+			for _, flag := range []any{env["retry"], policy["retry"]} {
+				switch v := flag.(type) {
+				case bool:
+					if !v {
+						e.NoRetry = true
+					}
+				case string:
+					if strings.EqualFold(strings.TrimSpace(v), "false") {
+						e.NoRetry = true
+					}
 				}
 			}
 			readWait(policy["retry_after"])

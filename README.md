@@ -18,7 +18,15 @@
 
 ---
 
-> 主线候选 **1.14.0-rc.5**（CN 和 US / Global，2026-12-27），基于 1.13.8-panel。候选尚未部署。现有调用方继续使用原推理密钥。
+## 账号保护更新（CN 和 Global）
+
+- 出口防火墙暂停期间，网关会在发送前检查新聊天、搜索、面板登录、续期和维护请求。已经发出的请求可能仍会结束。内容或渠道被拒绝后不再改写重发。收到明确的 `retry: false`、`retry_policy.retry: false` 或 `X-Should-Retry: false` 时停止本次操作。
+- `upstream_restricted` 表示已确认的 11140 账号限制。重新登录、导入、移除后重新添加和面板解冻都不会清除限制。请通过官方渠道核实处理。本版本没有自动解除平台限制的机制。
+- 续期接口明确撤销凭据后立即停止该凭据的聊天和后台任务。面板显示 `renew_dead_kind=revoked`，需要重新授权。只更新访问令牌无法恢复。人工禁用和暂停在更新凭据后仍然生效。普通 401 不会直接标记为撤销。
+- `state.json` 及启用的状态镜像保存上游明确的账号、模型和区域内模型等待期限。重启后沿用未过期的截止时间。`soft_rate_max` 仅限制网关自行估算的退避。历史状态中保留了模型原始重置时间的可恢复该期限，旧版已丢弃的账号原始期限无法补回。
+- 状态中的 `account_stops` 使用摘要标识受限账号和已撤销的续期凭据，移除账号后仍保留，用于阻止重新导入后误用。`route_holds` 仅记录区域、模型、状态码和截止时间。按敏感运维数据保管状态文件与备份。旧版程序不识别新增保护字段，回退前请保留新版状态文件。
+
+> 以下为此前的管理权限和请求处理说明，现有调用方继续使用原推理密钥。
 >
 > **管理权限迁移**。启动时优先读取环境变量 `WB2A_ADMIN_KEY`。未设置时在 `state_file` 同一目录读取 `panel-admin.key`，首次缺失会创建一个随机密钥文件。Linux 文件权限为 0600，数据目录须可写且持久化。显式管理密钥须为 24–4096 个无空白的可打印 ASCII 字符，不能和推理密钥相同。空值、权限异常、文件损坏时启动会报错。轮换管理密钥需要重启服务。密钥仅在受控环境中取用，不随配置接口或启动日志返回。
 >
@@ -105,7 +113,7 @@ WorkBuddy2API 是一个自托管的 **OpenAI 兼容反向代理网关**，将腾
 | ⚡ **流式 + 非流式** | 出站强制 `stream:true`；SSE 帧按规范白名单重建；非流式由本地聚合为单响应 |
 | 🧠 **推理模型兼容** | DeepSeek 思维链注入（`thinking.type=enabled` + 默认档）、`reasoning_content` 多轮回填、effort 档位自动降级 |
 | 🔍 **联网搜索** | `POST /v1/search/messages` 把上游 `/agenttool/v1/search` 包成 Anthropic Messages 兼容形态（DSH 等客户端的搜索 provider 零改动接入）；复用账号池选号 / 在途租约 / token 刷新 / 错误冷却，出站请求头对齐官方客户端 |
-| 💬 **系统提示词体系** | 网关自有提示词替换客户端 system（默认 `custom`），从源头消灭 system 来源的内容误报；`passthrough` 遇拦截自动降级重试 |
+| 💬 **系统提示词体系** | 支持原样透传、追加或自定义提示词。内容或渠道拒绝后立即停止请求 |
 | 🗑️ **指纹脱敏** | 出站请求体黑名单指纹字段清洗（可关闭），与提示词体系两层叠加 |
 | 📊 **可观测** | 每请求一行表格日志（TTFB / token 速率 / uid）；`/healthz` 带 `service` 身份标识可接负载均衡 / 宿主探活 |
 | 💾 **状态持久化** | 池状态本地原子落盘 + Upstash Redis 异步镜像（可选），重启择新恢复 |
@@ -414,7 +422,7 @@ curl -s http://localhost:7863/v1/search/messages \
 | `logging.request_retention_days` | `7` | 请求归档保留天数；超期文件在启动和周期清理时删除 |
 | `logging.request_archive_max_mb` | `100` | 请求归档总容量上限（MiB）；超限优先删除最旧文件 |
 | `cooldown.soft_rate` | `600s` | 软限流（429 / 限流文案）冷却基数；同一账号连续触发按 2 倍指数退避 |
-| `cooldown.soft_rate_max` | `2h` | 软冷却指数退避封顶 |
+| `cooldown.soft_rate_max` | `2h` | 本地指数退避上限。上游明确的等待时间优先 |
 | `schedule.minimal_background` | `true` | 精简后台排程，读取旧配置时同样生效 |
 | `schedule.checkin_hours` | `[9]` | 精简排程取数组的第一项，空数组或 null 回落到默认值 |
 | `schedule.balance_refresh_enabled` | `true` | 后台查询余额 |
@@ -437,7 +445,7 @@ curl -s http://localhost:7863/v1/search/messages \
 | `upstream.user_agent` | 空 | 出站 User-Agent 覆盖（空 = 现状 `CLI/2.63.2 CodeBuddy/2.63.2`）。官网「使用端」列按出站 UA 服务端归因；官方 WorkBuddy 桌面 UA 为 `WorkBuddy/<version>`，需要时可配 |
 | `features.sanitize_blacklist_fingerprints` | `true` | 出站请求体黑名单指纹脱敏 |
 | `models.hidden` | `[]` | 模型黑名单：不对外暴露的模型。裸名=两域都藏；`"cn:xxx"`/`"global:xxx"`=只藏该域。`GET /v1/models` 列表过滤 + `POST /v1/chat/completions` 点名拒绝（400 `model_unavailable`）。面板保存后热生效 |
-| `prompt.mode` | `custom` | 系统提示词模式：`custom` = 网关用自有提示词替换客户端 system；`append` = 开头连续 system/developer 块后插网关提示词（既有消息逐字不动）；`passthrough` = 透传客户端原始 system（降级重试仍切中性提示词） |
+| `prompt.mode` | `passthrough` | 透传客户端系统提示词。`custom` 替换系统提示词，`append` 追加网关提示词 |
 | `prompt.file` | 空 | 提示词文件路径；空 = 内置默认（约 2KB）；路径非空但不可读 → 启动报错 |
 | `upstash.url` / `upstash.token` | 空 | 空 = 纯内存模式（Noop 降级，功能照常） |
 | `pool.max_in_flight` | `3` | 单账号最大在途请求数（`0` = 不限） |
@@ -481,26 +489,17 @@ curl -s http://localhost:7863/v1/search/messages \
 
 ### 系统提示词体系
 
-客户端（Claude Code / Codex 等 CLI）会在 system prompt 注入固定模板句，上游内容审核按**逐字精确匹配**误杀合法流量（HTTP 400 + 审核文案）。网关提供两层防护，互不替代：
-
-1. **提示词体系**（解决 **system / developer 来源**的误报）：由 `prompt.mode` 控制
-2. **指纹脱敏**（兜底 **用户 / assistant 消息**里的指纹串）：由 `features.sanitize_blacklist_fingerprints` 控制
-
-| 模式 | 语义 |
+| 模式 | 行为 |
 |---|---|
-| `custom`（默认） | 出站前用网关自有提示词**替换**客户端 system / developer 消息（删除全部 system / developer，头部插入单条 system）；user / assistant / tool 消息逐字不动 |
-| `append` | 开头连续 system / developer 块之后**插入**一条网关自有 system，既有消息（含客户端项目规范/工具约定）逐字不动——两者并用；降级期退化为 replace（带指纹原文重试只会确定性再撞 400） |
-| `passthrough` | 透传客户端原始 system，不做改写 |
+| `passthrough`（默认） | 保留客户端的系统提示词 |
+| `append` | 在开头连续的 system 和 developer 消息后插入网关提示词 |
+| `custom` | 使用网关提示词替换客户端的 system 和 developer 消息 |
 
 内置默认提示词约 2KB（`internal/prompt/defaultprompt.md`，嵌入二进制）。`prompt.file` 指向自定义提示词文件（自定义人格 / 人设）即整体替换内置默认；**留空 = 内置默认**，路径非空但不可读 → **启动报错**（fail fast，不会静默回落到内置默认）。
 
-### 内容拦截误报与降级重试
+### 上游内容和渠道拒绝
 
-`passthrough` 模式请求被上游内容策略拦截（HTTP 400 + `blocked by security policy` / `unapproved channel` / `illegal api invocation` 文案）时，判定为 system 指纹误报：**同请求内**换 Degraded 中性提示词重试一次；第二次仍被拦（用户内容本身触发审核）→ 走既有错误路径返回客户端，并如实报给调用方。
-
-- 触发降级后持续到**次日 00:00 CST**（Asia/Shanghai）重置；降级期内 `passthrough` 请求直达中性提示词，不再先撞 400
-- 降级状态是**进程内存态**，重启清零
-- 内容问题非账号问题：`ErrContentBlocked` 不罚账号（无冷却 / 熔断 / 计错），由网关降级重试消化
+三种提示词模式都只在首次发送前应用配置。遇到内容或渠道策略拒绝时立即返回错误，取消自动重发和跨账号重试。内容拒绝本身不计为账号故障。客户端应遵守 `X-Should-Retry: false`。
 
 ### 原生工具调用标记还原
 
@@ -544,11 +543,12 @@ WARN: [server] stream ...: saw M native tool call block(s) but repaired none (to
 |---|---|---|---|
 | 余额不足 | HTTP 402 / body 含余额关键词 | 硬冷却到**次日 04:00**（本地时区） | 签到（默认 09 点）余额恢复自动解冻 |
 | 频控 | HTTP 429 / 限流文案（不限状态码） | 软冷却 `soft_rate`（600s 起，连续触发指数退避，封顶 `soft_rate_max`）。**`code 6004`（模型级）带「将在 … 重置」时**冷却到上游重置墙钟并豁免切模型（见[常见问题](#429-code6004模型级限流的冷却语义)） | 到期自动恢复 / 成功清零退避 |
-| Session 失效 | body 含 `Offline user session not found` / `12153` | **连续 3 次**才永久禁用（一次 12153 多为临时抖动：网络 / 闪断 / refresh 竞态）；刷新成功 / 任意成功 / 手工复活清计数 | 人工重新登录（`login.sh`）或 `ReviveDisabled` 复活 |
+| 会话与续期异常 | `12153` 或明确的撤销说明 | 区分会话失效与凭据撤销。确认撤销后停止该凭据，其他会话异常按具体调用场景处理 | 通过面板重新授权 |
+| 平台限制 | `11140` 且明确提示账号受限 | 停止该账号的派发和维护 | 联系官方核实，普通解冻不生效 |
 | 上游 404 | HTTP 404 | 软冷却固定 60s（不随 `soft_rate`、不单独退避） | 到期自动恢复 |
 | 服务端错误 | HTTP ≥500 | 喂连续失败计数，达阈值熔断 | 熔断到期 / 成功清零 |
 | 请求体解析失败 | HTTP 400 + `Unmarshal chat params failed` / code `11101` | **不罚账号，但仍轮转**（客户端畸形 JSON，换号照样 400） | 即时 |
-| 内容拦截 | HTTP 400 + 审核文案 | **不罚账号**，`passthrough` 模式走降级重试 | 即时 |
+| 内容或渠道拦截 | 内容政策或通道拒绝 | 不计为账号故障，不再自动重发 | 由调用方检查 |
 | 客户端错误 | 其余 4xx / 业务 `code≠0` | 不处罚，换号重试 | 即时 |
 
 请求体解析失败（`11101`）与内容拦截一样**不罚账号**：问题在请求内容而非账号健康。网关不做请求体截断与预拦截，`11101` 均为客户端发来的畸形 JSON。
@@ -947,7 +947,7 @@ python3 scripts/probe_max_tokens.py   --base http://127.0.0.1:7863/v1 --key sk-x
 ### 账号管理
 
 - 多账号复制 `auths/workbuddy-<uid>.json` 即可，池启动时自动对齐目录
-- Session 失效账号被禁用（`disabled_reason` 透出在 `/status`）后，可用 `./login.sh` 重新登录覆盖凭证；已持久化 `disabled=true` 的账号可在源码侧调用 `Pool.ReviveDisabled(uid)` 复活（`state.json` 中清除 `disabled` 标志）
+- 账号停用时先查看 `disabled_reason`。平台限制、凭据撤销和人工停用的处理方式见文首「账号保护更新」。
 - 备份 = `auths/`（凭证）+ `data/state.json`（池状态：积分 / 冷却 / 计数）；配置 Upstash 后状态另镜像至 Redis（7 天 TTL）
 
 ## 安全与合规
@@ -983,11 +983,7 @@ python3 scripts/probe_max_tokens.py   --base http://127.0.0.1:7863/v1 --key sk-x
 
 ### 429 code=6004（模型级限流）的冷却语义？
 
-上游 `429` + `code 6004` 是**该模型的使用量超限**（msg 通常带「将在 YYYY-MM-DD HH:MM:SS UTC+8 重置」），**不是账号整体被限流**。网关的处理：
-
-- **冷却到上游重置时间**：msg 带「将在 … 重置」时，账号冷却 `until` 精确等于该墙钟（按 UTC+8 解释），并封顶 `soft_rate_max`（默认 2h）
-- **切模型立即可用**：冷却由 6004 触发时会记录触发模型；同一账号改用**其他模型**请求时视为可用。同模型或未记录模型的冷却回到现状
-- **退回指数退避**：6004 无「将在 … 重置」文案，或非 6004 的普通软限流 → 仍是 `soft_rate`（600s 起，连续触发指数退避，封顶 `soft_rate_max`）
+带明确重置时间的 `6004` 只暂停受影响的模型。网关按上游的截止时间等待，其他模型仍须满足各自及账号整体的限制。没有重置时间时，优先采用 `Retry-After`。两者均缺失时才使用本地退避，默认从 600 秒起，最长 2 小时。
 
 ### 多图会话请求体超限怎么办？
 
@@ -1017,12 +1013,13 @@ sudo chown -R 10001:10001 ./auths ./data ./config.json
 
 ### 账号被 Disable 后如何恢复？
 
-- **用 `./login.sh` 重新登录**覆盖凭证，重启后自动回池；
-- 或源码侧调用 `Pool.ReviveDisabled(uid)` 清除 `disabled` 状态（`state.json` 同步刷新）。
+- 人工禁用后可在面板解冻。解冻保留上游明确的等待期限。
+- 已撤销的凭据需要通过面板重新授权。新凭据不会自动解除人工停用和平台限制。
+- 确认平台限制后请联系官方核实。平台限制或凭据撤销仍然生效时，普通解冻接口返回 HTTP 409。
 
-### 系统提示词被内容策略误杀怎么办？
+### 收到内容策略拒绝怎么办？
 
-默认 `prompt.mode=custom` 已用网关自有提示词替换客户端 system，从源头消除大部分误报；用户 / assistant 消息中的指纹串由 `features.sanitize_blacklist_fingerprints` 清洗，两层叠加。`passthrough` 模式下首遇拦截会自动换 Degraded 中性提示词同请求重试一次。
+查看错误和请求编号，按服务方要求检查请求。网关不会因该拒绝自动改写消息或重新提交。
 
 ### 如何让官网「使用端」列显示为 WorkBuddy？
 
@@ -1039,15 +1036,15 @@ sudo chown -R 10001:10001 ./auths ./data ./config.json
 | 默认 `reasoning_effort` 档位 = `high` | `internal/upstream/thinking.go:32` |
 | `reasoning_content` 多轮回填（assistant 消息） | `internal/upstream/thinking.go:54` |
 | Degraded 中性提示词常量 | `internal/prompt/prompt.go:25` |
-| 降级触发与次日 00:00 CST 重置 | `internal/server/degrade.go:30`（Trigger）、`:46`（nextMidnightCST） |
+| 内容拒绝和禁止重试 | `internal/server/handler.go`、`internal/upstream/chat_retry.go` |
 | 6004 模型级限流 code 与重置时间解析 | `internal/upstream/client.go:127`、`internal/upstream/client.go:147` |
 | `11101` / Unmarshal 失败不罚号 | `internal/upstream/client.go:114-115`；处理分支 `internal/server/handler.go:489` |
 | 出站 UA 覆盖（空 = 现状 `CLI/2.63.2 CodeBuddy/2.63.2`） | `cmd/server/config.go:73`；接线 `cmd/server/main.go:96` |
 | session-dead 连续阈值 3 才禁用 | `internal/pool/pool.go:249-253`（`sessionDeadThreshold`） |
-| `ReviveDisabled` 人工复活 | `internal/pool/pool.go:951` |
+| 账号保护及人工解冻 | `internal/pool/protection.go`、`internal/pool/state.go` |
 | disabled 账号透出 `disabled_reason` | `internal/pool/pool.go:1162-1165` |
 | 硬冷却至次日 04:00 | `internal/pool/pool.go:882`（`CooldownUntilTomorrow4AM`） |
-| 软冷却退避封顶 2h | `internal/pool/pool.go:247`（`defaultSoftRateMax`） |
+| 本地退避封顶和上游明确等待时间 | `internal/pool/cooldown.go`、`internal/server/dispatch_guard.go` |
 | Top-5 候选短名单 | `internal/pool/pool.go:584` |
 | `activity_hours` 默认 `[10]` | `cmd/server/config.go:135` |
 | 活跃自检回读 streak | `internal/scheduler/scheduler.go:227`（`checkActivityStreak`） |
