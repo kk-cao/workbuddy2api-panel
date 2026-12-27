@@ -1,6 +1,7 @@
 'use strict';
 /* ── 状态 ─────────────────────────────────────────────────────────── */
 const LS_THEME = 'wb2api.theme';
+let lanAccess = false;
 let adminKey = '';
 // A key saved by the legacy panel is an inference credential, never a management login.
 /* 账号备注与「积分到期提醒」折叠的本机键（同上：模块级声明放顶部，避开 TDZ）。 */
@@ -53,6 +54,7 @@ applyTheme();
 /* ── 请求 ─────────────────────────────────────────────────────────── */
 async function api(path, opts = {}) {
   const h = Object.assign({}, opts.headers || {});
+  h['X-Panel-Request'] = '1';
   const k = adminKey;
   if (k) h['Authorization'] = 'Bearer ' + k;
   if (opts.body) h['Content-Type'] = 'application/json';
@@ -421,7 +423,7 @@ function go(v) {
   document.querySelectorAll('.view').forEach(s => s.hidden = s.id !== 'view-' + v);
   document.querySelectorAll('.nav a').forEach(a => a.classList.toggle('on', a.dataset.view === v));
   $('ttl').textContent = TITLES[v];
-  if (!adminKey) return;
+  if (!adminKey && !lanAccess) return;
   if (v === 'models') loadModels();
   if (v === 'config') loadConfig();
   if (v === 'logs') loadLogs();
@@ -1774,6 +1776,7 @@ $('importFile').onchange = async () => {
   const fd = new FormData();
   fd.append('file', file);
   const h = {};
+  h['X-Panel-Request'] = '1';
   const k = adminKey;
   if (k) h['Authorization'] = 'Bearer ' + k;
   try {
@@ -1992,7 +1995,20 @@ function start() {
   if (refTimer) clearInterval(refTimer);
   refTimer = setInterval(refreshVisible, 5000);
 }
-openKey();
+function enterPanel() {
+  api('overview').then(() => {
+  lanAccess = true;
+  $('btnLockAdmin').hidden = true;
+  start();
+  go(view);
+  }, () => {
+    if (!$('keyVeil').classList.contains('on')) {
+      toast('后台连接失败，5 秒后重试');
+      setTimeout(enterPanel, 5000);
+    }
+  });
+}
+enterPanel();
 
 /* ── 积分任务 ─────────────────────────────────────────────────────── */
 let taskUID = null;

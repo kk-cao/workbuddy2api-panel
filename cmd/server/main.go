@@ -333,6 +333,7 @@ func main() {
 		Scheduler:   sch,
 		AuthDir:     cfg.AuthDir,
 		AdminKey:    adminKey,
+		LANRule:     os.Getenv("WB2A_PANEL_LAN"),
 		RedisMode:   redisMode,
 		StickyCount: sessCount,
 		Version:     appVersion,

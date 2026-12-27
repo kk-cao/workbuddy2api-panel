@@ -38,9 +38,10 @@ type Config struct {
 	Upstream         *upstream.Client
 	Scheduler        *scheduler.Scheduler // 手动触发签到/保活；nil 时对应接口返回 501
 	AuthDir          string               // OAuth 登录完成后凭证落盘目录
-	AdminKey         string               // 只用于管理，空值拒绝所有管理 API 请求
-	RedisMode        string               // "upstash" / "noop"，仅观测透出
-	Version          string               // 面板版本号（展示用）
+	LANRule          string
+	AdminKey         string // 只用于管理，空值拒绝所有管理 API 请求
+	RedisMode        string // "upstash" / "noop"，仅观测透出
+	Version          string // 面板版本号（展示用）
 
 	// ConfigPath config.json 路径与加载器（配置页读写用）。
 	// LoadConfig 返回解析后的配置对象（前端展示/校验用，具体类型由 main 注入的闭包决定）；
@@ -216,7 +217,7 @@ func (p *Panel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (p *Panel) withAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if p.cfg.AdminKey == "" || !httpauth.VerifyBearer(r, p.cfg.AdminKey) {
+		if p.cfg.AdminKey == "" || (!httpauth.VerifyBearer(r, p.cfg.AdminKey) && !allowLAN(r, p.cfg.LANRule)) {
 			writeErr(w, http.StatusUnauthorized, "invalid_admin_key")
 			return
 		}
