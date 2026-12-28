@@ -73,6 +73,11 @@ func (p *Pool) AddLogin(a *auth.Auth) {
 	changed := prev != nil && a.RefreshTokenValue() != "" && prev.a.RefreshTokenValue() != a.RefreshTokenValue()
 	p.upsertLocked(a)
 	e := p.byUID[a.UID]
+	// 只清上次登录的本地连败状态。真实限流、手工停用和撤销记录仍由原逻辑处理。
+	if changed && !e.protected() && (e.consecutiveFails != 0 || !e.degradeUntil.IsZero()) {
+		e.consecutiveFails, e.degradeUntil = 0, time.Time{}
+		p.dirty.Store(true)
+	}
 	if changed && e.disabled && !e.protected() && (e.reason == sessionDeadReason || e.reason == "refresh session dead") {
 		e.disabled, e.reason = false, ""
 		p.dirty.Store(true)

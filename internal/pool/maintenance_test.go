@@ -53,8 +53,16 @@ func TestMaintenanceOldCredentialsAndSnapshotAge(t *testing.T) {
 	p.SetCreditsSnapshot(a.UID, CreditsSnapshot{Remain: 900, Total: 2000})
 	newLogin := &auth.Auth{UID: a.UID, AccessToken: "two"}
 	p.Add(newLogin)
-	if p.CanMaintain(a) || p.StopMaintenance(a, time.Hour, true) || !p.CanMaintain(newLogin) || !p.NeedsBalancePoll(newLogin, time.Minute) {
+	// A temporary wait and an account-level restriction have different scopes.
+	if p.CanMaintain(a) || p.StopMaintenance(a, time.Hour, false) || !p.CanMaintain(newLogin) || !p.NeedsBalancePoll(newLogin, time.Minute) {
 		t.Fatal("stale maintenance affected new login")
+	}
+	otherRegion := &auth.Auth{UID: a.UID, Domain: "www.workbuddy.ai", AccessToken: "another-region"}
+	if p.StopMaintenance(otherRegion, 0, true) || !p.CanMaintain(newLogin) {
+		t.Fatal("restriction crossed regions")
+	}
+	if !p.StopMaintenance(a, 0, true) || p.CanMaintain(newLogin) || p.DispatchStillAllowed(newLogin) {
+		t.Fatal("replacement login lost confirmed account restriction")
 	}
 	p.Remove(a.UID)
 	if p.CanMaintain(newLogin) {

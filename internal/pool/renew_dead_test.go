@@ -192,8 +192,10 @@ func TestStatusConcurrentWithAuthUpdates(t *testing.T) {
 			a.Lock()
 			if i%2 == 0 {
 				a.Domain = "www.workbuddy.cn"
+				a.Nickname = "one"
 			} else {
 				a.Domain = "www.codebuddy.cn"
+				a.Nickname = "two"
 			}
 			a.ExpiresAt = time.Now().Add(time.Duration(i+1) * time.Minute).Unix()
 			a.Unlock()

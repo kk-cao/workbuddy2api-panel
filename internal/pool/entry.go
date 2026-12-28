@@ -272,6 +272,8 @@ type entry struct {
 	sessionDeadFails int
 	// credGen 凭证代次：新建或 RefreshToken/AccessToken 变更时自增，防旧凭证刷新结果跨代次污染新凭证。
 	credGen uint64
+	// 在同一代凭据上合并短时并发的网关 401。仅运行态，独立于明确的会话撤销。
+	gateway401Until time.Time
 	// renewDead 不可续期标记。已撤销凭据通过独立的 account_stops 恢复。
 	renewDead     bool
 	renewDeadKind string
@@ -318,7 +320,7 @@ func (e *entry) modelCostOf(model string, now time.Time) (modelCostEntry, bool) 
 // 连败降权与冷却/熔断同入本判定（取更长者不叠加：三个截止是并列的或门，
 // 只要任一未到期即不可选，天然「并存取更远者」——不需要显式比较长短）。
 func (e *entry) healthy(now time.Time) bool {
-	if e.disabled || e.paused {
+	if e.disabled || e.paused || e.regionDisabled() {
 		return false
 	}
 	if now.Before(e.upstreamUntil) || now.Before(e.until) {
@@ -339,7 +341,7 @@ func (e *entry) healthy(now time.Time) bool {
 // healthyForModel 与 ServableNow 共用本谓词，保证 chat 选号与探活口径一致。
 // 调用方负责 now 与冷却有效性的判断（本方法只看形态，不看冷却是否已过期）。
 func (e *entry) modelExempt() bool {
-	if e.disabled || e.paused || !e.until.IsZero() || !e.degradeUntil.IsZero() || !e.breakerUntil.IsZero() {
+	if e.disabled || e.paused || e.regionDisabled() || !e.until.IsZero() || !e.degradeUntil.IsZero() || !e.breakerUntil.IsZero() {
 		return false
 	}
 	for _, mc := range e.modelCooldowns {

@@ -1,16 +1,14 @@
 package upstream
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 	"regexp"
 	"strings"
 )
 
-var (
-	reRefreshCodeEq12153     = regexp.MustCompile(`(?i)\bcode\s*=\s*12153\b`)
-	reRefreshStandalone12153 = regexp.MustCompile(`(?:^|[^0-9])12153(?:[^0-9]|$)`)
-)
+var reRefresh12153 = regexp.MustCompile(`(?i)^\s*(?:code\s*=\s*12153(?:\s|$)|12153:\s*refresh token\b)`)
 
 // RefreshDeadKind 将 RefreshToken 失败错误归类为稳定的死法标签，供日志与诊断统计使用。
 //
@@ -27,17 +25,20 @@ func RefreshDeadKind(err error) string {
 	}
 	var ue *Error
 	hasUE := errors.As(err, &ue)
-	msg := err.Error()
+	raw, msg := "", ""
 	if hasUE {
-		msg = ue.Msg
+		raw, msg = ue.Msg, refreshErrorText(ue)
+	} else {
+		raw = err.Error()
+		msg = raw
 	}
 	lower := strings.ToLower(msg)
 
 	// HTML 边缘拦截页优先判定：避免 CDN/WAF 页面中的无关文本误撞业务关键词。
-	if isRefreshHTMLPage(lower) {
+	if isRefreshHTMLPage(lower) || isRefreshHTMLPage(strings.ToLower(raw)) {
 		return "gateway401"
 	}
-	if IsRevokedRefresh(err) || !hasUE && (strings.Contains(lower, "revoked") || strings.Contains(msg, "已吊销") || strings.Contains(msg, "已撤销")) {
+	if IsRevokedRefresh(err) {
 		return "revoked"
 	}
 	if strings.Contains(lower, "expired") || strings.Contains(msg, "已过期") ||
@@ -47,7 +48,7 @@ func RefreshDeadKind(err error) string {
 	if strings.Contains(lower, "invalid_grant") || strings.Contains(lower, "invalid grant") {
 		return "invalid_grant"
 	}
-	if hasRefresh12153(msg, lower) {
+	if hasUE && (ue.Code == 12153 || ue.Kind == ErrSessionDead) || hasRefresh12153(raw, strings.ToLower(raw)) {
 		return "12153"
 	}
 	if hasUE && (ue.Status == http.StatusUnauthorized || ue.Status == http.StatusForbidden || ue.Kind == ErrWafBlock) {
@@ -64,33 +65,71 @@ func isRefreshHTMLPage(lower string) bool {
 }
 
 func hasRefresh12153(msg, lower string) bool {
-	if hasBusinessCode(msg, "12153") ||
-		strings.Contains(lower, "offline user session not found") ||
-		reRefreshCodeEq12153.MatchString(msg) {
-		return true
+	if isRefreshHTMLPage(lower) {
+		return false
 	}
-	// JSON 响应里只认结构化 code 字段，避免 requestId 等字段数字串误撞 12153。
-	return !strings.Contains(msg, "{") && reRefreshStandalone12153.MatchString(msg)
+	const offline = "offline user session not found"
+	if strings.HasPrefix(strings.TrimSpace(msg), "{") {
+		if !strings.Contains(lower, "12153") && !strings.Contains(lower, offline) {
+			return false
+		}
+		// Never scan request IDs, arbitrary nested data or a truncated response
+		// for a code that would permanently disable the current login.
+		env, _, err := decodeMaintenanceEnvelope([]byte(msg))
+		return err == nil && (env.Code == 12153 || strings.Contains(strings.ToLower(env.Msg), offline))
+	}
+	return strings.Contains(lower, offline) || reRefresh12153.MatchString(msg)
 }
 
-// IsRevokedRefresh is deliberately stricter than the diagnostic label.
+// Extract only error fields from complete JSON. Scanning raw JSON would
+// interpret field names (e.g. "revoked":false), metadata and partial strings
+// as evidence that a credential was revoked.
+func refreshEnvelopeText(raw []byte) string {
+	var wire struct {
+		Msg         string
+		Message     string
+		Error       json.RawMessage
+		Description string `json:"error_description"`
+	}
+	if json.Unmarshal(raw, &wire) != nil {
+		return ""
+	}
+	var name string
+	if len(wire.Error) > 0 && json.Unmarshal(wire.Error, &name) != nil {
+		var detail struct{ Msg, Message string }
+		if json.Unmarshal(wire.Error, &detail) == nil {
+			name = detail.Msg + " " + detail.Message
+		}
+	}
+	return strings.TrimSpace(strings.Join([]string{wire.Msg, wire.Message, name, wire.Description}, " "))
+}
+
+func refreshErrorText(ue *Error) string {
+	if ue.businessMsg != "" {
+		return ue.businessMsg
+	}
+	msg := strings.TrimSpace(ue.Msg)
+	if strings.HasPrefix(msg, "{") || strings.HasPrefix(msg, "[") {
+		return refreshEnvelopeText([]byte(msg))
+	}
+	return msg
+}
+
+// IsRevokedRefresh is shared by enforcement and the diagnostic label.
 // Only a complete token exchange error can quarantine a credential.
 func IsRevokedRefresh(err error) bool {
 	var ue *Error
 	if !errors.As(err, &ue) || ue.LocalStop || ue.restricted || ue.Kind == ErrWafBlock {
 		return false
 	}
-	if ue.Status >= 500 || ue.Status == 429 {
+	if ue.Status >= 500 || ue.Status == 429 || (ue.Status >= 300 && ue.Status < 400) {
 		return false
 	}
-	msg := ue.businessMsg
-	if msg == "" {
-		msg = ue.Msg
-	}
+	msg := refreshErrorText(ue)
 	s := strings.ToLower(msg)
-	if isRefreshHTMLPage(s) || strings.Contains(s, "not revoked") || strings.Contains(s, "not been revoked") || strings.Contains(s, "未吊销") || strings.Contains(s, "未撤销") {
+	if isRefreshHTMLPage(strings.ToLower(ue.Msg)) || isRefreshHTMLPage(s) || strings.Contains(s, "not revoked") || strings.Contains(s, "not been revoked") || strings.Contains(s, "未吊销") || strings.Contains(s, "未撤销") {
 		return false
 	}
-	return (ue.Kind == ErrSessionDead || ue.Code == 12153 || strings.Contains(s, "refresh token") || strings.Contains(s, "refresh_token") || strings.Contains(s, "invalid_grant") || strings.Contains(s, "刷新令牌")) &&
+	return (ue.Kind == ErrSessionDead || ue.Code == 12153 || hasRefresh12153(ue.Msg, strings.ToLower(ue.Msg)) || strings.Contains(s, "refresh token") || strings.Contains(s, "refresh_token") || strings.Contains(s, "invalid_grant") || strings.Contains(s, "刷新令牌")) &&
 		(strings.Contains(s, "revoked") || strings.Contains(s, "已吊销") || strings.Contains(s, "已撤销"))
 }

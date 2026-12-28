@@ -72,12 +72,13 @@ type Config struct {
 // Panel 管理面板 handler。挂载方式：外层 mux Handle("/panel/", panel)，
 // 本 mux 的 pattern 均带 /panel 前缀（外层不做前缀剥离）。
 type Panel struct {
-	cfg      Config
-	mux      *http.ServeMux
-	configMu sync.Mutex
-	origins  *http.CrossOriginProtection
-	started  time.Time
-	logs     *Ring
+	cfg          Config
+	mux          *http.ServeMux
+	configMu     sync.Mutex
+	credentialMu sync.Mutex // 仅串行化本地凭据和池的变更，不跨上游请求。
+	origins      *http.CrossOriginProtection
+	started      time.Time
+	logs         *Ring
 
 	// logins 进行中的 OAuth 设备授权会话（state → 会话信息）。
 	// poll 成功或超时（loginTTL）后剔除；面板常驻进程，容量天然有界。
@@ -627,8 +628,7 @@ func (p *Panel) accountCheckin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, resp)
 		return
 	}
-	p.cfg.Pool.ReenableIfCredits(uid, remain, total)
-	p.cfg.Pool.SetCreditsSnapshot(uid, pool.CreditsSnapshot{
+	p.cfg.Pool.ApplyBalance(a, pool.CreditsSnapshot{
 		Remain:            remain,
 		Total:             total,
 		Expiring:          expiring,
@@ -666,23 +666,29 @@ func (p *Panel) accountBalance(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "credits": remain, "credits_total": total})
 }
 
-// accountRemove 移除账号：先出池（立即落盘 state），再删 auth 文件。
+func (p *Panel) removeCredential(uid string) (bool, error) {
+	p.credentialMu.Lock()
+	defer p.credentialMu.Unlock()
+	a := p.cfg.Pool.AuthByUID(uid)
+	if a == nil {
+		return false, nil
+	}
+	if err := a.RemoveFile(); err != nil {
+		return true, err
+	}
+	p.cfg.Pool.Remove(uid)
+	return true, nil
+}
+
 func (p *Panel) accountRemove(w http.ResponseWriter, r *http.Request) {
 	uid := r.PathValue("uid")
-	a := p.cfg.Pool.Remove(uid)
-	if a == nil {
-		writeErr(w, http.StatusNotFound, "account not found")
+	found, err := p.removeCredential(uid)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "remove auth: "+err.Error())
 		return
 	}
-	fileMsg := ""
-	if a.FilePath != "" {
-		if err := os.Remove(a.FilePath); err != nil && !os.IsNotExist(err) {
-			fileMsg = err.Error()
-		}
-	}
-	if fileMsg != "" {
-		log.Printf("panel: remove uid=%s（auth 文件删除失败: %s）", uid, fileMsg)
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "file_error": fileMsg})
+	if !found {
+		writeErr(w, http.StatusNotFound, "account not found")
 		return
 	}
 	log.Printf("panel: remove uid=%s（已出池并删除凭证文件）", uid)
@@ -882,7 +888,7 @@ func (p *Panel) syncNicknames() {
 				mu.Unlock()
 				return
 			}
-			if p.cfg.Pool.SetNickname(j.uid, nick) {
+			if p.cfg.Pool.SetNicknameFor(j.a, nick) {
 				mu.Lock()
 				updated++
 				mu.Unlock()

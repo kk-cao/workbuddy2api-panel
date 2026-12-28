@@ -83,6 +83,8 @@ func billingAndGrowthServer(stub *travelStub) *httptest.Server {
 			w.Write([]byte(`{"code":0,"msg":"ok","data":{}}`))
 		case strings.HasSuffix(r.URL.Path, "/get-user-resource"):
 			w.Write([]byte(`{"code":0,"data":{"Response":{"Data":{"Accounts":[{"CycleCapacitySize":1000,"CycleCapacityRemain":500,"CycleCapacityUsed":0}]}}}}`))
+		case r.URL.Path == "/console/account":
+			w.Write([]byte(`{"code":0,"data":{"uid":"u1","nickname":"fixture"}}`))
 		case strings.HasSuffix(r.URL.Path, "/token/refresh"):
 			w.Write([]byte(`{"code":0,"data":{"accessToken":"new","expiresIn":3600}}`))
 		default:
@@ -106,7 +108,7 @@ func newTravelScheduler(t *testing.T, srv *httptest.Server, uids ...string) (*Sc
 	for _, uid := range uids {
 		p.Add(&auth.Auth{UID: uid, AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
 	}
-	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
+	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL, WebBaseCN: srv.URL}
 	return New(Config{Pool: p, Upstream: up, CheckinHours: []int{9, 21}, KeepaliveHours: []int{22}}), p
 }
 

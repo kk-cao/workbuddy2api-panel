@@ -13,7 +13,7 @@ func (s *Scheduler) checkinGlobal(a *auth.Auth) {
 	if a.IsEnterprise() {
 		return
 	}
-	label := logfmt.Label(a.UID, a.Nickname)
+	label := logfmt.Label(a.UID, a.NicknameValue())
 	// DailyCheckin already checks activity once and fails closed on errors.
 	if err := s.cfg.Upstream.DailyCheckin(a); err != nil {
 		if upstream.IsAlreadyCheckin(err) {

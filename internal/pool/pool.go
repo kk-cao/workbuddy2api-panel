@@ -12,12 +12,13 @@ import (
 )
 
 type Pool struct {
-	stops      map[string]accountStop
-	routeHolds map[string]RouteHold
-	mu         sync.RWMutex
-	byUID      map[string]*entry
-	stateFp    string
-	dirty      atomic.Bool // 内存有变更待落盘
+	stops       map[string]accountStop
+	routeHolds  map[string]RouteHold
+	mu          sync.RWMutex
+	byUID       map[string]*entry
+	nextCredGen uint64 // 由 mu 保护，删除重加同 UID 也不复用在途请求的代次。
+	stateFp     string
+	dirty       atomic.Bool // 内存有变更待落盘
 	// store 池状态快照镜像（redisstore.Store）；nil = 无需镜像（未配置 Redis / Noop 之外也可能 nil）。
 	// SaveState/LoadState 经它接线，与本地 state.json 并存作启动恢复备份。
 	store StoreSnapshotter
@@ -454,7 +455,9 @@ func (p *Pool) upsertLocked(a *auth.Auth) {
 	if e, ok := p.byUID[a.UID]; ok {
 		if e.a != nil && e.a != a {
 			if e.a.RefreshTokenValue() != a.RefreshTokenValue() || e.a.AccessTokenValue() != a.AccessTokenValue() {
-				e.credGen++
+				p.nextCredGen++
+				e.credGen = p.nextCredGen
+				e.gateway401Until = time.Time{}
 				e.balanceObservedAt = time.Time{}
 				e.renewDead = false
 				e.renewDeadKind = ""
@@ -467,7 +470,8 @@ func (p *Pool) upsertLocked(a *auth.Auth) {
 		e.a = a // 保留 credits/cooling 状态
 		return
 	}
-	p.byUID[a.UID] = &entry{a: a, credGen: 1}
+	p.nextCredGen++
+	p.byUID[a.UID] = &entry{a: a, credGen: p.nextCredGen}
 }
 
 // Pick 返回 healthy 中积分最高的账号；无可用返回 nil。

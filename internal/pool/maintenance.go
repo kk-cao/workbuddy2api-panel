@@ -6,6 +6,17 @@ import (
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
 )
 
+func storedRegion(a *auth.Auth) string {
+	if a.RealmStored() == "global" || auth.ResolveRealm("", a.DomainValue()) == "global" {
+		return "global"
+	}
+	return "cn"
+}
+
+func (e *entry) regionDisabled() bool {
+	return !auth.GlobalEnabled() && storedRegion(e.a) == "global"
+}
+
 // ExplicitWait returns the upstream floor separately from local backoff.
 func (p *Pool) ExplicitWait(a *auth.Auth, model string) time.Duration {
 	p.mu.RLock()
@@ -25,7 +36,7 @@ func (p *Pool) DispatchStillAllowed(a *auth.Auth) bool {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	e := p.byUID[a.UID]
-	return e != nil && e.a == a && !e.disabled && !e.paused
+	return e != nil && e.a == a && !e.disabled && !e.paused && !e.regionDisabled()
 }
 
 // NeedsBalancePoll reuses a recently reconciled snapshot in place. Never
@@ -50,7 +61,7 @@ func (p *Pool) CanMaintain(a *auth.Auth) bool {
 	defer p.mu.RUnlock()
 	e := p.byUID[a.UID]
 	now := time.Now()
-	if e == nil || e.a != a || e.disabled || e.paused || now.Before(e.maintenanceUntil) || now.Before(e.upstreamUntil) ||
+	if e == nil || e.a != a || e.disabled || e.paused || e.regionDisabled() || now.Before(e.maintenanceUntil) || now.Before(e.upstreamUntil) ||
 		now.Before(e.breakerUntil) || now.Before(e.degradeUntil) ||
 		(e.coolKind != CoolHard && now.Before(e.until)) {
 		return false
@@ -113,7 +124,7 @@ func (p *Pool) RetryAfter(realm, model string) time.Duration {
 	now := time.Now()
 	var earliest time.Time
 	for _, e := range p.byUID {
-		if e.disabled || e.paused || realm != "" && e.a.Realm() != realm {
+		if e.disabled || e.paused || e.regionDisabled() || realm != "" && e.a.Realm() != realm {
 			continue
 		}
 		until := e.until
@@ -135,8 +146,8 @@ func (p *Pool) RetryAfter(realm, model string) time.Duration {
 	return max(0, earliest.Sub(now))
 }
 
-// StopMaintenance never shortens a wait or marks a replacement login as
-// restricted. Only a confirmed account restriction disables foreground use.
+// Explicit restrictions apply across replacement logins for the same
+// account and region. Other maintenance results stay bound to one login.
 func (p *Pool) StopMaintenance(a *auth.Auth, wait time.Duration, restricted bool) bool {
 	if a == nil {
 		return false
@@ -144,7 +155,10 @@ func (p *Pool) StopMaintenance(a *auth.Auth, wait time.Duration, restricted bool
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	e := p.byUID[a.UID]
-	if e == nil || e.a != a || restricted && e.restricted {
+	if e == nil || restricted && e.restricted {
+		return false
+	}
+	if e.a != a && (!restricted || storedRegion(e.a) != storedRegion(a)) {
 		return false
 	}
 	if restricted {

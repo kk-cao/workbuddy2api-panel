@@ -211,6 +211,13 @@ func rpcFailure(resp *http.Response, raw []byte, readErr error, env apiEnvelope)
 	status := resp.StatusCode
 	body := string(raw)
 	ue := &Error{Status: status, Code: env.Code, businessMsg: env.Msg, Msg: truncate(body, 200)}
+	// OAuth errors can carry only error/error_description. Preserve the
+	// complete diagnostic before shortening the body or formatting HTTP 200.
+	if strings.HasPrefix(strings.TrimSpace(body), "{") && (env.Msg == "" || bytes.Contains(raw, []byte(`"error_description"`))) {
+		if text := refreshEnvelopeText(raw); text != "" {
+			ue.businessMsg = text
+		}
+	}
 	ue.readChatPolicy(resp.Header, raw)
 	if readErr != nil {
 		if status < 400 && !MaintenanceStopped(ue) {

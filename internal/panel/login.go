@@ -11,6 +11,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/loginsite"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/upstream"
 )
 
@@ -67,7 +69,8 @@ func (e *loginEnvelopeError) Error() string {
 
 // loginHTTP 设备授权专用 client：禁 HTTP/2（避免半死 h2 流卡死到总超时）+ 分档连接/握手/响应头超时。
 var loginHTTP = &http.Client{
-	Timeout: 30 * time.Second,
+	Timeout:       30 * time.Second,
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	Transport: &http.Transport{
 		Proxy: http.ProxyFromEnvironment,
 		DialContext: (&net.Dialer{
@@ -160,16 +163,20 @@ func doJSONOnce(method, fullURL string, extra map[string]string, body []byte, si
 	}
 	req, err := http.NewRequest(method, fullURL, rdr)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, errors.New("invalid login request")
 	}
 	commonHeaders(req, site)
 	applyHeaders(req, extra)
 	resp, err := loginHTTP.Do(req)
 	if err != nil {
-		return nil, 0, err
+		// url.Error includes the complete login state in the query string.
+		return nil, 0, errors.New("login endpoint unavailable")
 	}
 	defer resp.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, (1<<20)+1))
+	if err != nil || len(raw) > 1<<20 {
+		return nil, resp.StatusCode, errors.New("incomplete or oversized login response")
+	}
 	if resp.StatusCode >= 300 {
 		return nil, resp.StatusCode, fmt.Errorf("http_error: upstream %d", resp.StatusCode)
 	}
@@ -238,9 +245,14 @@ func (p *Panel) loginStart(w http.ResponseWriter, r *http.Request) {
 	st.AuthURL = loginsite.DecorateAuthURL(st.AuthURL, site, loginDeviceNonce(), loginsite.NewLoginSessionID())
 	p.loginMu.Lock()
 	for s, sess := range p.logins {
-		if time.Since(sess.created) > loginTTL {
+		if time.Since(sess.created) >= loginTTL {
 			delete(p.logins, s)
 		}
+	}
+	if _, exists := p.logins[st.State]; exists {
+		p.loginMu.Unlock()
+		writeErr(w, http.StatusBadGateway, "duplicate login state")
+		return
 	}
 	p.logins[st.State] = loginSession{created: time.Now(), realm: site.Realm, site: site.ID}
 	p.loginMu.Unlock()
@@ -261,6 +273,46 @@ func (p *Panel) logPollOnce(state, msg string) {
 	log.Printf("panel: 登录轮询 state=%s... 上游=%s", state[:min(8, len(state))], msg)
 }
 
+var errLoginExpired = errors.New("login session 已过期，请关闭后重新添加账号")
+
+// saveCredential 只接收尚未发布的凭据。导入不绑定 OAuth 会话。
+func (p *Panel) saveCredential(a *auth.Auth, created time.Time) error {
+	p.credentialMu.Lock()
+	defer p.credentialMu.Unlock()
+	if !created.IsZero() && time.Since(created) >= loginTTL {
+		return errLoginExpired
+	}
+	if strings.TrimSpace(a.RefreshToken) == "" || a.NeedsRefresh(0) {
+		return errors.New("incomplete or expired login")
+	}
+	old := p.cfg.Pool.AuthByUID(a.UID)
+	if old == nil || old.FilePath == "" {
+		// 池外同名文件可能属于其他账号，或因无法解密而未加载。
+		if _, err := os.Lstat(a.FilePath); err == nil {
+			return errors.New("credential file already exists outside pool")
+		} else if !os.IsNotExist(err) {
+			return err
+		}
+	}
+	if old != nil {
+		if err := old.ReplaceWith(a); errors.Is(err, auth.ErrSameCredential) || (created.IsZero() && errors.Is(err, auth.ErrSuperseded)) {
+			// 不发布副本，也不为重复登录再发一轮维护请求。
+			return nil
+		} else if err != nil {
+			return err
+		}
+	} else if err := a.SaveAtomic(); err != nil {
+		return err
+	}
+	p.cfg.Pool.AddLogin(a)
+	return nil
+}
+
+// 每步维护前重新检查，上一轮网络请求期间可能已过期、被移除或重新登录。
+func (p *Panel) canMaintainLogin(a *auth.Auth) bool {
+	return p.cfg.Pool.CanMaintain(a) && a.ActiveLogin() && p.cfg.Upstream.AllowMaintenance(a)
+}
+
 // loginPoll 轮询登录态。未完成 → {done:false}；终态拒登 → {done:false,fatal:true}；完成 → 建凭证、落盘、热加载、签到。
 func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 	state := r.URL.Query().Get("state")
@@ -270,6 +322,10 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 	}
 	p.loginMu.Lock()
 	sess, known := p.logins[state]
+	if known && time.Since(sess.created) >= loginTTL {
+		delete(p.logins, state)
+		known = false
+	}
 	if known && sess.processing {
 		p.loginMu.Unlock()
 		writeJSON(w, http.StatusOK, map[string]any{"done": false, "message": "正在写入凭据…"})
@@ -281,14 +337,19 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 	}
 	p.loginMu.Unlock()
 	if !known {
-		writeErr(w, http.StatusGone, "login session 已过期，请关闭后重新添加账号")
+		writeErr(w, http.StatusGone, errLoginExpired.Error())
 		return
 	}
+	finished := false
 	defer func() {
 		p.loginMu.Lock()
-		if s, ok := p.logins[state]; ok {
-			s.processing = false
-			p.logins[state] = s
+		if s, ok := p.logins[state]; ok && s.created == sess.created {
+			if finished || time.Since(s.created) >= loginTTL {
+				delete(p.logins, state)
+			} else {
+				s.processing = false
+				p.logins[state] = s
+			}
 		}
 		p.loginMu.Unlock()
 	}()
@@ -297,15 +358,17 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 	if sess.site == "" && sess.realm == "global" {
 		pollSite = siteForRealm("global")
 	}
+	if pollSite.Realm != sess.realm {
+		writeErr(w, http.StatusBadRequest, "login site and realm mismatch")
+		return
+	}
 	_, epToken, epAcct, _ := loginEndpointsFor(pollSite)
 
-	tokRaw, _, err := p.doJSON(http.MethodGet, epToken+state, tokenHeaders(pollSite), nil, pollSite)
+	tokRaw, _, err := p.doJSON(http.MethodGet, epToken+url.QueryEscape(state), tokenHeaders(pollSite), nil, pollSite)
 	if err != nil {
 		var envErr *loginEnvelopeError
 		if errors.As(err, &envErr) && loginCodeFatal(envErr.Code) {
-			p.loginMu.Lock()
-			delete(p.logins, state)
-			p.loginMu.Unlock()
+			finished = true
 			log.Printf("panel: 登录被上游拒绝 state=%s... code=%d msg=%s", state[:min(8, len(state))], envErr.Code, envErr.Msg)
 			writeJSON(w, http.StatusOK, map[string]any{
 				"done":    false,
@@ -325,19 +388,30 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 		ExpiresIn    int64  `json:"expiresIn"`
 		Domain       string `json:"domain"`
 	}
-	if err := json.Unmarshal(tokRaw, &tok); err != nil || tok.AccessToken == "" {
+	if err := json.Unmarshal(tokRaw, &tok); err != nil || strings.TrimSpace(tok.AccessToken) == "" {
 		writeJSON(w, http.StatusOK, map[string]any{"done": false, "message": "waiting for login"})
 		return
 	}
 
+	if strings.TrimSpace(tok.Domain) == "" {
+		tok.Domain = pollSite.Domain
+	}
+	if auth.ResolveRealm("", tok.Domain) != sess.realm || strings.TrimSpace(tok.RefreshToken) == "" || tok.ExpiresIn <= 0 || tok.ExpiresIn > int64((1<<63-1)/time.Second) {
+		writeErr(w, http.StatusBadGateway, "invalid login token or realm mismatch")
+		return
+	}
+	expiresAt := time.Now().Unix() + tok.ExpiresIn
 	var acct struct {
 		UID          string `json:"uid"`
 		EnterpriseID string `json:"enterpriseId"`
 		Nickname     string `json:"nickname"`
 	}
-	acctRaw, _, errAcct := p.doJSON(http.MethodGet, epAcct+state, accountHeaders(pollSite, tok.AccessToken), nil, pollSite)
+	acctRaw, _, errAcct := p.doJSON(http.MethodGet, epAcct+url.QueryEscape(state), accountHeaders(pollSite, tok.AccessToken), nil, pollSite)
 	if errAcct == nil {
-		_ = json.Unmarshal(acctRaw, &acct)
+		if err := json.Unmarshal(acctRaw, &acct); err != nil {
+			writeErr(w, http.StatusBadGateway, "invalid login account response")
+			return
+		}
 	} else {
 		var envErr *loginEnvelopeError
 		if errors.As(errAcct, &envErr) {
@@ -347,9 +421,7 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if loginCodeFatal(envErr.Code) {
-				p.loginMu.Lock()
-				delete(p.logins, state)
-				p.loginMu.Unlock()
+				finished = true
 				log.Printf("panel: 登录账号信息被上游拒绝 state=%s... code=%d msg=%s", state[:min(8, len(state))], envErr.Code, envErr.Msg)
 				writeJSON(w, http.StatusOK, map[string]any{
 					"done":    false,
@@ -377,33 +449,28 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 	a := &auth.Auth{
 		AccessToken:  tok.AccessToken,
 		RefreshToken: tok.RefreshToken,
-		ExpiresAt:    time.Now().Add(time.Duration(tok.ExpiresIn) * time.Second).Unix(),
+		ExpiresAt:    expiresAt,
 		Domain:       tok.Domain,
 		UID:          acct.UID,
 		EnterpriseID: acct.EnterpriseID,
 		Nickname:     acct.Nickname,
 		FilePath:     filepath.Join(p.cfg.AuthDir, fmt.Sprintf("workbuddy-%s.json", acct.UID)),
 	}
-	if sess.realm == "global" {
-		if _, err := auth.BackfillRealmFor(a, "global"); err != nil {
-			writeErr(w, http.StatusInternalServerError, "set realm: "+err.Error())
+	_, _ = a.BackfillRealm()
+	if err := p.saveCredential(a, sess.created); err != nil {
+		if errors.Is(err, errLoginExpired) {
+			writeErr(w, http.StatusGone, err.Error())
 			return
 		}
-	} else {
-		_, _ = a.BackfillRealm()
-	}
-	if err := a.SaveAtomic(); err != nil {
 		writeErr(w, http.StatusInternalServerError, "save auth: "+err.Error())
 		return
 	}
-	p.cfg.Pool.AddLogin(a)
-
 	checkinMsg := ""
 	remain := int64(-1)
 	total := int64(0)
-	allowMaintenance := p.cfg.Pool.CanMaintain(a) && p.cfg.Upstream.AllowMaintenance(a)
+	allowMaintenance := p.canMaintainLogin(a)
 	if !allowMaintenance {
-		checkinMsg = "凭据已保存，账号仍在暂停或限制中，本次未发起维护请求。"
+		checkinMsg = "凭据已处理，本次未发起维护请求。"
 	} else if sess.realm == "global" {
 		if activated, err := p.cfg.Upstream.GlobalCompleteRegistration(a); err != nil {
 			checkinMsg = "注册激活失败: " + err.Error()
@@ -411,13 +478,15 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 		} else if activated {
 			log.Printf("panel: global 注册激活 uid=%s 完成", acct.UID)
 		}
-		if claimed, err := p.cfg.Upstream.ClaimTrial(a); err != nil {
-			checkinMsg = joinMsg(checkinMsg, "trial 领取失败: "+err.Error())
-			log.Printf("panel: global trial uid=%s: %v", acct.UID, err)
-		} else if claimed {
-			log.Printf("panel: global trial uid=%s 已领", acct.UID)
+		if p.canMaintainLogin(a) {
+			if claimed, err := p.cfg.Upstream.ClaimTrial(a); err != nil {
+				checkinMsg = joinMsg(checkinMsg, "trial 领取失败: "+err.Error())
+				log.Printf("panel: global trial uid=%s: %v", acct.UID, err)
+			} else if claimed {
+				log.Printf("panel: global trial uid=%s 已领", acct.UID)
+			}
 		}
-		if !a.IsEnterprise() {
+		if !a.IsEnterprise() && p.canMaintainLogin(a) {
 			if err := p.cfg.Upstream.DailyCheckin(a); err != nil {
 				if upstream.IsAlreadyCheckin(err) {
 					p.cfg.Pool.NoteCheckinDone(acct.UID)
@@ -437,19 +506,17 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	balanceErr := ""
-	if allowMaintenance {
+	if allowMaintenance && p.canMaintainLogin(a) {
 		if rm, tt, err := p.cfg.Upstream.UserResource(a); err == nil {
 			remain, total = rm, tt
-			p.cfg.Pool.ReenableIfCredits(acct.UID, rm, tt)
+			p.cfg.Pool.ApplyBalance(a, pool.CreditsSnapshot{Remain: rm, Total: tt})
 		} else {
 			balanceErr = err.Error()
 			log.Printf("panel: 登录后余额校验失败 uid=%s: %v", acct.UID, err)
 		}
 	}
 
-	p.loginMu.Lock()
-	delete(p.logins, state)
-	p.loginMu.Unlock()
+	finished = true
 	log.Printf("panel: 新账号已热加载 uid=%s nickname=%q realm=%s（免重启生效）", acct.UID, acct.Nickname, sess.realm)
 	if a.IsEnterpriseSession() && !a.IsEnterprise() {
 		log.Printf("panel: WARN uid=%s 的凭证为企业切换会话（token_source=enterprise_switch）：成长任务行为事件会被上游静默丢弃；建议移除该账号，在浏览器退出企业切换（个人身份）后重新登录", acct.UID)

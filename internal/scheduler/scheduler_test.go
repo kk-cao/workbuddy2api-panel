@@ -153,6 +153,7 @@ func TestRunAllDisabledNoSpinNoCalls(t *testing.T) {
 		HTTP:          srv.Client(),
 		ChatBaseCN:    srv.URL,
 		BillingBaseCN: srv.URL,
+		WebBaseCN:     srv.URL,
 	}
 	s := New(Config{
 		Pool:              p,
@@ -213,6 +214,8 @@ func (f *fakeUpstream) server() *httptest.Server {
 			}
 			w.Write([]byte(`{"code":0,"data":{"Response":{"Data":{"Accounts":[{"CycleCapacitySize":1000,"CycleCapacityRemain":` +
 				jsonI64(f.resourceRemain) + `,"CycleCapacityUsed":0` + end + `}]}}}}`))
+		case r.URL.Path == "/console/account":
+			w.Write([]byte(`{"code":0,"data":{"uid":"u1","nickname":"fixture"}}`))
 		case strings.HasSuffix(r.URL.Path, "/token/refresh"):
 			f.refreshCalls.Add(1)
 			w.Write([]byte(`{"code":0,"data":{"accessToken":"new","expiresIn":3600}}`))
@@ -253,6 +256,7 @@ func TestRunCheckinReenablesCoolingAccount(t *testing.T) {
 		HTTP:          srv.Client(),
 		ChatBaseCN:    srv.URL,
 		BillingBaseCN: srv.URL,
+		WebBaseCN:     srv.URL,
 	}
 	s := New(Config{
 		Pool:           p,
@@ -286,11 +290,15 @@ func TestRunKeepaliveRefreshesTokens(t *testing.T) {
 		HTTP:          srv.Client(),
 		ChatBaseCN:    srv.URL,
 		BillingBaseCN: srv.URL,
+		WebBaseCN:     srv.URL,
 	}
 	s := New(Config{Pool: p, Upstream: up})
 	s.RunKeepaliveNow()
 	if f.refreshCalls.Load() != 1 {
 		t.Errorf("refresh calls=%d", f.refreshCalls.Load())
+	}
+	if a.NicknameValue() != "fixture" {
+		t.Error("profile was not read from the local test server")
 	}
 	if a.AccessToken != "new" {
 		t.Errorf("token not updated: %s", a.AccessToken)
@@ -312,6 +320,7 @@ func TestRunKeepaliveSessionDeadDisables(t *testing.T) {
 		HTTP:          srv.Client(),
 		ChatBaseCN:    srv.URL,
 		BillingBaseCN: srv.URL,
+		WebBaseCN:     srv.URL,
 	}
 	s := New(Config{Pool: p, Upstream: up})
 	// P0-1：12153 连续 N 次才禁用。前 2 次刷新失败不应杀号（误判防护）。
@@ -339,6 +348,10 @@ func TestRunKeepaliveSessionDeadDisables(t *testing.T) {
 func TestRunKeepaliveSessionDeadResetBySuccess(t *testing.T) {
 	var fails atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/console/account" {
+			w.Write([]byte(`{"code":0,"data":{"uid":"u1"}}`))
+			return
+		}
 		if fails.Add(1) == 3 { // 第 3 次（本次调度循环的第二轮）刷新成功
 			w.Write([]byte(`{"code":0,"data":{"accessToken":"new","expiresIn":3600}}`))
 			return
@@ -356,6 +369,7 @@ func TestRunKeepaliveSessionDeadResetBySuccess(t *testing.T) {
 		HTTP:          srv.Client(),
 		ChatBaseCN:    srv.URL,
 		BillingBaseCN: srv.URL,
+		WebBaseCN:     srv.URL,
 	}
 	s := New(Config{Pool: p, Upstream: up})
 	s.RunKeepaliveNow() // 12153 #1
@@ -390,6 +404,7 @@ func TestCheckinErrorDoesNotCrash(t *testing.T) {
 		HTTP:          srv.Client(),
 		ChatBaseCN:    srv.URL,
 		BillingBaseCN: srv.URL,
+		WebBaseCN:     srv.URL,
 	}
 	s := New(Config{Pool: p, Upstream: up})
 	// 不应 panic
@@ -411,7 +426,7 @@ func TestRunBalanceRefreshNowUpdatesCreditsAndRevives(t *testing.T) {
 	p.Cooldown("u1", pool.CoolHard, time.Hour, "余额不足")
 	p.Disable("u2", "manual")
 
-	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
+	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL, WebBaseCN: srv.URL}
 	s := New(Config{Pool: p, Upstream: up})
 	s.RunBalanceRefreshNow()
 
@@ -461,7 +476,7 @@ func TestRunBalanceRefreshReplacesExpirySnapshot(t *testing.T) {
 	p.Add(&auth.Auth{UID: "u1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
 	p.SetCreditsDetailed("u1", 999, 999, 999, time.Now().Add(time.Hour), 999)
 
-	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
+	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL, WebBaseCN: srv.URL}
 	s := New(Config{Pool: p, Upstream: up, ExpiringSoonWindow: 7 * 24 * time.Hour})
 	s.RunBalanceRefreshNow()
 
@@ -514,7 +529,7 @@ func TestRunCheckinSkipsDisabledByDefault(t *testing.T) {
 	defer srv.Close()
 
 	p := poolWithDisabledAccount()
-	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
+	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL, WebBaseCN: srv.URL}
 	s := New(Config{Pool: p, Upstream: up, CheckinHours: []int{9, 21}, KeepaliveHours: []int{22}})
 
 	s.RunCheckinNow()
@@ -547,7 +562,7 @@ func TestMaintenanceSkipsStoppedAccounts(t *testing.T) {
 				p.SetBreaker(1, time.Hour, time.Hour)
 				p.NoteError("u2")
 			}
-			up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
+			up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL, WebBaseCN: srv.URL}
 			s := New(Config{Pool: p, Upstream: up})
 			s.RunCheckinNow()
 			s.RunKeepaliveNow()
@@ -577,7 +592,7 @@ func TestPausedAccountResumesMaintenance(t *testing.T) {
 	if !p.Pause("u2") {
 		t.Fatal("Pause 失败")
 	}
-	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
+	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL, WebBaseCN: srv.URL}
 	s := New(Config{Pool: p, Upstream: up})
 
 	s.RunCheckinNow()

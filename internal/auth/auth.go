@@ -3,12 +3,14 @@
 package auth
 
 import (
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
 	"log"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -16,13 +18,16 @@ import (
 	"time"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/logfmt"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/loginsite"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/safefile"
 )
 
 // Auth 是归一化后的账号凭证（来源可以是插件 OAuth 嵌套形或手写扁平形）。
 type Auth struct {
 	// mu 串行化 RefreshToken 写与 SaveAtomic 读，防止并发写回半更新 token。
-	mu sync.Mutex
+	mu      sync.Mutex
+	seenRT  map[[sha256.Size]byte]struct{} // 仅保留本次账号生命周期内见过的 RT 摘要，防止旧导入回退。
+	retired bool                           // 已被新登录替换或移除，禁止在途刷新再次落盘。
 
 	AccessToken  string
 	RefreshToken string
@@ -75,6 +80,16 @@ func (a *Auth) AccessTokenValue() string {
 	return a.AccessToken
 }
 
+// NicknameValue protects readers from profile updates during token rotation.
+func (a *Auth) NicknameValue() string {
+	if a == nil {
+		return ""
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.Nickname
+}
+
 // DomainValue 加锁读取 Domain（同 AccessTokenValue：RefreshToken 在锁内改写它）。
 func (a *Auth) DomainValue() string {
 	if a == nil {
@@ -110,7 +125,7 @@ func (a *Auth) RefreshTokenValue() string {
 // globalEnabled 全局开关：global realm 是否路由（D5 双保险）。
 // 默认开启（与 config global.enabled 缺省 true 一致）：Realm() 正常按显式 realm/
 // domain 判定 global/cn。显式 SetGlobalEnabled(false)（config "enabled": false）关闭
-// → 逃生门：纯 CN 部署，即便 auth 文件写了 realm=global 或 domain 为 .workbuddy.ai
+// → 逃生门：纯 CN 部署，即便 auth 文件写了 realm=global 或 domain 为国际站域名
 // 也恒判 cn——「关了才锁死」的单一闸口集中收敛在 Realm()/IsGlobal() 里。
 var globalEnabled atomic.Bool
 
@@ -122,7 +137,7 @@ func SetGlobalEnabled(enabled bool) { globalEnabled.Store(enabled) }
 // GlobalEnabled 报告 global realm 路由开关当前状态（测试/运维观测）。
 func GlobalEnabled() bool { return globalEnabled.Load() }
 
-// Realm 返回账号的归一化域：显式 Realm=="global" 或 domain 后缀 .workbuddy.ai → "global"，
+// Realm 返回账号的归一化域：显式 Realm=="global" 或 domain 为国际站域名 → "global"，
 // 否则 "cn"。显式 global 优先于 domain 回落（D1）。
 // 全局开关 SetGlobalEnabled(false) 时恒 "cn"（逃生门：纯 CN 锁定，不影响默认行为）。
 // 空 realm + 空 domain → "cn"（老 CN 凭证零回归）。
@@ -288,11 +303,16 @@ func jwtClaim(token, name string) string {
 	return strings.TrimSpace(v)
 }
 
-// isGlobalDomain 判定 domain 是否指向 www.workbuddy.ai 家族。
-// 同时接受裸域 workbuddy.ai 与任意子域（HasSuffix("www.workbuddy.ai") 或裸域本身）。
+// isGlobalDomain 与登录站点表共用 workbuddy.ai 和 codebuddy.ai 的域名规则。
 func isGlobalDomain(d string) bool {
-	d = strings.ToLower(strings.TrimSpace(d))
-	return d == "workbuddy.ai" || strings.HasSuffix(d, ".workbuddy.ai")
+	return loginsite.BaseForDomain(d) != ""
+}
+
+// ActiveLogin 在同一锁内检查退役与有效期，覆盖换盘后尚未更新账号池的窗口。
+func (a *Auth) ActiveLogin() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return !a.retired && a.ExpiresAt > time.Now().Unix()
 }
 
 // NeedsRefresh 报告 token 是否将在 within 内过期（或已过期/无 expiry）。
@@ -389,6 +409,7 @@ func Parse(raw []byte) (*Auth, error) {
 	if len(sealed) > 0 {
 		a.wbSealed, a.wbDoc, a.expiresAtMillis = sealed, wbDoc, a.ExpiresAt != rawExpires
 	}
+	a.rememberRefreshLocked()
 	return &a, nil
 }
 
@@ -402,12 +423,102 @@ func normalizeExpiresAt(v int64) int64 {
 	return v
 }
 
+var ErrRetired = errors.New("credential retired")
+var ErrSameCredential = errors.New("credential already active")
+var ErrSuperseded = errors.New("superseded refresh token")
+
+func (a *Auth) rememberRefreshLocked() {
+	if a.RefreshToken == "" {
+		return
+	}
+	if a.seenRT == nil {
+		a.seenRT = make(map[[sha256.Size]byte]struct{})
+	}
+	a.seenRT[sha256.Sum256([]byte(a.RefreshToken))] = struct{}{}
+}
+
+// ReplaceWith 在旧对象的写锁下保存尚未发布的新登录。调用者负责串行化池变更，
+// 返回后才可取池锁。沿用原路径，避免非标准文件名遗留第二份同 UID 凭据。
+func (a *Auth) ReplaceWith(next *Auth) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.retired {
+		return ErrRetired
+	}
+	if next == nil || next == a || next.UID != a.UID || strings.TrimSpace(next.RefreshToken) == "" {
+		return errors.New("invalid replacement credential")
+	}
+	if ResolveRealm(a.realm, a.Domain) != ResolveRealm(next.realm, next.Domain) {
+		return errors.New("same uid belongs to another realm")
+	}
+	// 必须与刷新修改令牌共用锁。相同登录保留池中对象，让在途换发继续写回。
+	if a.RefreshToken == next.RefreshToken {
+		next.retired = true
+		if a.AccessToken == next.AccessToken {
+			return ErrSameCredential
+		}
+		return errors.New("different access token for active refresh token")
+	}
+	if _, seen := a.seenRT[sha256.Sum256([]byte(next.RefreshToken))]; seen {
+		next.retired = true
+		return ErrSuperseded
+	}
+	if a.FilePath != "" {
+		next.FilePath = a.FilePath
+	}
+	if next.DeviceToken == "" {
+		next.DeviceToken = a.DeviceToken
+	}
+	// wbOverlayLocked 在副本上更新管理字段，原始底稿和封装路径只读。
+	next.wbDoc, next.wbSealed, next.expiresAtMillis = a.wbDoc, a.wbSealed, a.expiresAtMillis
+	if err := next.SaveAtomic(); err != nil {
+		return err
+	}
+	a.rememberRefreshLocked()
+	next.seenRT, a.seenRT = a.seenRT, nil
+	next.rememberRefreshLocked()
+	a.retired = true
+	return nil
+}
+
+// RemoveFile 与 SaveAtomic 互斥。先移除备份，失败时保留主文件和旧对象。
+func (a *Auth) RemoveFile() error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.retired {
+		return ErrRetired
+	}
+	if a.FilePath != "" {
+		for _, path := range []string{safefile.Bak(a.FilePath), a.FilePath} {
+			info, err := os.Lstat(path)
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			if !info.Mode().IsRegular() {
+				return fmt.Errorf("refuse to remove non-regular file %s", path)
+			}
+			if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return err
+			}
+		}
+	}
+	a.retired = true
+	return nil
+}
+
 // SaveAtomic 以嵌套形原子写回 FilePath（fsync + rename），对 $wbEncrypted 来源自动重封。
 // 全程持 a.mu：防止与 RefreshToken 修改 token 字段并发，杜绝写回半更新。
 // 防御：accessToken 为空时拒绝写回，避免误用空凭证覆盖有效文件。
 func (a *Auth) SaveAtomic() error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.retired {
+		return ErrRetired
+	}
+	a.rememberRefreshLocked()
 	if strings.TrimSpace(a.AccessToken) == "" {
 		return fmt.Errorf("save refused: empty accessToken (uid=%s)", a.UID)
 	}

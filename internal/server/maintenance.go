@@ -13,14 +13,18 @@ func (h *Handler) AllowMaintenance(a *auth.Auth) bool {
 	if !h.cfg.Pool.CanMaintain(a) || h.wafIP.active() {
 		return false
 	}
-	// Realm() falls back to CN when the global switch is off. Never use that
-	// fallback to send a stored US account to a CN maintenance endpoint.
-	if (!h.cfg.GlobalEnabled || !auth.GlobalEnabled()) &&
-		(a.RealmStored() == "global" || auth.ResolveRealm("", a.DomainValue()) == "global") {
+	if h.globalCredentialBlocked(a) {
 		return false
 	}
 	_, paused := h.restrict.paused(a.Realm())
 	return !paused
+}
+
+// Realm() falls back to CN when Global is off. Never send a stored Global
+// credential to CN, including pre-dispatch refresh and queued requests.
+func (h *Handler) globalCredentialBlocked(a *auth.Auth) bool {
+	return (!h.cfg.GlobalEnabled || !auth.GlobalEnabled()) &&
+		(a.RealmStored() == "global" || auth.ResolveRealm("", a.DomainValue()) == "global")
 }
 
 func (h *Handler) OperationWait(a *auth.Auth, op string) time.Duration {
@@ -130,6 +134,9 @@ func (h *Handler) firewallStop() *dispatchRefusal {
 // BeforeSend rechecks queued work at the transport boundary. A local stop
 // must not count as a new refusal or change the release time.
 func (h *Handler) BeforeSend(a *auth.Auth, op string) *upstream.Error {
+	if h.globalCredentialBlocked(a) {
+		return &upstream.Error{Status: 403, Kind: upstream.ErrClient, Msg: "global access is disabled", NoRetry: true, LocalStop: true}
+	}
 	wait := h.wafIP.remaining()
 	if wait == 0 {
 		wait, _ = h.restrict.paused(a.Realm())

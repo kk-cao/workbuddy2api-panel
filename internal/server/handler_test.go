@@ -447,7 +447,7 @@ func TestApplyErrorPolicySoftRateExponentialBackoff(t *testing.T) {
 	h := NewHandler(Config{Pool: p, SoftCooldown: 600 * time.Second})
 
 	for i := 1; i <= 3; i++ {
-		h.applyErrorPolicy("u1", upstream.ErrSoftRate, "", "", nil)
+		h.applyErrorPolicy(h.cfg.Pool.LoginAttempt(h.cfg.Pool.AuthByUID("u1")), upstream.ErrSoftRate, "", "", nil)
 		st, _ := p.Status("u1")
 		if !st.Cooling || st.CoolKind != "soft_rate" {
 			t.Fatalf("call %d: 应为 soft_rate 冷却: %+v", i, st)
@@ -471,7 +471,7 @@ func TestApplyErrorPolicyNotFoundUsesFixedBase(t *testing.T) {
 
 	notFoundSec := int64(notFoundCooldown / time.Second)
 	for i := 1; i <= 3; i++ {
-		h.applyErrorPolicy("u1", upstream.ErrNotFound, "", "", nil)
+		h.applyErrorPolicy(h.cfg.Pool.LoginAttempt(h.cfg.Pool.AuthByUID("u1")), upstream.ErrNotFound, "", "", nil)
 		st, _ := p.Status("u1")
 		if !st.Cooling || st.CoolKind != "soft_rate" {
 			t.Fatalf("call %d: 应为 soft 冷却: %+v", i, st)
@@ -515,7 +515,7 @@ func TestApplyErrorPolicyChannelRefusedDoesNotDisable(t *testing.T) {
 			p := pool.New("")
 			p.Add(&auth.Auth{UID: "u1"})
 			h := NewHandler(Config{Pool: p})
-			h.applyErrorPolicy("u1", tc.kind, tc.body, "glm-5.2", nil)
+			h.applyErrorPolicy(h.cfg.Pool.LoginAttempt(h.cfg.Pool.AuthByUID("u1")), tc.kind, tc.body, "glm-5.2", nil)
 			st, _ := p.Status("u1")
 			if st.Disabled != tc.wantDisabled {
 				t.Errorf("disabled=%v want %v (%+v)", st.Disabled, tc.wantDisabled, st)

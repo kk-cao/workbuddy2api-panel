@@ -8,6 +8,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
 )
 
 func (p *Pool) SetCredits(uid string, credits, total int64) {
@@ -20,20 +22,17 @@ func (p *Pool) SetCredits(uid string, credits, total int64) {
 	}
 }
 
-// SetNickname 更新账号昵称并回写 auths 凭证文件（issue #94：上游改名后同步）。
+func (p *Pool) SetNickname(uid, nickname string) bool {
+	return p.SetNicknameFor(p.AuthByUID(uid), nickname)
+}
+
+// SetNicknameFor 更新账号昵称并回写发起请求时的凭据文件。
 // 昵称未变化时不写盘；uid 不存在 / 昵称为空返回 false。与 token 刷新共用
 // auth 自身的锁与 SaveAtomic 原子写，无半更新窗口。
-func (p *Pool) SetNickname(uid, nickname string) bool {
-	if uid == "" || nickname == "" {
+func (p *Pool) SetNicknameFor(a *auth.Auth, nickname string) bool {
+	if a == nil || a.UID == "" || nickname == "" || p.AuthByUID(a.UID) != a {
 		return false
 	}
-	p.mu.RLock()
-	e, ok := p.byUID[uid]
-	p.mu.RUnlock()
-	if !ok {
-		return false
-	}
-	a := e.a
 	a.Lock()
 	changed := a.Nickname != nickname
 	if changed {
@@ -44,7 +43,7 @@ func (p *Pool) SetNickname(uid, nickname string) bool {
 		return false
 	}
 	if err := a.SaveAtomic(); err != nil {
-		log.Printf("WARN: [pool] nickname save %s: %v", uid, err)
+		log.Printf("WARN: [pool] nickname save %s: %v", a.UID, err)
 		return false
 	}
 	return true
@@ -86,6 +85,26 @@ func (p *Pool) SetCreditsSnapshot(uid string, s CreditsSnapshot) {
 	if !ok {
 		return
 	}
+	p.setCreditsSnapshotLocked(e, s)
+}
+
+// ApplyBalance only reconciles the login that originated the query.
+// A response from the previous login must not clear the new login's cooldown.
+func (p *Pool) ApplyBalance(a *auth.Auth, s CreditsSnapshot) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e := p.byUID[a.UID]
+	if e == nil || e.a != a || e.disabled || e.paused {
+		return false
+	}
+	if s.Remain > 0 {
+		p.reviveCoolingLocked(e, s.Remain, s.Total)
+	}
+	p.setCreditsSnapshotLocked(e, s)
+	return true
+}
+
+func (p *Pool) setCreditsSnapshotLocked(e *entry, s CreditsSnapshot) {
 	credits := s.Remain
 	if credits < 0 {
 		credits = 0

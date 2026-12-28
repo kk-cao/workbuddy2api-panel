@@ -92,7 +92,7 @@ func TestModelPoolLimit14024AlwaysPerModel(t *testing.T) {
 		p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at", ExpiresAt: 9999999999})
 		h := NewHandler(Config{Pool: p, Upstream: upstream.New(), SoftCooldown: 2 * time.Minute})
 		body := `{"code":14024,"msg":"model pool usage limit reached"}`
-		h.applyErrorPolicy("u1", upstream.ErrSoftRate, body, "glm-5.2", &upstream.Error{Kind: upstream.ErrSoftRate, Status: 429, Msg: body})
+		h.applyErrorPolicy(h.cfg.Pool.LoginAttempt(h.cfg.Pool.AuthByUID("u1")), upstream.ErrSoftRate, body, "glm-5.2", &upstream.Error{Kind: upstream.ErrSoftRate, Status: 429, Msg: body})
 
 		st, _ := p.Status("u1")
 		if st.Cooling {
@@ -108,7 +108,7 @@ func TestModelPoolLimit14024AlwaysPerModel(t *testing.T) {
 		h := NewHandler(Config{Pool: p, Upstream: upstream.New(), SoftCooldown: 2 * time.Minute})
 		future := time.Now().Add(30 * time.Minute).Format("2006-01-02 15:04:05")
 		body := `{"code":14024,"msg":"model pool usage limit reached，将在 ` + future + ` 重置"}`
-		h.applyErrorPolicy("u1", upstream.ErrSoftRate, body, "glm-5.2", &upstream.Error{Kind: upstream.ErrSoftRate, Status: 429, Msg: body})
+		h.applyErrorPolicy(h.cfg.Pool.LoginAttempt(h.cfg.Pool.AuthByUID("u1")), upstream.ErrSoftRate, body, "glm-5.2", &upstream.Error{Kind: upstream.ErrSoftRate, Status: 429, Msg: body})
 
 		st, _ := p.Status("u1")
 		if st.Cooling {

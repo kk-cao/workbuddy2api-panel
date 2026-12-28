@@ -3,7 +3,61 @@
 // （三个截止是或门，任一未到期即不可选，生效的一定是最远者——见 entry.degradeUntil 注释）。
 package pool
 
-import "time"
+import (
+	"time"
+
+	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
+)
+
+// LoginAttempt is transient and never logged or persisted. A replacement login
+// changes Gen, while automatic renewal can change the tokens on the same object.
+type LoginAttempt struct {
+	UID             string
+	Gen             uint64
+	access, refresh string
+}
+
+func (p *Pool) LoginAttempt(a *auth.Auth) LoginAttempt {
+	gen := p.CredGenFor(a)
+	a.Lock()
+	defer a.Unlock()
+	return LoginAttempt{a.UID, gen, a.AccessToken, a.RefreshToken}
+}
+
+// Caller holds the pool lock. The auth lock synchronizes with token exchange.
+func (e *entry) matchesLogin(login LoginAttempt) bool {
+	if e == nil || login.Gen == 0 || e.credGen != login.Gen {
+		return false
+	}
+	e.a.Lock()
+	defer e.a.Unlock()
+	return e.a.AccessToken == login.access && e.a.RefreshToken == login.refresh
+}
+
+func (p *Pool) DisableSession(login LoginAttempt) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if e := p.byUID[login.UID]; e.matchesLogin(login) {
+		p.disableAfterRefreshLocked(e, sessionDeadReason)
+	}
+}
+
+// NoteGateway401 merges non-terminal 401s for the same login. A burst
+// has a fixed end so sustained failures still reach the existing threshold.
+func (p *Pool) NoteGateway401(login LoginAttempt) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e := p.byUID[login.UID]
+	if !e.matchesLogin(login) || e.disabled || e.paused {
+		return
+	}
+	now := time.Now()
+	if now.Before(e.gateway401Until) {
+		return
+	}
+	e.gateway401Until = now.Add(5 * time.Second)
+	p.noteFailureLocked(e, now)
+}
 
 // NoteFailures 记录一次「不罚号的失败」（issue #114 连败兜底的喂入口）：
 // consecutiveFails++，达到 degradeThreshold 触发降权（degradeUntil = now +
@@ -24,19 +78,23 @@ func (p *Pool) NoteFailures(uid string) {
 	if !ok {
 		return
 	}
+	p.noteFailureLocked(e, time.Now())
+}
+
+func (p *Pool) noteFailureLocked(e *entry, now time.Time) {
 	e.consecutiveFails++
 	if e.consecutiveFails < p.degradeThreshold {
 		p.dirty.Store(true)
 		return
 	}
 	e.consecutiveFails = 0
-	if !e.degradeUntil.IsZero() && time.Now().Before(e.degradeUntil) {
+	if now.Before(e.degradeUntil) {
 		// 降权期内的连败达阈：不延长（取更长者语义由 healthy 或门保证）。计数
 		// 已清零——到期放行后需重新连败满阈值才再降。
 		p.dirty.Store(true)
 		return
 	}
-	e.degradeUntil = time.Now().Add(p.degradeDurationLocked())
+	e.degradeUntil = now.Add(p.degradeDurationLocked())
 	p.dirty.Store(true)
 }
 

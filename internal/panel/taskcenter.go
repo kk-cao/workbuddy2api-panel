@@ -72,7 +72,7 @@ func (p *Panel) tasksScanAll(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			it := &items[i]
-			it.UID, it.Nickname = uid, a.Nickname
+			it.UID, it.Nickname = uid, a.NicknameValue()
 			// D4 门控：global 账号无 CN 成长任务体系，不发起任何上游调用。
 			if a.IsGlobal() {
 				return
@@ -231,7 +231,7 @@ func (p *Panel) startGrowthQueue(concurrency int, growth, scheduled bool) (start
 				return
 			}
 			if a.IsEnterpriseSession() {
-				log.Printf("panel: WARN 队列跳过 uid=%s nickname=%q：凭证为企业切换会话（token_source=enterprise_switch），成长任务行为事件会被上游静默丢弃；请移除该账号，在浏览器退出企业切换（个人身份）后重新登录", a.UID, a.Nickname)
+				log.Printf("panel: WARN 队列跳过 uid=%s nickname=%q：凭证为企业切换会话（token_source=enterprise_switch），成长任务行为事件会被上游静默丢弃；请移除该账号，在浏览器退出企业切换（个人身份）后重新登录", a.UID, a.NicknameValue())
 				return
 			}
 			if growth {
@@ -273,7 +273,7 @@ func (p *Panel) startGrowthQueue(concurrency int, growth, scheduled bool) (start
 	var items []queueItem
 	for _, one := range accts {
 		for _, t := range one.grow {
-			items = append(items, queueItem{UID: one.a.UID, Nickname: one.a.Nickname, Kind: "growth", Code: t.TaskCode, Status: "pending"})
+			items = append(items, queueItem{UID: one.a.UID, Nickname: one.a.NicknameValue(), Kind: "growth", Code: t.TaskCode, Status: "pending"})
 		}
 	}
 	if len(items) == 0 {
@@ -533,7 +533,7 @@ func (p *Panel) schoolVouchers(w http.ResponseWriter, r *http.Request) {
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			it := row{UID: a.UID, Nickname: a.Nickname}
+			it := row{UID: a.UID, Nickname: a.NicknameValue()}
 			switch {
 			case a.IsGlobal():
 				it.Err = "global realm（无开学季活动）"

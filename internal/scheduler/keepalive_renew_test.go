@@ -25,7 +25,7 @@ func TestKeepaliveMarksRenewDeadAndRespectsSessionDeadFails(t *testing.T) {
 		UID: "u1", AccessToken: "at-valid", RefreshToken: "rt-1",
 		ExpiresAt: time.Now().Add(20 * 24 * time.Hour).Unix(),
 	})
-	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
+	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL, WebBaseCN: srv.URL}
 	s := New(Config{Pool: p, Upstream: up})
 
 	// AT 未过期且 SessionDeadFails==0 → 标不可续期，不计死。
@@ -56,7 +56,7 @@ func TestManualKeepaliveSkipsDisabledAccount(t *testing.T) {
 	a := &auth.Auth{UID: "u1", AccessToken: "at-old", RefreshToken: "rt-1", ExpiresAt: 1}
 	p.Add(a)
 	p.Disable("u1", "12153 session dead")
-	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
+	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL, WebBaseCN: srv.URL}
 	s := New(Config{Pool: p, Upstream: up})
 
 	// 排程路径不碰禁用号

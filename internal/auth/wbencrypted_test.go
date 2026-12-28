@@ -350,3 +350,43 @@ func TestWBEncryptedInvalidNonceOrTagDoesNotPanic(t *testing.T) {
 		})
 	}
 }
+
+func TestReplaceEncryptedCredential(t *testing.T) {
+	raw, err := os.ReadFile(wbVectorPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, err := Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old.wbDoc["unmanaged"] = "retained"
+	old.FilePath = filepath.Join(t.TempDir(), "workbuddy-custom.json")
+	if err := old.SaveAtomic(); err != nil {
+		t.Fatal(err)
+	}
+	next := &Auth{UID: old.UID, AccessToken: "next-access", RefreshToken: "next-refresh", ExpiresAt: 1900000000}
+	if err := old.ReplaceWith(next); err != nil {
+		t.Fatal(err)
+	}
+	if err := old.SaveAtomic(); err != ErrRetired {
+		t.Fatalf("old save: %v", err)
+	}
+	if err := next.SaveAtomic(); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := os.ReadFile(old.FilePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(saved), "next-") || !strings.Contains(string(saved), "$wbEncrypted") {
+		t.Fatal("lost encryption")
+	}
+	got, err := Parse(saved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.AccessToken != next.AccessToken || got.RefreshToken != next.RefreshToken || got.DeviceToken != old.DeviceToken || !got.expiresAtMillis || got.wbDoc["unmanaged"] != "retained" {
+		t.Fatal("lost fields or changed expiry units")
+	}
+}

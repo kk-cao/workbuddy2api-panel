@@ -83,7 +83,8 @@ type Scheduler struct {
 	// authHealMu 保护 401→refresh 退避记账（uid → 上次进入退避的时刻，涵盖降级 token
 	// 刷新成功与 RT 失效但 AT 仍有效两类无需高频重刷场景）及单窗口跳过日志去重标记。
 	authHealMu     sync.Mutex
-	authHealAt     map[string]time.Time
+	authHealAt     map[string]authHealStamp
+	renewals       sync.Map // *auth.Auth → chan struct{}，包含刷新后的计数与保存。
 	authSkipLogged map[string]bool
 
 	// schedMu 保护排程参数（时点/开关）；Reconfigure 可在运行期热改（面板保存配置时调用）。
@@ -610,9 +611,9 @@ func (s *Scheduler) checkinAccount(ctx context.Context, a *auth.Auth) {
 			s.checkinGlobal(a)
 		} else if err := s.cfg.Upstream.DailyCheckin(a); err == nil || upstream.IsAlreadyCheckin(err) {
 			s.cfg.Pool.NoteCheckinDone(a.UID)
-			log.Printf("checkin %s: 今日已签到", logfmt.Label(a.UID, a.Nickname))
+			log.Printf("checkin %s: 今日已签到", logfmt.Label(a.UID, a.NicknameValue()))
 		} else {
-			log.Printf("checkin %s: %v", logfmt.Label(a.UID, a.Nickname), err)
+			log.Printf("checkin %s: %v", logfmt.Label(a.UID, a.NicknameValue()), err)
 			if upstream.MaintenanceStopped(err) {
 				return
 			}
@@ -677,7 +678,7 @@ func (s *Scheduler) runActivity(ctx context.Context, spread bool) {
 		first = false
 		cid := fmt.Sprintf("wb2api-%d", time.Now().UnixMilli())
 		if err := s.cfg.Upstream.ReportChatActivity(a, cid, ""); err != nil {
-			log.Printf("activity %s: %v", logfmt.Label(a.UID, a.Nickname), err)
+			log.Printf("activity %s: %v", logfmt.Label(a.UID, a.NicknameValue()), err)
 			continue
 		}
 		s.checkActivityStreak(a) // 上报成功 → 回读 streak 自检
@@ -694,14 +695,14 @@ func (s *Scheduler) runActivity(ctx context.Context, spread bool) {
 func (s *Scheduler) checkActivityStreak(a *auth.Auth) bool {
 	days, err := s.cfg.Upstream.GrowthStreak(a)
 	if err != nil {
-		log.Printf("activity %s: streak check failed (report OK): %v", logfmt.Label(a.UID, a.Nickname), err)
+		log.Printf("activity %s: streak check failed (report OK): %v", logfmt.Label(a.UID, a.NicknameValue()), err)
 		return true
 	}
 	if days == 0 {
-		log.Printf("activity %s: report OK but streak.days=0 (silent drop?)", logfmt.Label(a.UID, a.Nickname))
+		log.Printf("activity %s: report OK but streak.days=0 (silent drop?)", logfmt.Label(a.UID, a.NicknameValue()))
 		return true
 	}
-	log.Printf("activity %s: streak days=%d", logfmt.Label(a.UID, a.Nickname), days)
+	log.Printf("activity %s: streak days=%d", logfmt.Label(a.UID, a.NicknameValue()), days)
 	return false
 }
 
@@ -726,42 +727,65 @@ func (s *Scheduler) runKeepalive(ctx context.Context, spread bool) {
 		if ctx.Err() != nil || !s.canMaintain(a) || s.cfg.Upstream.OperationWait(a, upstream.OpRefresh) > 0 {
 			continue
 		}
-		credGen := s.cfg.Pool.CredGen(st.UID)
-		rt := a.RefreshTokenValue()
-		if err := s.cfg.Upstream.RefreshToken(a); err != nil {
-			if upstream.IsRevokedRefresh(err) {
-				s.cfg.Pool.RevokeRefresh(a, rt)
-				continue
-			}
-			s.cfg.Upstream.ObserveRefreshError(a, err)
-			var ue *upstream.Error
-			// 错峰等待期间账号状态可能已变化（如 chat 确认 401 记了 SessionDeadFails），重读最新快照。
-			curSt, ok := s.cfg.Pool.Status(st.UID)
-			if !ok {
-				curSt = st
-			}
-			// refresh token 失效 ≠ 账号不可用：AT 未过期且尚未确认 401 时只标不可续期，不计死（#296）。
-			if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead && !curSt.Disabled && upstream.SessionDeadButUsable(a) && curSt.SessionDeadFails == 0 {
-				kind := upstream.RefreshDeadKind(err)
-				if s.cfg.Pool.MarkRenewDeadForGen(st.UID, credGen, kind) {
-					log.Printf("INFO: keepalive %s: refresh token 已失效（kind=%s）但 access token 仍有效，本轮跳过（对话仍可用）", logfmt.Label(st.UID, st.Nickname), kind)
-				}
-				continue
-			}
-			log.Printf("keepalive %s: %v", logfmt.Label(st.UID, st.Nickname), err)
-			if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead && !curSt.Disabled {
-				if _, disabled := s.cfg.Pool.NoteSessionDeadForGen(st.UID, credGen); disabled {
-					log.Printf("keepalive %s: 连续 %d 次 12153 session dead — 禁用", logfmt.Label(st.UID, st.Nickname), pool.SessionDeadThreshold())
-				}
-			}
-			continue
+		s.keepaliveAccount(a, st)
+	}
+}
+
+// Keep the single-flight boundary around the state update too. Otherwise
+// each waiter counts the same failed token exchange as a separate failure.
+func (s *Scheduler) beginRenewal(a *auth.Auth) func() {
+	done := make(chan struct{})
+	if running, loaded := s.renewals.LoadOrStore(a, done); loaded {
+		<-running.(chan struct{})
+		return nil
+	}
+	return func() { s.renewals.Delete(a); close(done) }
+}
+
+func (s *Scheduler) keepaliveAccount(a *auth.Auth, st pool.Status) {
+	release := s.beginRenewal(a)
+	if release == nil {
+		return
+	}
+	defer release()
+	if !s.canMaintain(a) || s.cfg.Upstream.OperationWait(a, upstream.OpRefresh) > 0 {
+		return
+	}
+	credGen := s.cfg.Pool.CredGenFor(a)
+	rt := a.RefreshTokenValue()
+	if err := s.cfg.Upstream.RefreshToken(a); err != nil {
+		if upstream.IsRevokedRefresh(err) {
+			s.cfg.Pool.RevokeRefresh(a, rt)
+			return
 		}
-		if s.cfg.Pool.ClearSessionDeadForGen(st.UID, credGen) {
-			s.clearAuthHeal(st.UID)
-			if !s.cfg.Upstream.HasSavedRefresh(a) {
-				if err := a.SaveAtomic(); err != nil {
-					log.Printf("keepalive %s save: %v", logfmt.Label(st.UID, st.Nickname), err)
-				}
+		s.cfg.Upstream.ObserveRefreshError(a, err)
+		var ue *upstream.Error
+		// 错峰等待期间账号状态可能已变化（如 chat 确认 401 记了 SessionDeadFails），重读最新快照。
+		curSt, ok := s.cfg.Pool.Status(st.UID)
+		if !ok {
+			curSt = st
+		}
+		// refresh token 失效 ≠ 账号不可用：AT 未过期且尚未确认 401 时只标不可续期，不计死（#296）。
+		if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead && !curSt.Disabled && upstream.SessionDeadButUsable(a) && curSt.SessionDeadFails == 0 {
+			kind := upstream.RefreshDeadKind(err)
+			if s.cfg.Pool.MarkRenewDeadForGen(st.UID, credGen, kind) {
+				log.Printf("INFO: keepalive %s: refresh token 已失效（kind=%s）但 access token 仍有效，本轮跳过（对话仍可用）", logfmt.Label(st.UID, st.Nickname), kind)
+			}
+			return
+		}
+		log.Printf("keepalive %s: %v", logfmt.Label(st.UID, st.Nickname), err)
+		if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead && !curSt.Disabled {
+			if _, disabled := s.cfg.Pool.NoteSessionDeadForGen(st.UID, credGen); disabled {
+				log.Printf("keepalive %s: 连续 %d 次 12153 session dead — 禁用", logfmt.Label(st.UID, st.Nickname), pool.SessionDeadThreshold())
+			}
+		}
+		return
+	}
+	if s.cfg.Pool.ClearSessionDeadForGen(st.UID, credGen) {
+		s.clearAuthHeal(st.UID, credGen)
+		if !s.cfg.Upstream.HasSavedRefresh(a) {
+			if err := a.SaveAtomic(); err != nil {
+				log.Printf("keepalive %s save: %v", logfmt.Label(st.UID, st.Nickname), err)
 			}
 		}
 	}
@@ -864,7 +888,7 @@ func (s *Scheduler) readBalance(a *auth.Auth, heal bool) bool {
 	}
 	remain, total, expiring, at, earliest, buckets, err := s.cfg.Upstream.UserResourceSnapshot(a, s.ExpiringSoonWindow())
 	if err != nil {
-		log.Printf("balance %s: %v", logfmt.Label(a.UID, a.Nickname), err)
+		log.Printf("balance %s: %v", logfmt.Label(a.UID, a.NicknameValue()), err)
 		if heal && !upstream.MaintenanceStopped(err) {
 			s.noteBalanceAuthFailure(a, a.UID, err)
 		}
@@ -873,12 +897,14 @@ func (s *Scheduler) readBalance(a *auth.Auth, heal bool) bool {
 	if !s.canMaintain(a) {
 		return false
 	}
-	s.clearAuthHeal(a.UID)
-	s.cfg.Pool.ReenableIfCredits(a.UID, remain, total)
-	s.cfg.Pool.SetCreditsSnapshot(a.UID, pool.CreditsSnapshot{
+	gen := s.cfg.Pool.CredGenFor(a)
+	if !s.cfg.Pool.ApplyBalance(a, pool.CreditsSnapshot{
 		Remain: remain, Total: total, Expiring: expiring, EarliestAt: at,
 		EarliestRemaining: earliest, ExpiryBuckets: poolExpiryBuckets(buckets),
-	})
+	}) {
+		return false
+	}
+	s.clearAuthHeal(a.UID, gen)
 	return true
 }
 

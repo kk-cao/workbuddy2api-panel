@@ -86,7 +86,8 @@ func (h *Handler) runSearch(ctx context.Context, query string, maxResults int, m
 		}
 		// token 临近过期先刷新：搜索与 chat 共用同一 accessToken，把过期 token
 		// 打到搜索端点会换回 401，被 applyErrorPolicy 当账号故障处置、误伤健康号。
-		credGen := h.cfg.Pool.CredGen(acct.UID)
+		login := h.cfg.Pool.LoginAttempt(acct)
+		credGen := login.Gen
 		didRefresh, rerr, denied := h.refreshForDispatch(acct)
 		if denied != nil {
 			h.cfg.Pool.Release(acct.UID)
@@ -105,7 +106,7 @@ func (h *Handler) runSearch(ctx context.Context, query string, maxResults int, m
 			if errors.As(rerr, &ue) && ue.Kind == upstream.ErrSessionDead && usable {
 				if h.cfg.Pool.MarkRenewDeadForGen(acct.UID, credGen, upstream.RefreshDeadKind(rerr)) {
 					log.Printf("INFO: [server] search 账号 %s refresh token 已失效但 access token 仍有效，用现有 token 继续",
-						logfmt.Label(acct.UID, acct.Nickname))
+						logfmt.Label(acct.UID, acct.NicknameValue()))
 				}
 			} else {
 				h.cfg.Pool.Release(acct.UID)
@@ -115,7 +116,7 @@ func (h *Handler) runSearch(ctx context.Context, query string, maxResults int, m
 					if ue.Kind == upstream.ErrSessionDead {
 						h.cfg.Pool.DisableForGen(acct.UID, credGen, "refresh session dead")
 					} else {
-						h.applyErrorPolicy(acct.UID, ue.Kind, ue.Msg, "", ue)
+						h.applyErrorPolicy(login, ue.Kind, ue.Msg, "", ue)
 					}
 				} else {
 					h.cfg.Pool.NoteFailures(acct.UID)
@@ -127,18 +128,19 @@ func (h *Handler) runSearch(ctx context.Context, query string, maxResults int, m
 				continue
 			}
 		} else if didRefresh {
+			login = h.cfg.Pool.LoginAttempt(acct)
 			if h.cfg.Pool.ClearSessionDeadForGen(acct.UID, credGen) && !h.cfg.Upstream.HasSavedRefresh(acct) {
 				if serr := acct.SaveAtomic(); serr != nil {
 					// 刷新成功但落盘失败：下次启动会拿旧 token，必须暴露。
 					log.Printf("ERR: [server] search refresh acct=%s: save auth failed: %v",
-						logfmt.Label(acct.UID, acct.Nickname), serr)
+						logfmt.Label(acct.UID, acct.NicknameValue()), serr)
 				}
 			}
 		}
 
 		// 记账：搜索没有 chatStat，账号信息直接写进 trace，面板才能看出「这次搜索用了哪个号」。
 		if tr := requestTraceFromContext(ctx); tr != nil {
-			tr.account = logfmt.Label(acct.UID, acct.Nickname)
+			tr.account = logfmt.Label(acct.UID, acct.NicknameValue())
 		}
 		// meta 在循环外构造（会话头透传 + 轮级聚合键），此处直接复用：
 		// 同一次搜索的换号重试属于同一请求，必须复用同一组会话 ID。
@@ -153,7 +155,7 @@ func (h *Handler) runSearch(ctx context.Context, query string, maxResults int, m
 		}
 		if stop := h.stopOnRefusal(acct, upstream.OpSearch, serr); stop != nil {
 			if stop.Kind == upstream.ErrWafBlock {
-				h.applyErrorPolicy(acct.UID, stop.Kind, stop.Msg, "", stop)
+				h.applyErrorPolicy(login, stop.Kind, stop.Msg, "", stop)
 			}
 			return nil, &searchFailure{status: stop.Status, msg: stop.Msg, stop: stop}
 		}
@@ -163,7 +165,7 @@ func (h *Handler) runSearch(ctx context.Context, query string, maxResults int, m
 			lastStatus, lastKind = ue.Status, ue.Kind
 			// 与 chat 复用同一错误策略：余额不足/限流/WAF/账号故障各自冷却或熔断，
 			// model 传空——搜索没有模型维度，不写模型级冷却。
-			h.applyErrorPolicy(acct.UID, ue.Kind, ue.Msg, "", ue)
+			h.applyErrorPolicy(login, ue.Kind, ue.Msg, "", ue)
 		} else {
 			// 传输层故障（非上游业务返回）：只喂连败计数，不按业务错误罚。
 			h.cfg.Pool.NoteFailures(acct.UID)

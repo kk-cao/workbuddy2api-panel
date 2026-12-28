@@ -15,8 +15,10 @@ import (
 	"io"
 	"net/http"
 	"net/http/cookiejar"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -57,24 +59,19 @@ func withExtra(base func(*http.Request), extra map[string]string) func(*http.Req
 
 type apiEnvelope struct {
 	Code int             `json:"code"`
-	Msg  string          `json:"msg"`
 	Data json.RawMessage `json:"data"`
 }
 
-type envelopeError struct {
-	Code   int
-	Msg    string
-	Status int
-}
+type envelopeError struct{ Code int }
 
 func (e *envelopeError) Error() string {
-	return fmt.Sprintf("code=%d msg=%s", e.Code, e.Msg)
+	return fmt.Sprintf("code=%d", e.Code)
 }
 
 func doJSON(client *http.Client, method, fullURL string, headers func(*http.Request), body io.Reader) (json.RawMessage, int, error) {
 	req, err := http.NewRequest(method, fullURL, body)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, errors.New("invalid login request")
 	}
 	if headers != nil {
 		headers(req)
@@ -83,10 +80,13 @@ func doJSON(client *http.Client, method, fullURL string, headers func(*http.Requ
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, errors.New("login request failed")
 	}
 	defer resp.Body.Close()
-	raw, _ := io.ReadAll(resp.Body)
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, resp.StatusCode, errors.New("incomplete login response")
+	}
 	if resp.StatusCode >= 400 {
 		return nil, resp.StatusCode, fmt.Errorf("http_error: upstream %d", resp.StatusCode)
 	}
@@ -95,10 +95,10 @@ func doJSON(client *http.Client, method, fullURL string, headers func(*http.Requ
 	}
 	var env apiEnvelope
 	if err := json.Unmarshal(raw, &env); err != nil {
-		return nil, resp.StatusCode, fmt.Errorf("parse failed: %w", err)
+		return nil, resp.StatusCode, errors.New("invalid login response")
 	}
 	if env.Code != 0 {
-		return nil, resp.StatusCode, &envelopeError{Code: env.Code, Msg: env.Msg, Status: resp.StatusCode}
+		return nil, resp.StatusCode, &envelopeError{Code: env.Code}
 	}
 	return env.Data, resp.StatusCode, nil
 }
@@ -224,7 +224,7 @@ func runURL(site loginsite.Site, statePath string, client *http.Client, out io.W
 		State   string `json:"state"`
 		AuthURL string `json:"authUrl"`
 	}
-	if err := json.Unmarshal(data, &st); err != nil || st.State == "" || st.AuthURL == "" {
+	if err := json.Unmarshal(data, &st); err != nil || strings.TrimSpace(st.State) == "" || strings.TrimSpace(st.AuthURL) == "" {
 		fatal("auth state: missing state or authUrl")
 	}
 	raw, _ := json.Marshal(loginState{State: st.State, Realm: site.Realm, Site: site.ID})
@@ -250,14 +250,17 @@ func loginDeviceToken() string {
 	return ""
 }
 
+// login.sh uses the UID in a file name. Match the panel's validUID rules.
+var loginUID = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
+
 func runPoll(site loginsite.Site, statePath string, client *http.Client, out io.Writer) {
 	raw, err := os.ReadFile(statePath)
 	if err != nil {
 		fatal("read state: %v (先跑 login url)", err)
 	}
 	var ls loginState
-	if err := json.Unmarshal(raw, &ls); err != nil {
-		fatal("parse state: %v", err)
+	if err := json.Unmarshal(raw, &ls); err != nil || strings.TrimSpace(ls.State) == "" {
+		fatal("invalid login state")
 	}
 	if err := validateRealmMatch(ls.Realm, site.Realm); err != nil {
 		fatal("%v", err)
@@ -265,13 +268,14 @@ func runPoll(site loginsite.Site, statePath string, client *http.Client, out io.
 	if ls.Site != "" && ls.Site != site.ID {
 		fatal("site mismatch: state file site=%q, command site=%q（url 与 poll 需同一站点）", ls.Site, site.ID)
 	}
+	state := url.QueryEscape(ls.State)
 	tokenH := withExtra(commonHeaders(site), site.HeadersForToken())
-	tokRaw, status, errTok := doJSON(client, http.MethodGet, site.API+"/v2/plugin/auth/token?state="+ls.State, tokenH, nil)
+	tokRaw, status, errTok := doJSON(client, http.MethodGet, site.API+"/v2/plugin/auth/token?state="+state, tokenH, nil)
 	if errTok != nil {
 		var envErr *envelopeError
 		if errors.As(errTok, &envErr) {
 			if loginsite.CodeFatal(envErr.Code) {
-				fatal("登录被上游拒绝（code=%d）：%s", envErr.Code, envErr.Msg)
+				fatal("登录被上游拒绝（code=%d）", envErr.Code)
 			}
 			if loginsite.CodePending(envErr.Code) {
 				fatal("登录未完成（waiting for login）。请确认已在浏览器完成登录再按 y")
@@ -288,8 +292,17 @@ func runPoll(site loginsite.Site, statePath string, client *http.Client, out io.
 		ExpiresIn    int64  `json:"expiresIn"`
 		Domain       string `json:"domain"`
 	}
-	if err := json.Unmarshal(tokRaw, &tok); err != nil || tok.AccessToken == "" {
+	if err := json.Unmarshal(tokRaw, &tok); err != nil || strings.TrimSpace(tok.AccessToken) == "" {
 		fatal("登录未完成（waiting for login）。请确认已在浏览器完成登录再按 y")
+	}
+	if strings.TrimSpace(tok.RefreshToken) == "" || tok.ExpiresIn <= 0 || tok.ExpiresIn > int64((1<<63-1)/time.Second) {
+		fatal("invalid login token")
+	}
+	if strings.TrimSpace(tok.Domain) == "" {
+		tok.Domain = site.Domain
+	}
+	if auth2.ResolveRealm("", tok.Domain) != site.Realm {
+		fatal("token realm mismatch")
 	}
 	var acct struct {
 		UID          string `json:"uid"`
@@ -297,22 +310,26 @@ func runPoll(site loginsite.Site, statePath string, client *http.Client, out io.
 		Nickname     string `json:"nickname"`
 	}
 	acctHeaders := withExtra(commonHeaders(site), site.HeadersForAccount(tok.AccessToken))
-	acctRaw, _, errAcct := doJSON(client, http.MethodGet, site.API+"/v2/plugin/login/account?state="+ls.State, acctHeaders, nil)
-	if errAcct == nil {
-		_ = json.Unmarshal(acctRaw, &acct)
-	} else {
+	acctRaw, _, errAcct := doJSON(client, http.MethodGet, site.API+"/v2/plugin/login/account?state="+state, acctHeaders, nil)
+	if errAcct != nil {
 		var envErr *envelopeError
 		if errors.As(errAcct, &envErr) {
 			if loginsite.CodeFatal(envErr.Code) {
-				fatal("登录被上游拒绝（code=%d）：%s", envErr.Code, envErr.Msg)
+				fatal("登录被上游拒绝（code=%d）", envErr.Code)
 			}
 			if loginsite.CodePending(envErr.Code) {
 				fatal("账号信息尚未就绪（code=%d）。请稍等几秒再按 y 重试", envErr.Code)
 			}
 		}
+		fatal("account query failed: %v", errAcct)
+	}
+	if err := json.Unmarshal(acctRaw, &acct); err != nil || !loginUID.MatchString(acct.UID) {
+		fatal("invalid account response or uid")
 	}
 	oraw, _ := json.Marshal(buildLoginOutput(tok, site.Realm, acct))
-	fmt.Fprintln(out, string(oraw))
+	if _, err := fmt.Fprintln(out, string(oraw)); err != nil {
+		fatal("write login result failed")
+	}
 	os.Remove(statePath)
 }
 
@@ -347,7 +364,7 @@ func main() {
 		fatal("usage: login [--site=cn|intl|workbuddy] [--realm=cn|global] <url|poll|realm|site>")
 	}
 	jar, _ := cookiejar.New(nil)
-	client := &http.Client{Timeout: 30 * time.Second, Jar: jar}
+	client := &http.Client{Timeout: 30 * time.Second, Jar: jar, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 
 	switch rest[0] {
 	case "url":

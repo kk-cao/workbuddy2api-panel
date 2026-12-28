@@ -22,6 +22,16 @@ func (p *Pool) CredGen(uid string) uint64 {
 	return 0
 }
 
+// CredGenFor returns zero for a request that lost its login before dispatch.
+func (p *Pool) CredGenFor(a *auth.Auth) uint64 {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if e := p.byUID[a.UID]; e != nil && e.a == a {
+		return e.credGen
+	}
+	return 0
+}
+
 // DisableForGen 仅当凭证代次仍等于 gen 时禁用账号。
 func (p *Pool) DisableForGen(uid string, gen uint64, reason string) bool {
 	p.mu.Lock()
@@ -30,8 +40,16 @@ func (p *Pool) DisableForGen(uid string, gen uint64, reason string) bool {
 	if !ok || e.credGen != gen {
 		return false
 	}
-	p.disableLocked(e, reason)
+	p.disableAfterRefreshLocked(e, reason)
 	return true
+}
+
+// Unlike a direct Disable, a late authentication failure cannot cancel a
+// pause the operator set while the request was in flight.
+func (p *Pool) disableAfterRefreshLocked(e *entry, reason string) {
+	paused := e.paused
+	p.disableLocked(e, reason)
+	e.paused = paused
 }
 
 func (p *Pool) Disable(uid, reason string) {
@@ -81,7 +99,7 @@ func (p *Pool) NoteSessionDeadForGen(uid string, gen uint64) (int, bool) {
 		return e.sessionDeadFails, false
 	}
 	e.sessionDeadFails = 0
-	p.disableLocked(e, sessionDeadReason)
+	p.disableAfterRefreshLocked(e, sessionDeadReason)
 	return sessionDeadThreshold, true
 }
 
@@ -599,14 +617,14 @@ func (p *Pool) countsDetailedForRealm(realm string) (total, healthy, cooling, di
 	defer p.mu.RUnlock()
 	now := time.Now()
 	for _, e := range p.byUID {
-		if realm != "" && e.a.Realm() != realm {
+		if realm != "" && storedRegion(e.a) != realm {
 			continue
 		}
 		total++
 		switch {
 		case e.disabled:
 			disabled++
-		case e.paused:
+		case e.paused || e.regionDisabled():
 			// 暂停选号：退出选号候选，但照常签到 / 活跃上报 / 保活 / 刷新余额。
 			// 它与「禁用」是两种运维状态，这里分开计；要不要合并由调用方决定。
 			paused++
@@ -722,7 +740,7 @@ func (p *Pool) logStickyFloorUnbindLocked(e *entry, model string, now time.Time)
 	}
 	e.stickyFloorLogs[key] = now
 	log.Printf("WARN: [pool] credit floor: sticky acct=%s model=%s credits=%d < floor=%d, unbind (paid model held out)",
-		logfmt.Label(e.a.UID, e.a.Nickname), model, e.credits, p.creditFloor)
+		logfmt.Label(e.a.UID, e.a.NicknameValue()), model, e.credits, p.creditFloor)
 }
 
 func (p *Pool) statusOf(uid string, e *entry) Status {
@@ -734,14 +752,14 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 		// 到期判据 = 该模型的独立冷却 until 未过；条件满足才输出，随到期自然消失，
 		// 普通软冷却（无模型级表）/硬冷却不产生台账（零回归）。
 		RateLimitedModels:        p.rateLimitedModelsLocked(e, now),
-		Realm:                    e.a.Realm(),
+		Realm:                    storedRegion(e.a),
 		Domain:                   e.a.DomainValue(),
 		Enterprise:               e.a.IsEnterprise(),
 		SessionDeadFails:         e.sessionDeadFails,
 		RenewDead:                e.renewDead,
 		RenewDeadKind:            e.renewDeadKind,
 		AccessExpires:            accessExpiry(e),
-		Nickname:                 e.a.Nickname,
+		Nickname:                 e.a.NicknameValue(),
 		Credits:                  e.credits,
 		CreditsTotal:             e.creditsTotal,
 		CreditsExpiring:          e.creditsExpiring,
@@ -753,7 +771,7 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 		Cooling:              now.Before(e.until) || now.Before(e.breakerUntil),
 		Disabled:             e.disabled,
 		UpstreamRestricted:   e.restricted,
-		Paused:               e.paused,
+		Paused:               e.paused || e.regionDisabled(),
 		SuccessCount:         e.successCount,
 		ErrTotal:             e.errTotal,
 		CheckinDone:          e.lastCheckinDay == now.Format("2006-01-02"),

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/upstream"
 )
 
@@ -88,12 +89,12 @@ func (p *Panel) importCockpit(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 
-		// 按 domain 推断 realm：workbuddy.ai 家族 → global，否则 cn。
+		// 按 domain 推断 realm：国际站域名 → global，否则 cn。
 		realm := auth.ResolveRealm("", acc.Domain)
 
 		// cockpit tools 的 expires_at 为毫秒时间戳，转为秒。
 		expiresAt := acc.ExpiresAt / 1000
-		if expiresAt <= 0 {
+		if acc.ExpiresAt == 0 {
 			expiresAt = time.Now().Add(365 * 24 * time.Hour).Unix()
 		}
 
@@ -112,25 +113,19 @@ func (p *Panel) importCockpit(w http.ResponseWriter, r *http.Request) {
 			FilePath:     filepath.Join(p.cfg.AuthDir, fmt.Sprintf("workbuddy-%s.json", uid)),
 		}
 
-		if realm == "global" {
-			if _, err := auth.BackfillRealmFor(a, "global"); err != nil {
-				skipped++
-				errs = append(errs, fmt.Sprintf("uid=%s: set realm failed: %v", uid, err))
-				continue
-			}
-		} else {
-			_, _ = a.BackfillRealm()
-		}
-
-		if err := a.SaveAtomic(); err != nil {
+		_, _ = a.BackfillRealm()
+		if err := p.saveCredential(a, time.Time{}); err != nil {
 			skipped++
 			errs = append(errs, fmt.Sprintf("uid=%s: save auth failed: %v", uid, err))
 			continue
 		}
-
-		p.cfg.Pool.AddLogin(a)
-		if !p.cfg.Pool.CanMaintain(a) || !p.cfg.Upstream.AllowMaintenance(a) {
-			imported++
+		if p.cfg.Pool.AuthByUID(uid) != a {
+			// 重复或已换发的旧凭据不重新发布，也不触发维护。
+			skipped++
+			continue
+		}
+		imported++
+		if !p.canMaintainLogin(a) {
 			continue
 		}
 
@@ -141,12 +136,15 @@ func (p *Panel) importCockpit(w http.ResponseWriter, r *http.Request) {
 			} else if activated {
 				log.Printf("panel: import global 注册激活 uid=%s 完成", uid)
 			}
+			if !p.canMaintainLogin(a) {
+				continue
+			}
 			if claimed, err := p.cfg.Upstream.ClaimTrial(a); err != nil {
 				log.Printf("panel: import global trial uid=%s: %v", uid, err)
 			} else if claimed {
 				log.Printf("panel: import global trial uid=%s 已领", uid)
 			}
-			if !a.IsEnterprise() {
+			if !a.IsEnterprise() && p.canMaintainLogin(a) {
 				if err := p.cfg.Upstream.DailyCheckin(a); err != nil {
 					if upstream.IsAlreadyCheckin(err) {
 						p.cfg.Pool.NoteCheckinDone(uid)
@@ -164,11 +162,12 @@ func (p *Panel) importCockpit(w http.ResponseWriter, r *http.Request) {
 				log.Printf("panel: import checkin uid=%s: %v", uid, err)
 			}
 		}
-		if rm, tt, err := p.cfg.Upstream.UserResource(a); err == nil {
-			p.cfg.Pool.ReenableIfCredits(uid, rm, tt)
+		if !p.canMaintainLogin(a) {
+			continue
 		}
-
-		imported++
+		if rm, tt, err := p.cfg.Upstream.UserResource(a); err == nil {
+			p.cfg.Pool.ApplyBalance(a, pool.CreditsSnapshot{Remain: rm, Total: tt})
+		}
 	}
 
 	total = len(accounts)

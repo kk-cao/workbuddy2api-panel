@@ -151,21 +151,30 @@ func TestBalanceProbeNonAuthDoesNotRefresh(t *testing.T) {
 
 func TestAuthHealBackoffOnlyOnSuccess(t *testing.T) {
 	s := New(Config{})
-	if !s.allowAuthHeal("u1") {
+	if !s.allowAuthHeal("u1", 1) {
 		t.Fatal("首次应允许求证")
 	}
-	s.noteAuthHeal("u1")
-	if s.allowAuthHeal("u1") {
+	s.noteAuthHeal("u1", 1)
+	if s.allowAuthHeal("u1", 1) {
 		t.Fatal("成功后应进入退避窗口")
 	}
 	s.authHealMu.Lock()
-	s.authHealAt["u1"] = time.Now().Add(-authHealBackoff - time.Minute)
+	s.authHealAt["u1"] = authHealStamp{time.Now().Add(-authHealBackoff - time.Minute), 1}
 	s.authHealMu.Unlock()
-	if !s.allowAuthHeal("u1") {
+	if !s.allowAuthHeal("u1", 1) {
 		t.Fatal("窗口过期后应恢复求证")
 	}
-	if !s.allowAuthHeal("u2") {
+	if !s.allowAuthHeal("u2", 1) {
 		t.Fatal("不同账号互不影响")
+	}
+	s.noteAuthHeal("u1", 1)
+	if !s.allowAuthHeal("u1", 2) {
+		t.Fatal("new login inherited old backoff")
+	}
+	s.noteAuthHeal("u1", 2)
+	s.clearAuthHeal("u1", 1)
+	if s.allowAuthHeal("u1", 2) {
+		t.Fatal("old result cleared current backoff")
 	}
 }
 
@@ -252,7 +261,7 @@ func TestBalanceProbe401SessionDeadButUsableBackoffAndLogOnce(t *testing.T) {
 
 	// 窗口过期后：可再次探测 RefreshToken，并开启新一轮退避窗口（跳过日志允许再打 1 条）。
 	s.authHealMu.Lock()
-	s.authHealAt["u1"] = time.Now().Add(-authHealBackoff - time.Minute)
+	s.authHealAt["u1"] = authHealStamp{time.Now().Add(-authHealBackoff - time.Minute), 1}
 	s.authHealMu.Unlock()
 
 	s.RunBalanceRefreshNow()
@@ -319,7 +328,7 @@ func TestBalanceProbe401TrueDeadNotDelayedByBackoff(t *testing.T) {
 func TestLogAuthSkipOnceConcurrent(t *testing.T) {
 	logs := captureLogs(t)
 	s := New(Config{})
-	s.noteAuthHeal("u1")
+	s.noteAuthHeal("u1", 1)
 
 	var wg sync.WaitGroup
 	for i := 0; i < 16; i++ {

@@ -16,6 +16,10 @@ func (e *entry) clearCoolingLocked() {
 
 // An ordinary disable must not replace a platform restriction or its deadline.
 func (p *Pool) disableLocked(e *entry, reason string) {
+	sessionFailure := reason == sessionDeadReason || reason == "refresh session dead"
+	if sessionFailure && e.protected() {
+		return
+	}
 	if isRestrictedReason(reason) {
 		p.setRestrictionLocked(e.a.UID)
 		e.restricted = true
