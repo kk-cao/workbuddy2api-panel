@@ -109,6 +109,7 @@ func TestEnvOverride(t *testing.T) {
 }
 
 func TestBadDuration(t *testing.T) {
+	t.Setenv("WB2A_LISTEN", "127.0.0.1:7863")
 	dir := t.TempDir()
 	fp := filepath.Join(dir, "c.json")
 	os.WriteFile(fp, []byte(`{"cooldown":{"soft_rate":"not-a-duration"}}`), 0o600)
@@ -118,6 +119,7 @@ func TestBadDuration(t *testing.T) {
 }
 
 func TestHardCreditKeyIgnored(t *testing.T) {
+	t.Setenv("WB2A_LISTEN", "127.0.0.1:7863")
 	// 退役的 hard_credit 键作为 JSON 未知字段被自然忽略，不报错。
 	dir := t.TempDir()
 	fp := filepath.Join(dir, "c.json")
@@ -169,6 +171,7 @@ func TestNewPoolConfigDefaults(t *testing.T) {
 }
 
 func TestPoolConfigParsedFromFile(t *testing.T) {
+	t.Setenv("WB2A_LISTEN", "127.0.0.1:7863")
 	dir := t.TempDir()
 	fp := filepath.Join(dir, "c.json")
 	os.WriteFile(fp, []byte(`{
@@ -213,6 +216,7 @@ func TestPoolConfigParsedFromFile(t *testing.T) {
 }
 
 func TestSoftRateMaxParsedFromFile(t *testing.T) {
+	t.Setenv("WB2A_LISTEN", "127.0.0.1:7863")
 	dir := t.TempDir()
 	fp := filepath.Join(dir, "c.json")
 	os.WriteFile(fp, []byte(`{"cooldown":{"soft_rate":"5m","soft_rate_max":"45m"}}`), 0o600)
@@ -229,6 +233,7 @@ func TestSoftRateMaxParsedFromFile(t *testing.T) {
 }
 
 func TestLegacyConfigKeepsPreferExpiringEnabled(t *testing.T) {
+	t.Setenv("WB2A_LISTEN", "127.0.0.1:7863")
 	dir := t.TempDir()
 	fp := filepath.Join(dir, "c.json")
 	os.WriteFile(fp, []byte(`{"pool":{"idle_weight_max":3}}`), 0o600)
@@ -242,6 +247,7 @@ func TestLegacyConfigKeepsPreferExpiringEnabled(t *testing.T) {
 }
 
 func TestNegativeExpiringSoonClampsToDisabled(t *testing.T) {
+	t.Setenv("WB2A_LISTEN", "127.0.0.1:7863")
 	dir := t.TempDir()
 	fp := filepath.Join(dir, "c.json")
 	os.WriteFile(fp, []byte(`{"pool":{"expiring_soon":"-1h"}}`), 0o600)
@@ -255,6 +261,7 @@ func TestNegativeExpiringSoonClampsToDisabled(t *testing.T) {
 }
 
 func TestSoftRateMaxEmptyFallsBackToDefault(t *testing.T) {
+	t.Setenv("WB2A_LISTEN", "127.0.0.1:7863")
 	// 键缺席 → Default() 的 2h 保留（空串无法 ParseDuration）。
 	dir := t.TempDir()
 	fp := filepath.Join(dir, "c.json")
@@ -269,6 +276,7 @@ func TestSoftRateMaxEmptyFallsBackToDefault(t *testing.T) {
 }
 
 func TestBadSoftRateMax(t *testing.T) {
+	t.Setenv("WB2A_LISTEN", "127.0.0.1:7863")
 	dir := t.TempDir()
 	fp := filepath.Join(dir, "c.json")
 	os.WriteFile(fp, []byte(`{"cooldown":{"soft_rate_max":"oops"}}`), 0o600)
@@ -278,6 +286,7 @@ func TestBadSoftRateMax(t *testing.T) {
 }
 
 func TestBadBreakerCooldown(t *testing.T) {
+	t.Setenv("WB2A_LISTEN", "127.0.0.1:7863")
 	dir := t.TempDir()
 	fp := filepath.Join(dir, "c.json")
 	os.WriteFile(fp, []byte(`{"pool":{"breaker_cooldown":"oops"}}`), 0o600)
@@ -304,6 +313,7 @@ func TestUpstreamTimeoutDefaults(t *testing.T) {
 }
 
 func TestUpstreamHeaderFallsBackToTimeout(t *testing.T) {
+	t.Setenv("WB2A_LISTEN", "127.0.0.1:7863")
 	// 只设 timeout_seconds：header 回落同值，idle 回落 300。
 	dir := t.TempDir()
 	fp := filepath.Join(dir, "c.json")
@@ -321,6 +331,7 @@ func TestUpstreamHeaderFallsBackToTimeout(t *testing.T) {
 }
 
 func TestUpstreamExplicitHeaderIdle(t *testing.T) {
+	t.Setenv("WB2A_LISTEN", "127.0.0.1:7863")
 	dir := t.TempDir()
 	fp := filepath.Join(dir, "c.json")
 	os.WriteFile(fp, []byte(`{"upstream":{"timeout_seconds":120,"header_timeout_seconds":30,"idle_timeout_seconds":600}}`), 0o600)
@@ -337,6 +348,7 @@ func TestUpstreamExplicitHeaderIdle(t *testing.T) {
 }
 
 func TestUpstreamEnvOverride(t *testing.T) {
+	t.Setenv("WB2A_LISTEN", "127.0.0.1:7863")
 	t.Setenv("WB2A_HEADER_TIMEOUT_SECONDS", "45")
 	t.Setenv("WB2A_IDLE_TIMEOUT_SECONDS", "900")
 	c, err := Load("")
@@ -353,6 +365,7 @@ func TestUpstreamEnvOverride(t *testing.T) {
 
 // TestRetiredTravelIntervalKeyIgnored 退役的 travel_interval_minutes 键按未知字段忽略，不报错。
 func TestRetiredTravelIntervalKeyIgnored(t *testing.T) {
+	t.Setenv("WB2A_LISTEN", "127.0.0.1:7863")
 	dir := t.TempDir()
 	fp := filepath.Join(dir, "c.json")
 	os.WriteFile(fp, []byte(`{"schedule":{"travel_interval_minutes":15,"checkin_hours":[9]}}`), 0o600)
@@ -389,6 +402,7 @@ func TestScheduleEnabledByDefault(t *testing.T) {
 
 // Keep daily check-in and token maintenance from older configurations.
 func TestScheduleLegacyConfigKeepsRunning(t *testing.T) {
+	t.Setenv("WB2A_LISTEN", "127.0.0.1:7863")
 	dir := t.TempDir()
 	fp := filepath.Join(dir, "c.json")
 	os.WriteFile(fp, []byte(`{"schedule":{"checkin_hours":[9,21],"keepalive_hours":[22]}}`), 0o600)
@@ -417,6 +431,7 @@ func TestScheduleLegacyConfigKeepsRunning(t *testing.T) {
 // TestScheduleExplicitDisable 显式 checkin_enabled=false 即可真正关掉签到
 // （issue #27 边界：此前无论怎么配小时都关不掉）。
 func TestScheduleExplicitDisable(t *testing.T) {
+	t.Setenv("WB2A_LISTEN", "127.0.0.1:7863")
 	dir := t.TempDir()
 	fp := filepath.Join(dir, "c.json")
 	os.WriteFile(fp, []byte(`{"schedule":{"checkin_enabled":false,"keepalive_enabled":false}}`), 0o600)
@@ -438,6 +453,7 @@ func TestScheduleExplicitDisable(t *testing.T) {
 
 // TestScheduleTravelActivityExplicitDisable 显式关闭旅行/活跃上报开关。
 func TestScheduleTravelActivityExplicitDisable(t *testing.T) {
+	t.Setenv("WB2A_LISTEN", "127.0.0.1:7863")
 	dir := t.TempDir()
 	fp := filepath.Join(dir, "c.json")
 	os.WriteFile(fp, []byte(`{"schedule":{"travel_enabled":false,"activity_enabled":false}}`), 0o600)
@@ -463,6 +479,7 @@ func TestScheduleTravelActivityExplicitDisable(t *testing.T) {
 
 // TestScheduleTravelActivityInvalidHoursRejected 旅行/活跃非法小时报错并指向正确开关。
 func TestScheduleTravelActivityInvalidHoursRejected(t *testing.T) {
+	t.Setenv("WB2A_LISTEN", "127.0.0.1:7863")
 	cases := []struct{ body, wantSwitch string }{
 		{`{"schedule":{"travel_hours":[25]}}`, "travel_enabled"},
 		{`{"schedule":{"travel_hours":[-1]}}`, "travel_enabled"},
@@ -485,6 +502,7 @@ func TestScheduleTravelActivityInvalidHoursRejected(t *testing.T) {
 
 // TestScheduleTravelActivityExplicitHours 显式配置旅行/活跃小时。
 func TestScheduleTravelActivityExplicitHours(t *testing.T) {
+	t.Setenv("WB2A_LISTEN", "127.0.0.1:7863")
 	dir := t.TempDir()
 	fp := filepath.Join(dir, "c.json")
 	os.WriteFile(fp, []byte(`{"schedule":{"travel_hours":[9,21],"activity_hours":[11]}}`), 0o600)
@@ -502,6 +520,7 @@ func TestScheduleTravelActivityExplicitHours(t *testing.T) {
 
 // TestScheduleDisableKeepsExplicitHours 禁用不擦除用户配置的小时（便于原样恢复）。
 func TestScheduleDisableKeepsExplicitHours(t *testing.T) {
+	t.Setenv("WB2A_LISTEN", "127.0.0.1:7863")
 	dir := t.TempDir()
 	fp := filepath.Join(dir, "c.json")
 	os.WriteFile(fp, []byte(`{"schedule":{"checkin_enabled":false,"checkin_hours":[10,14]}}`), 0o600)
@@ -519,6 +538,7 @@ func TestScheduleDisableKeepsExplicitHours(t *testing.T) {
 
 // TestScheduleEmptyHoursFallsBackToDefault 空数组 / null / 缺省都视同「未配置」→ 回落默认。
 func TestScheduleEmptyHoursFallsBackToDefault(t *testing.T) {
+	t.Setenv("WB2A_LISTEN", "127.0.0.1:7863")
 	cases := map[string]string{
 		"absent":   `{}`,
 		"empty":    `{"schedule":{}}`,
@@ -559,6 +579,7 @@ func TestScheduleEmptyHoursFallsBackToDefault(t *testing.T) {
 // TestScheduleInvalidHourRejected 非法小时快速失败：指向正确的禁用开关，避免用户
 // 猜测哨兵值（[-1] 之类）被静默当成"改到别的整点"。
 func TestScheduleInvalidHourRejected(t *testing.T) {
+	t.Setenv("WB2A_LISTEN", "127.0.0.1:7863")
 	cases := []struct{ body, wantSwitch string }{
 		{`{"schedule":{"checkin_hours":[25]}}`, "checkin_enabled"},
 		{`{"schedule":{"checkin_hours":[-1]}}`, "checkin_enabled"},
@@ -579,6 +600,7 @@ func TestScheduleInvalidHourRejected(t *testing.T) {
 }
 
 func TestBadSessionTTL(t *testing.T) {
+	t.Setenv("WB2A_LISTEN", "127.0.0.1:7863")
 	dir := t.TempDir()
 	fp := filepath.Join(dir, "c.json")
 	os.WriteFile(fp, []byte(`{"session_sticky":{"ttl":"oops"}}`), 0o600)
@@ -622,6 +644,7 @@ func TestWriteDefault(t *testing.T) {
 }
 
 func TestBalanceRefreshDefaults(t *testing.T) {
+	t.Setenv("WB2A_LISTEN", "127.0.0.1:7863")
 	// Personal mode defaults to 30 minutes, including old 5-minute schedules.
 	c := Default()
 	if err := c.normalize(); err != nil {
@@ -664,6 +687,7 @@ func TestBalanceRefreshDefaults(t *testing.T) {
 // TestPromptDefaultPassthrough 默认 prompt.mode=passthrough（对齐上游：透传客户端
 // 原始 system 是更保守的缺省）；custom 由用户显式选择，此时 PromptText 为内置默认（非空）。
 func TestPromptDefaultPassthrough(t *testing.T) {
+	t.Setenv("WB2A_LISTEN", "127.0.0.1:7863")
 	c, err := Load("")
 	if err != nil {
 		t.Fatal(err)
@@ -676,6 +700,7 @@ func TestPromptDefaultPassthrough(t *testing.T) {
 
 // TestPromptExplicitPassthrough passthrough 模式不加载文本（透传客户端原始 system）。
 func TestPromptExplicitPassthrough(t *testing.T) {
+	t.Setenv("WB2A_LISTEN", "127.0.0.1:7863")
 	dir := t.TempDir()
 	fp := filepath.Join(dir, "c.json")
 	os.WriteFile(fp, []byte(`{"prompt":{"mode":"passthrough"}}`), 0o600)
@@ -693,6 +718,7 @@ func TestPromptExplicitPassthrough(t *testing.T) {
 
 // TestPromptInvalidMode 非法 mode 启动报错。
 func TestPromptInvalidMode(t *testing.T) {
+	t.Setenv("WB2A_LISTEN", "127.0.0.1:7863")
 	dir := t.TempDir()
 	fp := filepath.Join(dir, "c.json")
 	os.WriteFile(fp, []byte(`{"prompt":{"mode":"bogus"}}`), 0o600)
@@ -703,6 +729,7 @@ func TestPromptInvalidMode(t *testing.T) {
 
 // TestPromptFileMissing 文件路径非空但不存在 → 启动报错（fail fast）。
 func TestPromptFileMissing(t *testing.T) {
+	t.Setenv("WB2A_LISTEN", "127.0.0.1:7863")
 	dir := t.TempDir()
 	fp := filepath.Join(dir, "c.json")
 	os.WriteFile(fp, []byte(`{"prompt":{"mode":"custom","file":"/nonexistent/p.md"}}`), 0o600)
@@ -713,6 +740,7 @@ func TestPromptFileMissing(t *testing.T) {
 
 // TestPromptFileOverride 自定义 file 覆盖内置默认。
 func TestPromptFileOverride(t *testing.T) {
+	t.Setenv("WB2A_LISTEN", "127.0.0.1:7863")
 	dir := t.TempDir()
 	pf := filepath.Join(dir, "my.md")
 	want := "我的自定义人格入口"
@@ -735,6 +763,7 @@ func TestPromptFileOverride(t *testing.T) {
 
 // TestPromptEnvOverride env 覆盖 prompt.mode 与 prompt.file。
 func TestPromptEnvOverride(t *testing.T) {
+	t.Setenv("WB2A_LISTEN", "127.0.0.1:7863")
 	t.Setenv("WB2A_PROMPT_MODE", "passthrough")
 	c, err := Load("")
 	if err != nil {
@@ -765,6 +794,7 @@ func TestPromptLegacyConfigNoImpact(t *testing.T) {
 // TestUpstreamUserAgentConfig 配置 upstream.user_agent 与 env WB2A_USER_AGENT 均生效，
 // 缺省空串保持现状（headers 层回落到 clientUA）。
 func TestUpstreamUserAgentConfig(t *testing.T) {
+	t.Setenv("WB2A_LISTEN", "127.0.0.1:7863")
 	// JSON 配置
 	dir := t.TempDir()
 	fp := filepath.Join(dir, "c.json")
@@ -859,6 +889,7 @@ func TestServerReadTimeout(t *testing.T) {
 }
 
 func TestScheduleJitterSpreadDefaultsAndBounds(t *testing.T) {
+	t.Setenv("WB2A_LISTEN", "127.0.0.1:7863")
 	c, err := Load("")
 	if err != nil {
 		t.Fatal(err)

@@ -18,6 +18,12 @@
 
 ---
 
+## 1.14.0-rc.8 的部署检查
+
+- 非回环监听需要配置推理密钥。启动和面板保存都会按环境变量覆盖后的实际配置检查，拒绝空值、纯空白和示例值 `test_key`。可以在 `config.json` 中设置 `api_key`，或向容器传入 `WB2A_API_KEY`。已设置独立密钥的实例无需换钥。管理密钥单独配置。没有有效推理密钥时，`localhost` 固定绑定 `127.0.0.1`，仅使用 IPv6 时请显式填写 `[::1]:7863`。
+- 左侧版本号旁显示当前程序的 Git 提交短号。没有可核验的干净 Git 构建信息时只显示版本号。
+- 此项安全更新参考 [社区维护分支的修复](https://github.com/misakano7545/workbuddy2api-panel/commit/bca97c33b9363ebfb14c11620078f3b87ceb6195)。本分支不提供账号凭据导出功能。
+
 ## 账号保护更新（CN 和 Global）
 
 - 聊天和搜索遇到鉴权拒绝会结束当前请求，不会用其他账号重发。普通 401 让该登录暂停 60 秒。首次拒绝前已发出的请求即使迟到，也只累计一次连败。显式等待期限仍然有效。其他账号、区域与新请求按各自状态处理。
@@ -284,7 +290,7 @@ CI 会自动构建多架构镜像（`amd64` / `arm64`）并发布到 GHCR，`git
 ```bash
 # 1. 准备配置与数据目录
 mkdir -p auths data && cp config.example.json config.json
-#    建议编辑 config.json 设置 api_key（请勿把已存在的配置项留空）
+#    请在 config.json 里将 api_key 示例值换成独立生成的随机密钥。
 
 # 2. 拉取并运行
 docker run -d --name workbuddy2api \
@@ -311,7 +317,7 @@ cd workbuddy2api-panel
 
 # 2. 准备配置（compose 挂载此文件，缺失会导致容器启动失败）
 cp config.example.json config.json
-#    建议编辑 config.json 设置 api_key（请勿把已存在的配置项留空）
+#    请在 config.json 里将 api_key 示例值换成独立生成的随机密钥。
 
 # 3. 启动（首次会构建镜像，约 1-2 分钟）
 docker compose up -d --build
@@ -419,7 +425,7 @@ curl -s http://localhost:7863/v1/search/messages \
 | 字段 | 默认 | 说明 |
 |---|---|---|
 | `listen` | `:7863` | HTTP 监听地址 |
-| `api_key` | 空 | 网关鉴权密钥；**空 = 不鉴权直接放行**（公网必须设置） |
+| `api_key` | 空 | 推理密钥。只有回环监听允许空值或公开示例值。 |
 | `auth_dir` | `./auths` | 账号凭证目录 |
 | `state_file` | `./data/state.json` | 账号池状态持久化文件 |
 | `dns_servers` | 空 | **出站解析**用的 DNS 服务器（数组，按顺序试，都用不上才报错）；空 = 系统解析器。/etc/resolv.conf 不存在或不可用的环境（Android、精简容器）必须显式配，否则 Go 解析器会退回 `127.0.0.1:53`，查任何域名都变成"连本机 53 端口"（`dial tcp: lookup ... on [::1]:53: connection refused`）。只换 `Transport.DialContext`，不动超时与连接池 |
@@ -969,7 +975,7 @@ python3 scripts/probe_max_tokens.py   --base http://127.0.0.1:7863/v1 --key sk-x
 
 ### 2. 网络暴露与日志敏感度
 
-- 默认监听 `:7863`，compose 暴露 `0.0.0.0:7863`，**无内置 TLS**；公网部署必须设置 `api_key`，建议前置反代 / 内网
+- 默认监听 `:7863`，Compose 会映射宿主机端口，**无内置 TLS**。非回环监听必须设置独立推理密钥，建议限制在可信内网。
 - 请求日志字段：序号 / 模型 / 模式 / 状态码 / **uid 前 8 位** / TTFB / token 数——**不含** `accessToken` / `refreshToken` / `api_key` 明文（不读取 `Authorization` 头）
 - 日志写 **stdout / stderr**（容器内进入 `docker logs`），代码无任何落盘日志文件
 

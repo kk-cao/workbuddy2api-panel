@@ -34,7 +34,7 @@ import (
 )
 
 // appVersion 网关版本（fork 版：面板 + 任务体系），透出到 /panel/api/overview。
-const appVersion = "1.14.0-rc.7"
+const appVersion = "1.14.0-rc.8"
 
 // usagePathFor 由 state 文件路径推出用量文件路径：同目录、文件名 usage.json。
 // 这样 config 里改 state_file 时用量数据跟着走，不需要额外配置项。
@@ -338,6 +338,7 @@ func main() {
 		RedisMode:   redisMode,
 		StickyCount: sessCount,
 		Version:     appVersion,
+		Revision:    buildRevision(),
 		// 模型上限探测数据（scripts/probe_max_tokens.py --panel-out 写入）：
 		// 与 state 文件同目录，缺省 data/output_probes.json。
 		ProbeFile:  stateSibling(cfg.StateFile, "output_probes.json"),
@@ -523,12 +524,10 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 	}
 
 	// Preserve environment overrides across otherwise unrelated saves.
-	applyEnv(oldCfg)
-	applyEnv(newCfg)
-	if err := oldCfg.normalize(); err != nil {
+	if err := oldCfg.prepareRuntime(); err != nil {
 		return nil, err
 	}
-	if err := newCfg.normalize(); err != nil {
+	if err := newCfg.prepareRuntime(); err != nil {
 		return nil, err
 	}
 	if newCfg.APIKey != oldCfg.APIKey {

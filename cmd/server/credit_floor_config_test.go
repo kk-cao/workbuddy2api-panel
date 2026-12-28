@@ -21,6 +21,7 @@ func TestCreditFloorDefault(t *testing.T) {
 
 // TestCreditFloorParsedFromFile 显式配置覆盖默认。
 func TestCreditFloorParsedFromFile(t *testing.T) {
+	t.Setenv("WB2A_LISTEN", "127.0.0.1:7863")
 	dir := t.TempDir()
 	fp := filepath.Join(dir, "c.json")
 	os.WriteFile(fp, []byte(`{"pool":{"credit_floor":100}}`), 0o600)
@@ -35,6 +36,7 @@ func TestCreditFloorParsedFromFile(t *testing.T) {
 
 // TestCreditFloorNegativeClamped 负值钳 0（非法即关闭，不报错：老配置误写不炸启动）。
 func TestCreditFloorNegativeClamped(t *testing.T) {
+	t.Setenv("WB2A_LISTEN", "127.0.0.1:7863")
 	dir := t.TempDir()
 	fp := filepath.Join(dir, "c.json")
 	os.WriteFile(fp, []byte(`{"pool":{"credit_floor":-5}}`), 0o600)

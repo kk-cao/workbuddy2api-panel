@@ -38,6 +38,7 @@ func TestRegionStrategyConfigCompatibility(t *testing.T) {
 }
 
 func TestSaveRegionSchedulingHotAppliesAndRejectsInvalid(t *testing.T) {
+	t.Setenv("WB2A_LISTEN", "127.0.0.1:7863")
 	fp := filepath.Join(t.TempDir(), "config.json")
 	original := []byte(`{"pool":{"strategy":{"international":"sequential_exhaust"}},"custom":"keep"}`)
 	if err := os.WriteFile(fp, original, 0600); err != nil {

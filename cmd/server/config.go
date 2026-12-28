@@ -6,6 +6,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -20,7 +22,7 @@ import (
 // Config 顶层配置。
 type Config struct {
 	Listen    string `json:"listen"`     // ":7863"
-	APIKey    string `json:"api_key"`    // 空 = 不鉴权
+	APIKey    string `json:"api_key"`    // 非回环监听必须设置，拒绝公开示例值
 	AuthDir   string `json:"auth_dir"`   // ./auths
 	StateFile string `json:"state_file"` // ./data/state.json
 	// DNSServers 出站解析用的 DNS 服务器（空 = 系统解析器）；也可用 WB2A_DNS 覆盖。
@@ -367,11 +369,35 @@ func Load(path string) (*Config, error) {
 			return nil, err
 		}
 	}
-	applyEnv(c)
-	if err := c.normalize(); err != nil {
+	if err := c.prepareRuntime(); err != nil {
 		return nil, err
 	}
 	return c, nil
+}
+
+// Startup and panel writes must validate the same effective address and key.
+// Parsing the raw file alone would reject valid environment-based deployments.
+func (c *Config) prepareRuntime() error {
+	applyEnv(c)
+	if err := c.normalize(); err != nil {
+		return err
+	}
+	key := strings.TrimSpace(c.APIKey)
+	if key != "" && !strings.EqualFold(key, "test_key") {
+		return nil
+	}
+	host, port, err := net.SplitHostPort(c.Listen)
+	if err == nil {
+		// With no usable key, even a locally overridden hostname must stay on loopback.
+		if strings.EqualFold(host, "localhost") {
+			c.Listen = net.JoinHostPort("127.0.0.1", port)
+			return nil
+		}
+		if ip, parseErr := netip.ParseAddr(host); parseErr == nil && ip.IsLoopback() {
+			return nil
+		}
+	}
+	return fmt.Errorf("非回环监听需要独立的推理密钥，不能使用空值或示例值。请设置 api_key 或 WB2A_API_KEY，或仅监听 127.0.0.1")
 }
 
 // ParseConfigInto 把 JSON 覆盖到 c 上并 normalize（不做 env、不读文件）。
@@ -394,7 +420,7 @@ func ParseConfig(raw []byte) (*Config, error) {
 // WriteDefault 在 path 落一份推荐配置（首次运行自动生成，双击即开免手工复制样例）。
 // 值取自 Default()（含超时/熔断/签到排程等推荐值），api_key 用 crypto/rand 随机生成：
 // 安全默认优于示例占位符（listen 绑定 0.0.0.0，空 key 会把网关裸暴露给局域网）。
-// 返回生成的 key 供启动日志透出。已存在时经 O_EXCL 原子拒绝，绝不改写用户配置。
+// 返回生成的 key，不写入启动日志。已存在时经 O_EXCL 原子拒绝，绝不改写用户配置。
 func WriteDefault(path string) (string, error) {
 	raw := make([]byte, 18)
 	if _, err := rand.Read(raw); err != nil {

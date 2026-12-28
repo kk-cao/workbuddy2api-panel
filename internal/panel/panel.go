@@ -42,6 +42,7 @@ type Config struct {
 	AdminKey         string // 只用于管理，空值拒绝所有管理 API 请求
 	RedisMode        string // "upstash" / "noop"，仅观测透出
 	Version          string // 面板版本号（展示用）
+	Revision         string // 已验证的构建提交短号，无法确认时为空
 
 	// ConfigPath config.json 路径与加载器（配置页读写用）。
 	// LoadConfig 返回解析后的配置对象（前端展示/校验用，具体类型由 main 注入的闭包决定）；
@@ -268,6 +269,7 @@ func (p *Panel) overview(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"version":         p.cfg.Version,
+		"revision":        p.cfg.Revision,
 		"uptime_sec":      int(time.Since(p.started).Seconds()),
 		"auth_required":   true,
 		"redis_mode":      p.cfg.RedisMode,

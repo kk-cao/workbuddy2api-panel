@@ -13,6 +13,8 @@ services:
     user: "${PUID:-10001}:${PGID:-10001}"
     environment:
       - TZ=Asia/Shanghai
+      # 非回环服务在 config.json 或运行环境中设置独立密钥，空值不覆盖文件。
+      - WB2A_API_KEY=${WB2A_API_KEY:-}
     ports:
       - "7863:7863"
     volumes:

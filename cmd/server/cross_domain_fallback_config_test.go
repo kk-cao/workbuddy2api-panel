@@ -21,6 +21,7 @@ func TestCrossDomainFallbackDefault(t *testing.T) {
 
 // TestCrossDomainFallbackParsedFromFile 显式配置覆盖默认。
 func TestCrossDomainFallbackParsedFromFile(t *testing.T) {
+	t.Setenv("WB2A_LISTEN", "127.0.0.1:7863")
 	dir := t.TempDir()
 	fp := filepath.Join(dir, "c.json")
 	if err := os.WriteFile(fp, []byte(`{"pool":{"cross_domain_fallback":true}}`), 0o600); err != nil {
