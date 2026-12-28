@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -34,7 +35,7 @@ import (
 )
 
 // appVersion 网关版本（fork 版：面板 + 任务体系），透出到 /panel/api/overview。
-const appVersion = "1.14.0-rc.8"
+const appVersion = "1.14.0-rc.9"
 
 // usagePathFor 由 state 文件路径推出用量文件路径：同目录、文件名 usage.json。
 // 这样 config 里改 state_file 时用量数据跟着走，不需要额外配置项。
@@ -142,6 +143,10 @@ func main() {
 	}
 
 	up := upstream.New()
+	if err := up.ConfigureAuthArchive(stateSibling(cfg.StateFile, "auth-events"), cfg.Logging.AuthEventsEnabled); err != nil {
+		log.Print("WARN: 鉴权日志不可用，请检查数据目录权限和占用情况。继续保留内存记录。")
+	}
+	defer up.CloseAuthArchive()
 	up.DirectoryBase = stateSibling(cfg.StateFile, "model-directory")
 
 	// 积分保底的「收费」兜底判据：接上游模型目录的积分倍率表。本地实测台账无观测
@@ -399,7 +404,8 @@ func main() {
 	up.Maintenance = h
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	go sch.Run(ctx)
+	var services sync.WaitGroup
+	services.Go(func() { sch.Run(ctx) })
 	sch.StartBalanceRefresh(ctx, cfg.BalanceRefreshInterval)
 	sch.StartTaskSweep(ctx, cfg.TaskSweepInterval)
 
@@ -409,7 +415,7 @@ func main() {
 	// 会被当成「收费未知」放行并打穿（实测：重启后 2 分钟，97 分的账号打收费
 	// 模型归零；倍率表当时尚未建立）。
 	// 异步执行：不阻塞监听启动；失败仅记日志（下一轮懒触发或本轮重试仍可补上）。
-	go warmModelRates(ctx, up, p)
+	services.Go(func() { warmModelRates(ctx, up, p) })
 
 	srv := &http.Server{
 		Addr:              cfg.Listen,
@@ -426,19 +432,45 @@ func main() {
 		// （长流式生成合法时长可达数分钟，全局 WriteTimeout 会误杀在途 SSE）。
 		IdleTimeout: 120 * time.Second,
 	}
+	// ListenAndServe returns as soon as Shutdown closes the listener. Keep
+	// the archive open until request and background producers have drained.
+	drained := make(chan struct{})
 	go func() {
+		defer close(drained)
 		<-ctx.Done()
-		p.Flush() // 信号触发：先落盘再做优雅停机
+		p.Flush()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_ = srv.Shutdown(shutdownCtx)
+		if err := drainProducers(shutdownCtx, srv, services.Wait, sch.WaitBackground, pn.WaitBackground); err != nil {
+			log.Print("WARN: 停服等待超时，未完成的操作可能没有鉴权记录")
+		}
 	}()
 
 	log.Printf("workbuddy2api listening on %s (api_key=%v)，管理面板 http://127.0.0.1%s/panel/", cfg.Listen, cfg.APIKey != "", panelListenPath(cfg.Listen))
 	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		log.Fatalf("http: %v", err)
 	}
+	<-drained
 	log.Printf("bye")
+}
+
+func drainProducers(ctx context.Context, srv *http.Server, wait ...func()) error {
+	if err := srv.Shutdown(ctx); err != nil {
+		return err
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for _, fn := range wait {
+			fn()
+		}
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // warmModelRates 启动预热各域模型积分倍率表（供积分保底的目录兜底判定）。
@@ -640,7 +672,7 @@ func restartRequiredFields(_ *Config) []string {
 		"upstream.models_probe_ua_cn", "upstream.models_probe_ua_global", "upstream.client_name", "upstream.device_token", "upstream.device_token_file",
 		"upstream.passthrough_ip", "upstream.tls_fingerprint", "cn.chat_base", "upstash",
 		"session_sticky.enabled", "session_sticky.ttl", "session_sticky.gc_interval", "prompt.mode", "prompt.file",
-		"logging.diagnostics_history_enabled", "logging.request_archive_enabled", "logging.request_retention_days", "logging.request_archive_max_mb",
+		"logging.diagnostics_history_enabled", "logging.auth_events_enabled", "logging.request_archive_enabled", "logging.request_retention_days", "logging.request_archive_max_mb",
 		"global.enabled", "global.chat_base", "global.billing_base",
 	}
 }

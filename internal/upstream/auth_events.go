@@ -39,6 +39,9 @@ type authHistory struct {
 	active   atomic.Int64
 	mu       sync.Mutex
 	next     uint64
+	count    int
+	archive  *authArchive
+	stopped  bool
 	entries  [authHistorySize]AuthEvent
 }
 
@@ -63,7 +66,7 @@ func (c *Client) AuthEvents() []AuthEvent {
 	h := &c.history
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	count := min(h.next, authHistorySize)
+	count := uint64(h.count)
 	out := make([]AuthEvent, 0, count)
 	for i := h.next - count; i < h.next; i++ {
 		out = append(out, h.entries[i%authHistorySize])
@@ -141,6 +144,8 @@ func (c *Client) recordAuth(a *auth.Auth, attempt authAttempt, op, source string
 		}
 	case ue != nil && (ue.Kind == ErrSessionDead || ue.Code == 12153):
 		event.Result = "session_invalid"
+	case ue != nil && ue.UnverifiedSession():
+		event.Result = "session_rejected"
 	case IsAuthRejected(err):
 		event.Result = "auth_rejected"
 	default:
@@ -152,6 +157,20 @@ func (c *Client) recordAuth(a *auth.Auth, attempt authAttempt, op, source string
 	event.Sequence = h.next + 1
 	h.entries[h.next%authHistorySize] = event
 	h.next++
+	h.count = min(h.count+1, authHistorySize)
+	if store := h.archive; store != nil && !store.cleanupOnly {
+		if h.stopped {
+			store.lost.Add(1)
+			return
+		}
+		store.pending.Add(1)
+		select {
+		case store.queue <- event:
+		default:
+			store.pending.Add(-1)
+			store.lost.Add(1)
+		}
+	}
 }
 
 // ObserveFrame records the actual HTTP success separately from a refusal

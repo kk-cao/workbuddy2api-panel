@@ -72,6 +72,8 @@ type Config struct {
 
 // Scheduler 调度器。
 type Scheduler struct {
+	background sync.WaitGroup
+
 	cfg Config
 
 	// mu/adoptTried 领养当日失败记录：uid → 自然日（CST）。门槛未达的账号当日不再重试，
@@ -447,6 +449,9 @@ func (s *Scheduler) waitSlot(ctx context.Context, next time.Time, step time.Dura
 	}
 }
 
+// WaitBackground is called after cancellation and after Run has returned.
+func (s *Scheduler) WaitBackground() { s.background.Wait() }
+
 // Run 主循环，阻塞直到 ctx 取消。
 // Reconfigure 触发 rearmSchedule 时提前唤醒重算（新时点/开关立即生效）。
 func (s *Scheduler) Run(ctx context.Context) {
@@ -499,7 +504,9 @@ func (s *Scheduler) runBatch(ctx context.Context, kinds []taskKind) {
 			continue
 		}
 		wg.Add(1)
+		s.background.Add(1)
 		go func(k taskKind) {
+			defer s.background.Done()
 			defer wg.Done()
 			if spread && k < taskKindCount {
 				defer s.spreadRunning[k].Store(false)
@@ -895,7 +902,9 @@ func (s *Scheduler) readBalance(a *auth.Auth, heal bool) (bool, error) {
 // StartBalanceRefresh keeps the timer available for hot reloads even when initially disabled.
 func (s *Scheduler) StartBalanceRefresh(ctx context.Context, interval time.Duration) {
 	s.balanceInterval.Store(int64(max(interval, 0)))
+	s.background.Add(1)
 	go func() {
+		defer s.background.Done()
 		if interval > 0 {
 			s.refreshBalances(ctx, true)
 		}
@@ -936,7 +945,9 @@ func (s *Scheduler) StartBalanceRefresh(ctx context.Context, interval time.Durat
 // StartTaskSweep 默认暂停，显式开启时才安排下一次扫描。
 func (s *Scheduler) StartTaskSweep(ctx context.Context, interval time.Duration) {
 	s.sweepInterval.Store(int64(max(interval, 0)))
+	s.background.Add(1)
 	go func() {
+		defer s.background.Done()
 		var logged time.Duration
 		for {
 			cur := time.Duration(s.sweepInterval.Load())

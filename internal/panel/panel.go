@@ -73,6 +73,8 @@ type Config struct {
 // Panel 管理面板 handler。挂载方式：外层 mux Handle("/panel/", panel)，
 // 本 mux 的 pattern 均带 /panel 前缀（外层不做前缀剥离）。
 type Panel struct {
+	background sync.WaitGroup
+
 	cfg               Config
 	mux               *http.ServeMux
 	configMu          sync.Mutex
@@ -140,6 +142,9 @@ type loginSession struct {
 	expiry     *time.Timer
 	processing bool // 防并发 poll 重复落盘
 }
+
+// WaitBackground is called after HTTP and scheduled task submission has stopped.
+func (p *Panel) WaitBackground() { p.background.Wait() }
 
 // New 构建面板。
 func New(cfg Config) *Panel {
@@ -310,7 +315,35 @@ func (p *Panel) balanceRefreshedAt() time.Time {
 // Keep the redacted diagnostic export independent of raw application logs.
 func (p *Panel) authEvents(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, http.StatusOK, map[string]any{"events": p.cfg.Upstream.AuthEvents()})
+	up := p.cfg.Upstream
+	q := r.URL.Query()
+	if q.Get("archive") != "1" {
+		writeJSON(w, http.StatusOK, map[string]any{"events": up.AuthEvents(), "archive": up.AuthArchiveStatus()})
+		return
+	}
+	limit := 100
+	var before uint64
+	var err error
+	if v := q.Get("limit"); v != "" {
+		limit, err = strconv.Atoi(v)
+		if err != nil || limit < 1 || limit > 200 {
+			writeErr(w, http.StatusBadRequest, "invalid limit")
+			return
+		}
+	}
+	if v := q.Get("before"); v != "" {
+		before, err = strconv.ParseUint(v, 10, 53)
+		if err != nil || before == 0 {
+			writeErr(w, http.StatusBadRequest, "invalid cursor")
+			return
+		}
+	}
+	events, more, err := up.ReadAuthArchive(limit, before)
+	if err != nil {
+		writeErr(w, http.StatusServiceUnavailable, "auth event history unavailable")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"events": events, "archive": up.AuthArchiveStatus(), "more": more})
 }
 
 // logsHandler 返回日志环形缓冲快照（时间升序，含频道标记 chat/task/sys）。
@@ -738,7 +771,7 @@ func (p *Panel) checkinAll(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotImplemented, "scheduler not available")
 		return
 	}
-	go p.cfg.Scheduler.RunCheckinNow()
+	p.background.Go(p.cfg.Scheduler.RunCheckinNow)
 	log.Printf("panel: 手动全量签到已触发（含猫猫旅行）")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "started": true})
 }
@@ -749,7 +782,7 @@ func (p *Panel) travelAll(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotImplemented, "scheduler not available")
 		return
 	}
-	go p.cfg.Scheduler.RunTravelNow()
+	p.background.Go(p.cfg.Scheduler.RunTravelNow)
 	log.Printf("panel: 手动全量旅行巡检已触发")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "started": true})
 }
@@ -760,7 +793,7 @@ func (p *Panel) activityAll(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotImplemented, "scheduler not available")
 		return
 	}
-	go p.cfg.Scheduler.RunActivityNow()
+	p.background.Go(p.cfg.Scheduler.RunActivityNow)
 	log.Printf("panel: 手动全量活跃上报已触发")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "started": true})
 }
@@ -771,7 +804,7 @@ func (p *Panel) keepaliveAll(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotImplemented, "scheduler not available")
 		return
 	}
-	go p.cfg.Scheduler.RunKeepaliveNow()
+	p.background.Go(p.cfg.Scheduler.RunKeepaliveNow)
 	log.Printf("panel: 手动全量保活已触发")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "started": true})
 }

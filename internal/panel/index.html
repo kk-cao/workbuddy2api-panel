@@ -215,6 +215,13 @@ label.fld > .hint { display: block; font-size: 11.5px; color: var(--ink-3); marg
 
 /* ── 账号表（签名元素：健康色条 + 积分量条）───────────────────────── */
 .tbl-wrap { overflow-x: auto; }
+#authTable { overflow: auto; max-height: min(52vh, 470px); }
+.auth-history { width: 100%; border-collapse: collapse; font-size: 12px; white-space: nowrap; text-align: left; }
+.auth-history th, .auth-history td { padding: 9px 13px; border-top: 1px solid var(--line-soft); }
+.auth-history th { position: sticky; top: 0; background: var(--surface-2); color: var(--ink-2); }
+.auth-history td:first-child, .auth-history td:last-child { font-family: var(--mono); }
+.auth-history tr:hover { background: var(--surface-2); }
+#authStorage { margin-bottom: 4px; font-size: 12px; color: var(--ink-2); }
 .acc { width: 100%; border-collapse: collapse; font-size: 13px; min-width: 640px; }
 .acc th {
   text-align: left; font-weight: 500; font-size: 11.5px; color: var(--ink-3);
@@ -1357,6 +1364,24 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
 
     <!-- 日志 -->
     <section class="view" id="view-logs" hidden>
+      <div class="box" id="authHistoryBox">
+        <header>
+          <h3>鉴权与续期</h3>
+          <span class="grow"></span>
+          <button type="button" class="xs" id="btnAuthOlder" hidden>更早记录</button>
+          <button type="button" class="xs" id="btnAuthHistory">查看记录</button>
+        </header>
+        <div class="pad">
+          <div class="note" id="authStorage" role="status">按需读取两区已保存记录</div>
+          <div class="hint">保留 14 天，两区合计最多 10 MB。每 30 秒或满 64 条写入，账号代号重启后会变化。</div>
+        </div>
+        <div id="authTable" class="req-wrap" hidden>
+          <table class="auth-history">
+            <thead><tr><th>时间</th><th>区域</th><th>操作</th><th>来源</th><th>结果</th><th>HTTP</th><th>业务码</th><th>等待</th><th>账号代号</th></tr></thead>
+            <tbody id="authRows"></tbody>
+          </table>
+        </div>
+      </div>
       <div class="box diag" id="diagBox">
         <header>
           <h3>请求诊断</h3>

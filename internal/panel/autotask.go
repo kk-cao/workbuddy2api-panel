@@ -1397,10 +1397,10 @@ func (p *Panel) accountTaskAutoAll(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Minute)
 	defer cancel()
 	done := make(chan []map[string]any, 1)
-	go func() {
+	p.background.Go(func() {
 		defer p.unlockAccount(uid) // 流水线真正结束（而非 HTTP 超时返回）才放锁
 		done <- p.runAutoAll(a)
-	}()
+	})
 	select {
 	case results := <-done:
 		log.Printf("panel: 一键完成可自动任务 uid=%s 共 %d 项", uid, len(results))

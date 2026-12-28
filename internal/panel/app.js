@@ -1275,6 +1275,64 @@ $('diagBox').addEventListener('click', e => {
   }
 });
 
+// Disk history is read on demand only. Keep it out of the five-second log poll.
+let authCursor = 0;
+async function showAuthHistory(before = 0) {
+  const refresh = $('btnAuthHistory'), older = $('btnAuthOlder');
+  if (!refresh || refresh.disabled) return;
+  const status = $('authStorage'), body = $('authRows'), attempt = keyAttempt;
+  refresh.disabled = older.disabled = true;
+  status.textContent = '正在读取…';
+  try {
+    const page = await api('auth-events?archive=1&limit=100' + (before ? '&before=' + before : ''));
+    if (attempt !== keyAttempt) return;
+    const a = page.archive || {}, rows = page.events || [];
+    const notes = a.enabled ? ['已用 ' + ((a.budget_bytes || a.bytes) / 1000000).toFixed(3) + ' / 10 MB'] : ['未开启归档'];
+    if (a.pending) notes.push(a.pending + ' 条待写入');
+    if (a.dropped) notes.push('本次运行未保存 ' + a.dropped + ' 条');
+    if (a.repairs) notes.push('已处理异常分段 ' + a.repairs + ' 次');
+    if (a.failed) notes.push('写入异常，请检查存储');
+    if (a.enabled && !rows.length) notes.push(before ? '没有更早的记录' : '暂无已保存记录');
+    status.textContent = notes.join(' · ');
+    const results = {
+      renewed: '续期成功', identity_mismatch: '身份不符', write_failed: '换发保存失败',
+      busy: '正在续期', replay_blocked: '阻止重复续期', credential_changed: '登录已更换',
+      deferred: '按要求等待', local_stop: '本地暂停', incomplete: '响应不完整',
+      unconfirmed: '结果待核实', restricted: '账号受限', rate_limited: '限流',
+      not_sent: '未发出', session_invalid: '会话失效', session_rejected: '登录需核实', auth_rejected: '鉴权被拒',
+      refused: '请求被拒', invalid_grant: '授权无效', revoked: '续期凭据撤销',
+      expired: '续期凭据过期', gateway401: '网关拒绝', '12153': '登录需核实'
+    };
+    const operations = {
+      chat: '聊天', search: '搜索', refresh: '续期', balance: '余额', checkin: '签到',
+      models: '模型目录', models_extra: '补充目录', profile: '账号资料',
+      gift: '礼包', compensation: '补偿', activity: '活动', tasks: '任务', package_details: '套餐'
+    };
+    const sources = { dispatch: '请求前', keepalive: '保活', balance: '余额检查', manual: '手动',
+      frame: '流内', http: 'HTTP', identity: '身份检查' };
+    body.innerHTML = rows.map(e => {
+      const t = new Date(e.observed);
+      const when = fmtLocalDateTime(t) + ':' + String(t.getSeconds()).padStart(2, '0');
+      const cells = [when, e.region === 'global' ? '国际' : e.region === 'cn' ? '国内' : '—',
+        operations[e.operation] || e.operation, sources[e.source] || e.source,
+        results[e.result] || e.result, e.http || '—', e.code || '—', e.wait_ms ? e.wait_ms + ' ms' : '—', e.account || '—'];
+      return '<tr>' + cells.map(v => '<td>' + esc(v) + '</td>').join('') + '</tr>';
+    }).join('');
+    $('authTable').hidden = !rows.length;
+    authCursor = page.more && rows.length ? rows[rows.length - 1].sequence : 0;
+    older.hidden = !authCursor;
+    refresh.textContent = before ? '回到最新' : '刷新记录';
+  } catch (_) {
+    body.textContent = '';
+    $('authTable').hidden = older.hidden = true;
+    status.textContent = '无法读取鉴权记录，请检查日志目录和管理权限';
+  } finally {
+    refresh.disabled = older.disabled = false;
+  }
+}
+if ($('btnAuthHistory')) $('btnAuthHistory').onclick = () => showAuthHistory();
+if ($('btnAuthOlder')) $('btnAuthOlder').onclick = () => showAuthHistory(authCursor);
+
 async function loadLogs() {
   loadDiagnostics();
   const box = $('logBox');

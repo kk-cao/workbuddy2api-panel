@@ -315,7 +315,7 @@ func (p *Panel) startGrowthQueue(concurrency int, growth, scheduled bool) (start
 	seq = q.seq
 	q.mu.Unlock()
 
-	go p.runQueueItems(accts, items, concurrency, scheduled)
+	p.background.Go(func() { p.runQueueItems(accts, items, concurrency, scheduled) })
 	log.Printf("panel: 队列启动：%d 项（并发 %d，成长 %v）", len(items), concurrency, growth)
 	return true, len(items), seq, ""
 }
