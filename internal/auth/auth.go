@@ -206,7 +206,8 @@ func BackfillRealmFor(a *Auth, realm string) (bool, error) {
 	if a == nil {
 		return false, fmt.Errorf("nil auth")
 	}
-	switch strings.TrimSpace(realm) {
+	realm = strings.TrimSpace(realm)
+	switch realm {
 	case "cn", "global":
 	default:
 		return false, fmt.Errorf("realm must be cn/global, got %q", realm)
@@ -418,6 +419,8 @@ func Parse(raw []byte) (*Auth, error) {
 	if strings.TrimSpace(a.AccessToken) == "" {
 		return nil, fmt.Errorf("parse_error: missing accessToken")
 	}
+	// Normalize both wire formats before any region gate sees the stored value.
+	a.realm = strings.TrimSpace(a.realm)
 	rawExpires := a.ExpiresAt
 	a.ExpiresAt = normalizeExpiresAt(a.ExpiresAt)
 	if len(sealed) > 0 {
