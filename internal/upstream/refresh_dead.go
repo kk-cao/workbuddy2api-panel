@@ -27,7 +27,7 @@ func RefreshDeadKind(err error) string {
 	hasUE := errors.As(err, &ue)
 	raw, msg := "", ""
 	if hasUE {
-		if ue.Status >= 500 {
+		if ue.Status >= 500 || ue.UnverifiedSession() {
 			return "unknown"
 		}
 		raw, msg = ue.Msg, refreshErrorText(ue)
@@ -149,7 +149,7 @@ var reRevocation = regexp.MustCompile(`(?im)^[ \t]*(?:code=\d+ msg=)?(?:12153:[ 
 // Only a complete token exchange error can quarantine a credential.
 func IsRevokedRefresh(err error) bool {
 	var ue *Error
-	if !errors.As(err, &ue) || ue.LocalStop || ue.restricted || ue.Kind == ErrWafBlock ||
+	if !errors.As(err, &ue) || ue.LocalStop || ue.UnverifiedSession() || ue.restricted || ue.Kind == ErrWafBlock ||
 		ue.Kind == ErrSoftRate || ue.Kind == ErrAccountFault || ue.Kind == ErrChannelRefused ||
 		ue.Code == 429 || ue.Code == 11140 || ue.Code == 11128 {
 		return false

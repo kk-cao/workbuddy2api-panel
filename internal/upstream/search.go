@@ -153,6 +153,7 @@ func (c *Client) Search(ctx context.Context, a *auth.Auth, query string, maxResu
 	attempt := c.beginAttempt()
 	defer c.endAttempt()
 	out, err := c.doSearch(req)
+	c.guardSessionDenial(a, req, err)
 	if err != nil {
 		c.recordAuth(a, attempt, OpSearch, "http", 0, err)
 	}

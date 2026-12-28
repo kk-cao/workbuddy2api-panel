@@ -278,7 +278,8 @@ type entry struct {
 	// renewDead 不可续期标记。已撤销凭据通过独立的 account_stops 恢复。
 	renewDead     bool
 	renewDeadKind string
-	verifyLogin   bool // rejected/uncertain credentials, reset only by a replacement login
+	verifyLogin   bool            // rejected/uncertain credentials, reset only by a replacement login
+	sessionChecks map[string]bool // local verification, never an account-wide restriction
 	// stickyFloorLogs 粘性保底解绑 WARN 按 (uid, model, credits) 10 分钟去重限频（运行态，不持久化）。
 	stickyFloorLogs map[stickyFloorLogKey]time.Time
 	// consecutiveFails 连续失败计数（连败降权，issue #114）——「不知道原因的兜底」：

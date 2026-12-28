@@ -35,6 +35,18 @@ func (h *Handler) OperationWait(a *auth.Auth, op string) time.Duration {
 	return h.cfg.Pool.OperationWait(a, op)
 }
 
+func (h *Handler) CheckDeniedSession(a *auth.Auth, bearer string, wait time.Duration) bool {
+	if a == nil || bearer == "" {
+		return false
+	}
+	p := h.cfg.Pool
+	login := p.LoginAttempt(a)
+	if bearer != "Bearer "+a.AccessTokenValue() || !p.LoginCurrent(login) {
+		return true
+	}
+	return p.CheckDeniedSession(login, bearer, wait) || !p.LoginCurrent(login)
+}
+
 func (h *Handler) MaintenanceRefused(a *auth.Auth, e *upstream.Error, restricted bool) {
 	if e != nil && e.Kind == upstream.ErrWafBlock {
 		h.wafIP.noteWaf(a.UID)
@@ -187,6 +199,8 @@ func (h *Handler) stopAuth(login pool.LoginAttempt, ue *upstream.Error) *upstrea
 		h.cfg.Pool.DisableSession(login)
 		stop.Kind = upstream.ErrSessionDead
 		stop.Msg = "upstream session is no longer valid; check account status"
+	} else if ue.SessionDenialHandled() || ue.UnverifiedSession() && h.cfg.Pool.CheckDeniedSession(login, "", ue.RetryAfter) {
+		stop.Msg = "upstream session needs verification"
 	} else {
 		stop.RetryAfter = max(ue.RetryAfter, h.cfg.Pool.HoldUnauthorized(login, ue.RetryAfter))
 		if upstream.IsGatewayPage401(ue) {

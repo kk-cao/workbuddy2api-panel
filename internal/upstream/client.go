@@ -113,11 +113,13 @@ type Error struct {
 	// x-ratelimit-reset 头解析，见 ParseRetryAfter）。零值 = 上游未明示，
 	// 冷却时长回落调用方计算值。挂载点选在 Error 信封：Kind 决定「罚不罚」，
 	// RetryAfter 决定「罚多久」，同为上游响应的一等公民。
-	RetryAfter time.Duration
-	NoRetry    bool   // explicit upstream prohibition, independent of error class
-	LocalStop  bool   // no network attempt, never feed a refusal back into the pool
-	Operation  string // fixed maintenance family, never a request path
-	restricted bool   // confirmed from the complete error, before truncating Msg
+	RetryAfter        time.Duration
+	NoRetry           bool   // explicit upstream prohibition, independent of error class
+	LocalStop         bool   // no network attempt, never feed a refusal back into the pool
+	Operation         string // fixed maintenance family, never a request path
+	restricted        bool   // confirmed from the complete error, before truncating Msg
+	unverifiedSession bool   // complete 401 invalid_token with an ambiguous session-expiry explanation
+	denialHandled     bool   // current credential paused or response is stale
 }
 
 func (e *Error) Unwrap() error { return e.err }
@@ -1880,7 +1882,7 @@ func (c *Client) ChatStream(a *auth.Auth, body []byte, clientIP string, meta Cha
 		return nil, 0, nil, maintenancePaused()
 	}
 	rc, status, respBody, err = c.ChatStreamContext(context.Background(), a, body, clientIP, meta)
-	if e := Refusal(err); e != nil && c.Maintenance != nil {
+	if e := Refusal(err); e != nil && !e.denialHandled && c.Maintenance != nil {
 		e.Operation = "tasks"
 		c.Maintenance.MaintenanceRefused(a, e, e.restricted)
 	}
@@ -2059,6 +2061,7 @@ func (c *Client) ChatStreamContextWithRedact(ctx context.Context, a *auth.Auth, 
 			// reading the body. Never classify partial bytes.
 			env, _, _ := decodeMaintenanceEnvelope(raw)
 			problem := rpcFailure(resp, raw, rerr, env)
+			c.guardSessionDenial(a, req, problem)
 			if rerr != nil {
 				raw = nil
 			}

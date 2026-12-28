@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/loginsite"
 )
 
 // MaintenancePolicy is installed once at startup. Unlike foreground chat,
@@ -282,6 +283,53 @@ func (c *Client) maintenanceRequest(a *auth.Auth, req *http.Request) (*http.Resp
 
 // Inspect the complete error before shortening it for diagnostics. With a
 // broken body only trust status and headers, never a partial restriction.
+// A complete session denial is evidence against the access credential that
+// was sent. It says nothing about an account ban or refresh-token revocation.
+func (e *Error) UnverifiedSession() bool {
+	return e != nil && e.unverifiedSession && !e.LocalStop
+}
+
+func (e *Error) SessionDenialHandled() bool { return e != nil && e.denialHandled }
+
+// The bearer that actually left the process is authoritative. A late reply
+// to an older credential must stop that request without cooling its replacement.
+func (c *Client) guardSessionDenial(a *auth.Auth, req *http.Request, err error) bool {
+	failure, ok := err.(*Error)
+	if !ok || !failure.UnverifiedSession() || a == nil {
+		return false
+	}
+	guard, ok := c.Maintenance.(interface {
+		CheckDeniedSession(*auth.Auth, string, time.Duration) bool
+	})
+	if !ok || !guard.CheckDeniedSession(a, req.Header.Get("Authorization"), failure.RetryAfter) {
+		return false
+	}
+	failure.denialHandled, failure.NoRetry = true, true
+	return true
+}
+
+func sessionDenial(raw []byte) bool {
+	fields, ok := loginsite.ProtocolObject(raw)
+	if !ok {
+		return false
+	}
+	// Do not join evidence from different containers or trust mixed successes.
+	switch string(fields["code"]) {
+	case "", "401", `"401"`:
+	default:
+		return false
+	}
+	for _, k := range []string{"data", "accesstoken", "access_token", "refreshtoken", "refresh_token", "revoked", "success"} {
+		if v, ok := fields[k]; ok && string(v) != "null" {
+			return false
+		}
+	}
+	var code, description string
+	return json.Unmarshal(fields["error"], &code) == nil && code == "invalid_token" &&
+		json.Unmarshal(fields["error_description"], &description) == nil &&
+		strings.EqualFold(strings.TrimSpace(description), "session expired or invalid")
+}
+
 func rpcFailure(resp *http.Response, raw []byte, readErr error, env apiEnvelope) error {
 	if readErr != nil {
 		raw, env = nil, apiEnvelope{}
@@ -338,6 +386,8 @@ func rpcFailure(resp *http.Response, raw []byte, readErr error, env apiEnvelope)
 	restricted := status < 500 && IsAccountRestriction(body)
 	if restricted {
 		ue.Kind, ue.NoRetry, ue.restricted = ErrAccountFault, true, true
+	} else if status == http.StatusUnauthorized && ue.Kind == ErrClient && readErr == nil {
+		ue.unverifiedSession = sessionDenial(raw)
 	}
 	return ue
 }
@@ -346,6 +396,9 @@ func (c *Client) maintenanceError(a *auth.Auth, attempt authAttempt, req *http.R
 	err := rpcFailure(resp, raw, readErr, env)
 	op := maintenanceOperation(req.URL.Path)
 	c.recordAuth(a, attempt, op, "http", resp.StatusCode, err)
+	if c.guardSessionDenial(a, req, err) {
+		return err
+	}
 	ue := Refusal(err)
 	if ue == nil && IsAuthRejected(err) && op != OpBalance {
 		var failure *Error

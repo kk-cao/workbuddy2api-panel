@@ -30,6 +30,10 @@ func (s *Scheduler) noteBalanceAuthFailure(a *auth.Auth, login pool.LoginAttempt
 		s.cfg.Pool.DisableSession(login)
 		return
 	}
+	// Standalone schedulers may run without the server maintenance policy.
+	if ue.UnverifiedSession() && s.cfg.Pool.CheckDeniedSession(login, "", ue.RetryAfter) {
+		return
+	}
 	if a.RefreshTokenValue() == "" {
 		return
 	}

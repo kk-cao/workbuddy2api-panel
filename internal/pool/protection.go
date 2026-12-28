@@ -18,8 +18,9 @@ const (
 // Retain only digests when credentials are removed. Re-importing the same
 // account or token is not evidence that an upstream decision has changed.
 type accountStop struct {
-	Restricted bool            `json:"restricted,omitempty"`
-	Revoked    map[string]bool `json:"revoked,omitempty"`
+	Restricted    bool            `json:"restricted,omitempty"`
+	Revoked       map[string]bool `json:"revoked,omitempty"`
+	SessionChecks map[string]bool `json:"session_checks,omitempty"`
 }
 
 func stopKey(s string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(s))) }
@@ -46,6 +47,7 @@ func (p *Pool) restoreStopLocked(a *auth.Auth) {
 	}
 	e := p.byUID[a.UID]
 	stop := p.stops[stopKey(a.UID)]
+	e.sessionChecks = stop.SessionChecks
 	if stop.Restricted {
 		e.restricted, e.disabled, e.reason = true, true, restrictedReason
 	}
@@ -67,7 +69,46 @@ func (p *Pool) restoreStopLocked(a *auth.Auth) {
 // A local pause is independent of manual pause and server revocation. A
 // subscription expiry or a gateway failure alone does not prove revocation.
 func (e *entry) credentialPaused() bool {
-	return e.verifyLogin || e.a.LoginBlocked() || e.renewDead && !e.a.ActiveLogin()
+	return e.verifyLogin || e.a.LoginBlocked() || e.renewDead && !e.a.ActiveLogin() ||
+		len(e.sessionChecks) > 0 && e.sessionChecks[stopKey(e.a.AccessTokenValue())]
+}
+
+// CheckDeniedSession pauses just this access credential if the upstream
+// explicitly rejects it well before normal renewal. Late replies cannot block
+// a replacement. A normal near-expiry exchange keeps its existing rules.
+func (p *Pool) CheckDeniedSession(login LoginAttempt, bearer string, wait time.Duration) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e := p.byUID[login.UID]
+	if login.access == "" || (bearer != "" && bearer != "Bearer "+login.access) || !e.matchesLogin(login) ||
+		e.protected() || e.a.NeedsRefresh(auth.DefaultRefreshSkew) {
+		return false
+	}
+	// Keep checks independent of transient account-directory scans. Only the
+	// previously rejected access credential is held, never a new one.
+	if p.stops == nil {
+		p.stops = make(map[string]accountStop)
+	}
+	id := stopKey(login.UID)
+	stop := p.stops[id]
+	if stop.SessionChecks == nil {
+		stop.SessionChecks = make(map[string]bool)
+	}
+	key := stopKey(login.access)
+	changed := !stop.SessionChecks[key]
+	stop.SessionChecks[key] = true
+	p.stops[id] = stop
+	e.sessionChecks = stop.SessionChecks
+	if now := time.Now(); wait > 0 && now.Add(wait).After(e.upstreamUntil) {
+		e.upstreamUntil = now.Add(wait)
+		e.enforceDeadline(now)
+		changed = true
+	}
+	if changed {
+		p.dirty.Store(true)
+		p.saveLocked()
+	}
+	return true
 }
 
 // StopRenewal consumes one physical result. A still-live access token is
