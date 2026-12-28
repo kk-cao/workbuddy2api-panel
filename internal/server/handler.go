@@ -158,7 +158,7 @@ func NewHandler(cfg Config) *Handler {
 		cfg.SoftCooldown = 600 * time.Second // 软限流基数（连续触发按指数退避放大）
 	}
 	if cfg.RefreshSkew <= 0 {
-		cfg.RefreshSkew = 10 * time.Minute
+		cfg.RefreshSkew = auth.DefaultRefreshSkew
 	}
 	if cfg.PromptMode == "" {
 		cfg.PromptMode = "custom" // 缺省 custom：网关自有提示词
@@ -1032,56 +1032,16 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 		heldUID = acct.UID
 
-		// A confirmed revocation stops this request even if the access token has time left.
-		login := h.cfg.Pool.LoginAttempt(acct)
-		credGen := login.Gen
-		didRefresh, refreshErr, denied := h.refreshForDispatch(acct)
+		login, denied := h.prepareDispatch(r.Context(), acct)
 		if denied != nil {
+			if denied.Status == 499 {
+				st.status, st.outcome = 499, reqlog.OutcomeInterrupted
+				w.WriteHeader(499)
+				return
+			}
 			ticket.rememberRefusal(denied.Status, denied)
 			dispatchRefusal{denied.Status, "refresh_refused", denied.Msg, denied.RetryAfter}.reply(w, st)
 			return
-		}
-		if !h.cfg.Pool.DispatchStillAllowed(acct) {
-			w.Header().Set("X-Should-Retry", "false")
-			writeOpenAIError(w, http.StatusForbidden, "account_unavailable", "account no longer available after credential check")
-			st.status, st.outcome = http.StatusForbidden, reqlog.OutcomeHTTPError
-			return
-		}
-		if err := refreshErr; err != nil {
-			var ue *upstream.Error
-			usable := upstream.SessionDeadButUsable(acct)
-			if st, ok := h.cfg.Pool.Status(acct.UID); ok && st.SessionDeadFails > 0 {
-				usable = false
-			}
-			if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead && usable {
-				kind := upstream.RefreshDeadKind(err)
-				if h.cfg.Pool.MarkRenewDeadForGen(acct.UID, credGen, kind) {
-					log.Printf("INFO: [server] 账号 %s refresh token 已失效但 access token 仍有效，用现有 token 继续 (reason=%s)",
-						logfmt.Label(acct.UID, acct.NicknameValue()), kind)
-				}
-			} else {
-				lastErr = err
-				if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead {
-					h.cfg.Pool.DisableForGen(acct.UID, credGen, "refresh session dead")
-				} else if ue != nil && ue.Kind == upstream.ErrClient && ue.Status == http.StatusUnauthorized {
-					h.cfg.Pool.NoteGateway401(login)
-				} else {
-					h.cfg.Pool.NoteError(acct.UID)
-				}
-				fail(acct.UID)
-				if !rotateBackoff(i, r.Context()) {
-					break // ctx 取消：终止轮转（refresh 失败换号退避）
-				}
-				continue
-			}
-		} else if didRefresh {
-			login = h.cfg.Pool.LoginAttempt(acct)
-			if h.cfg.Pool.ClearSessionDeadForGen(acct.UID, credGen) && !h.cfg.Upstream.HasSavedRefresh(acct) {
-				if err := acct.SaveAtomic(); err != nil {
-					// 刷新成功但落盘失败：下次启动会用旧 token，必须暴露
-					log.Printf("ERR: [server] chat refresh acct=%s: save auth failed: %v", logfmt.Label(acct.UID, acct.NicknameValue()), err)
-				}
-			}
 		}
 
 		// 多轮思考签名 extra_fields 回填（按会话/账号/模型严格隔离；遇 11159 剥离重试）。
@@ -1117,6 +1077,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			status = uerr.Status
+			if status < 400 {
+				status = http.StatusBadGateway
+				uerr.NoRetry = true
+			}
 		}
 		if uerr == nil && terr != nil {
 			if r.Context().Err() != nil {
@@ -1175,9 +1139,20 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				kind = upstream.Classify(status, string(respBody))
 				uerr = &upstream.Error{Kind: kind, Status: status, Msg: string(respBody)}
 			}
+			if upstream.IsAuthRejected(uerr) {
+				stop := h.stopAuth(login, uerr)
+				ticket.rememberRefusal(stop.Status, stop)
+				if r.Context().Err() != nil {
+					st.status, st.outcome = 499, reqlog.OutcomeInterrupted
+					w.WriteHeader(499)
+					return
+				}
+				dispatchRefusal{stop.Status, "upstream_auth_failed", stop.Msg, stop.RetryAfter}.reply(w, st)
+				return
+			}
 			// Evaluate an upstream veto before every local retry branch,
 			// including queue waits, body repairs and account changes.
-			if kind == upstream.ErrContentBlocked || kind == upstream.ErrChannelRefused {
+			if kind == upstream.ErrContentBlocked || kind == upstream.ErrChannelRefused || status == http.StatusUnauthorized {
 				uerr.NoRetry = true
 			}
 			restricted := kind == upstream.ErrAccountFault && upstream.IsAccountRestriction(string(respBody))
@@ -1195,8 +1170,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				switch {
 				case restricted:
 					status, code = 403, "account_restricted"
-				case status == 403:
-					code = "upstream_forbidden"
+				case uerr.Code == 11158 && status != 403:
+					status, code = http.StatusBadRequest, "model_unavailable"
+				case status == 403 || uerr.Code == 403:
+					status, code = 403, "upstream_forbidden"
 				case kind == upstream.ErrUpstreamBusy:
 					status, code = 503, "upstream_busy"
 				case kind == upstream.ErrSoftRate:
@@ -1403,8 +1380,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// gateway_hint（SSE）：成功状态 200 已开流，中途 error 帧透传时附加
 			// hint 字段（hintFn 惰性求值——正常流零开销，只有真撞到 error 帧才
 			// 组装请求上下文做判定）。
-			// errFrame：上游 error 帧原文（观察者旁路采集），用于流尾的账号处置。
-			var errFrame string
+			var frameErr *upstream.Error
 			// 标记修复：上游在没有 tools 的请求里会把工具调用吐成原生标记文本，
 			// 这里在透传前还原成 delta.tool_calls（见 upstream/dsml.go）。
 			// 第二个参数为 true = 名单为空时启用弱判定——tools 声明在链路上丢失是
@@ -1417,9 +1393,13 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			sErr := upstream.StreamHint(wire, rc, upstream.FrameHintFunc(func() upstream.HintContext {
 				return h.hintContext(bareModel, reqHasImage)
 			}), upstream.WithErrorFrameObserver(func(payload string) {
-				errFrame = payload
+				if frameErr != nil {
+					return
+				}
+				e := h.handleFrameFailure(acct, login, &incident, st.realm, bareModel, upstream.FrameError(payload))
+				frameErr = e
+				ticket.rememberRefusal(e.Status, e)
 				if wire.status == 0 {
-					e := upstream.FrameError(payload)
 					if e.NoRetry || e.Status == 403 {
 						w.Header().Set("X-Should-Retry", "false")
 					}
@@ -1459,23 +1439,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				st.status = http.StatusBadGateway
 				st.outcome = reqlog.OutcomeStreamError
 				log.Printf("WARN: [server] stream acct=%s model=%s: empty upstream stream (200+0 frames)", logfmt.Label(acct.UID, acct.NicknameValue()), bareModel)
-			case errFrame != "":
-				// 上游以 error 帧报错（6004 限流 / 11140 账号限制 / 内容拦截 / 审核）：按帧内容分类并
-				// 处置账号——**不记成功、不清 11102 负缓存、不绑粘性**。
-				frameErr := upstream.FrameError(errFrame)
-				ticket.rememberRefusal(frameErr.Status, frameErr)
-				kind := frameErr.Kind
-				incident.note(&h.dispatch, st.realm, bareModel, frameErr)
-				noteProblem(w, kind.String())
-				h.pauseMaintenanceOnChatError(acct, frameErr)
-				h.applyErrorPolicy(login, kind, errFrame, bareModel, frameErr)
-				if upstream.IsAccountRestriction(errFrame) {
-					h.noteAccountRestriction(acct.Realm(), acct.UID)
-				}
+			case frameErr != nil:
+				noteProblem(w, frameErr.Kind.String())
 				st.status = http.StatusServiceUnavailable
 				st.outcome = reqlog.OutcomeStreamError
-				log.Printf("WARN: [server] stream acct=%s model=%s: upstream error frame kind=%s payload=%s",
-					logfmt.Label(acct.UID, acct.NicknameValue()), bareModel, kind, logfmt.Truncate(errFrame, 200))
+				log.Printf("WARN: [server] stream realm=%s error kind=%s", st.realm, frameErr.Kind)
 			case upstream.IsOrphanMarkupError(sErr) || repair.OrphanOnly():
 				// 孤立 DSML 标记（无有效内容/工具调用）：记 502 + stream_error，不罚号不冷却。
 				st.status = http.StatusBadGateway
@@ -1506,10 +1474,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					// 客户端主动断连：上游帧无恙，账号健康——账号侧照常记成功，
 					// 请求日志归为 Interrupted（人已走，未完成）。
 					st.outcome = reqlog.OutcomeInterrupted
-					h.cfg.Pool.NoteSuccess(acct.UID)
-					h.cfg.Pool.BlockModelClear(acct.UID, bareModel)
-					if sessKey != "" && h.cfg.Session != nil {
-						h.cfg.Session.Bind(sessKey, acct.UID)
+					if h.cfg.Pool.NoteLoginSuccess(login) {
+						h.cfg.Pool.BlockModelClear(acct.UID, bareModel)
+						if sessKey != "" && h.cfg.Session != nil {
+							h.cfg.Session.Bind(sessKey, acct.UID)
+						}
 					}
 				} else {
 					// 客户端仍在但流读取/透传中断：视为上游或出口中途断流，
@@ -1553,14 +1522,15 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				} else {
 					st.outcome = reqlog.OutcomeSuccess
 				}
-				h.cfg.Pool.NoteSuccess(acct.UID)
-				// 11102 负缓存清命：该账号该模型实测成功，立即解除避让（不必等 TTL 到期）。
-				// BlockModelClear 按 "11102" reason 前缀识别，只清 11102 条目、不碰 6004 独立冷却。
-				h.cfg.Pool.BlockModelClear(acct.UID, bareModel)
-				// 粘性跟随最终成功号：本轮成功的账号成为该会话的粘性绑定（覆盖旧绑定）。
-				// 若 sticky 号失败、轮换到别的号成功，这里把会话重绑到新号，多轮对话下一跳不再随机抽。
-				if sessKey != "" && h.cfg.Session != nil {
-					h.cfg.Session.Bind(sessKey, acct.UID)
+				if h.cfg.Pool.NoteLoginSuccess(login) {
+					// 11102 负缓存清命：该账号该模型实测成功，立即解除避让（不必等 TTL 到期）。
+					// BlockModelClear 按 "11102" reason 前缀识别，只清 11102 条目、不碰 6004 独立冷却。
+					h.cfg.Pool.BlockModelClear(acct.UID, bareModel)
+					// 粘性跟随最终成功号：本轮成功的账号成为该会话的粘性绑定（覆盖旧绑定）。
+					// 若 sticky 号失败、轮换到别的号成功，这里把会话重绑到新号，多轮对话下一跳不再随机抽。
+					if sessKey != "" && h.cfg.Session != nil {
+						h.cfg.Session.Bind(sessKey, acct.UID)
+					}
 				}
 			}
 			st.finishReason = stats.FinishReason()
@@ -1608,6 +1578,13 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		resp, err := upstream.AggregateChecked(rc, sigTap, toolNames, redactScope)
 		rc.Close()
 		if err != nil {
+			// A downstream cancellation cannot revoke an already observed
+			// upstream decision, including a complete SSE failure.
+			var aggErr *upstream.Error
+			if errors.As(err, &aggErr) {
+				aggErr = h.handleFrameFailure(acct, login, &incident, st.realm, bareModel, aggErr)
+				ticket.rememberRefusal(aggErr.Status, aggErr)
+			}
 			if r.Context().Err() != nil || errors.Is(err, upstream.ErrStreamIdle) || errors.Is(err, upstream.ErrStreamRead) {
 				if r.Context().Err() != nil {
 					st.status, st.outcome = 499, reqlog.OutcomeInterrupted
@@ -1622,22 +1599,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				recordAttempt(acct.UID, pool.TokenUsageDelta{}, 0, false, attemptStarted, 0)
 				return
 			}
-			var aggErr *upstream.Error
-			if errors.As(err, &aggErr) {
-				incident.note(&h.dispatch, st.realm, bareModel, aggErr)
-				h.pauseMaintenanceOnChatError(acct, aggErr)
-				h.applyErrorPolicy(login, aggErr.Kind, aggErr.Msg, bareModel, aggErr)
-				if upstream.IsAccountRestriction(aggErr.Msg) {
-					h.noteAccountRestriction(acct.Realm(), acct.UID)
-				}
-			}
 			if upstream.IsOrphanMarkupError(err) {
 				log.Printf("WARN: [server] non-stream acct=%s model=%s: orphan native markup error (502, account not penalized): %v",
 					logfmt.Label(acct.UID, acct.NicknameValue()), bareModel, err)
 			}
 			recordAttempt(acct.UID, pool.TokenUsageDelta{}, 0, false, attemptStarted, 0)
 			if aggErr != nil {
-				ticket.rememberRefusal(aggErr.Status, aggErr)
 				st.status, st.outcome = aggErr.Status, reqlog.OutcomeStreamError
 				if aggErr.NoRetry || aggErr.Status == 403 {
 					w.Header().Set("X-Should-Retry", "false")
@@ -1716,10 +1683,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			sigTap.Finish()
 		}
 		// 非流式同理：聚合成功（无 error 帧、非空流）才算这一跳成功，事后才记成功/绑粘性。
-		h.cfg.Pool.NoteSuccess(acct.UID)
-		h.cfg.Pool.BlockModelClear(acct.UID, bareModel)
-		if sessKey != "" && h.cfg.Session != nil {
-			h.cfg.Session.Bind(sessKey, acct.UID)
+		if h.cfg.Pool.NoteLoginSuccess(login) {
+			h.cfg.Pool.BlockModelClear(acct.UID, bareModel)
+			if sessKey != "" && h.cfg.Session != nil {
+				h.cfg.Session.Bind(sessKey, acct.UID)
+			}
 		}
 		// 成本账本（非流式）：从聚合响应的 usage 取 credit 与 token 总数。
 		if hasCredit && st.totalTokens > 0 {
@@ -1824,6 +1792,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			log.Printf("WARN: [server] chat pick failed model=%s realm=%q: 全池在途占满，账号本身没有故障 (in_flight_full=%d, retry_after=5s)",
 				bareModel, realm, fullCount)
 		} else if wait := h.cfg.Pool.RetryAfter(realm, bareModel); wait > 0 {
+			w.Header().Set("X-Should-Retry", "false")
 			writeRetryAfter(w, &upstream.Error{RetryAfter: wait})
 		}
 	}

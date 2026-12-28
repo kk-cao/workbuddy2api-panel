@@ -225,7 +225,9 @@ func TestKeepaliveRefusalWithTruncatedBody(t *testing.T) {
 	s.RunKeepaliveNow()
 	s.RunBalanceRefreshNow()
 	st, _ := h.cfg.Pool.Status(a.UID)
-	if hits.Load() != 2 || st.Disabled || !h.AllowMaintenance(a) || h.OperationWait(a, upstream.OpRefresh) < 119*time.Minute {
+	// A truncated response carries a wait, but cannot confirm the token
+	// outcome or an account restriction. Stop until a new login is available.
+	if hits.Load() != 1 || st.Disabled || !st.Paused || h.AllowMaintenance(a) || h.OperationWait(a, upstream.OpRefresh) < 119*time.Minute {
 		t.Fatalf("truncated body: calls=%d disabled=%v", hits.Load(), st.Disabled)
 	}
 }

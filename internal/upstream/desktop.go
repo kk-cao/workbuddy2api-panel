@@ -530,62 +530,28 @@ func (c *Client) DesktopChatWithExpert(a *auth.Auth, expertID string) (conversat
 	if expertID != "" {
 		h.Set("X-Expert-Id", expertID)
 	}
-	if os.Getenv("WB2A_DEBUG_CHAT") != "" {
-		fmt.Printf("[dbg] URL=%s\n", req.URL)
-		for k := range req.Header {
-			fmt.Printf("[dbg] %s: %s\n", k, req.Header.Get(k))
-		}
-	}
-	resp, err := c.maintenanceRequest(a, req)
+	// Debug output must never include URLs, credentials or response bytes.
+	resp, attempt, err := c.maintenanceRequest(a, req)
 	if err != nil {
 		return "", "", err
 	}
 	defer resp.Body.Close()
 	if os.Getenv("WB2A_DEBUG_CHAT") != "" {
-		fmt.Printf("[dbg] status=%d enc=%q\n", resp.StatusCode, resp.Header.Get("Content-Encoding"))
+		fmt.Printf("[dbg] status=%d\n", resp.StatusCode)
 	}
 	if resp.StatusCode != 200 {
 		b, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-		return "", "", c.maintenanceError(a, req, resp, b, readErr, apiEnvelope{})
+		env, _, _ := decodeMaintenanceEnvelope(b)
+		return "", "", c.maintenanceError(a, attempt, req, resp, b, readErr, env)
 	}
-	// 从 SSE 流抓第一个 data.id 作为服务端 requestId（读干流避免残留连接）。
-	buf := make([]byte, 0, 1<<20)
-	tmp := make([]byte, 8192)
-	searchFrom := 0
-	for {
-		n, rerr := resp.Body.Read(tmp)
-		if n > 0 {
-			buf = append(buf, tmp[:n]...)
-			if os.Getenv("WB2A_DEBUG_CHAT") != "" {
-				dbg := string(tmp[:n])
-				if len(dbg) > 120 {
-					dbg = dbg[:120]
-				}
-				fmt.Printf("[dbg-rd %d] %q\n", n, dbg)
-			}
-			// 从上次搜索位置继续：SSE 里 `"id":"` 可能先出现在消息 id 等字段，
-			// 若不推进偏移，首个不匹配的 id 会让循环永远重复命中同一位置，
-			// 读满 1MB 后误报"未找到 requestId"。
-			if i := bytes.Index(buf[searchFrom:], []byte(`"id":"`)); i >= 0 {
-				abs := searchFrom + i
-				rest := buf[abs+6:]
-				if end := bytes.IndexByte(rest, '"'); end > 0 {
-					id := string(rest[:end])
-					if os.Getenv("WB2A_DEBUG_CHAT") != "" {
-						fmt.Printf("[dbg-id] %q match=%v\n", id, idRegex.MatchString(id))
-					}
-					if idRegex.MatchString(id) {
-						return conversationID, id, nil
-					}
-					searchFrom = abs + 1
-				}
-			}
-		}
-		if rerr != nil || len(buf) > 1<<20 {
-			break
-		}
+	id, err := c.CheckAuxiliaryStream(a, resp.Body)
+	if err != nil {
+		return "", "", err
 	}
-	return "", "", fmt.Errorf("SSE 中未找到服务端 requestId")
+	if id == "" {
+		return "", "", fmt.Errorf("SSE 中未找到服务端 requestId")
+	}
+	return conversationID, id, nil
 }
 
 // idRegex 服务端 requestId 形状（cmb- 前缀 32hex 或裸 32hex）。

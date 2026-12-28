@@ -1,7 +1,7 @@
 // global 模型目录探测：纯动态产出模型名及其窗口 / 能力元数据（v3-config-merge）。
 //
-// 探测并发四路：/v3/config 的三种 UA（桌面端主路 + IDE + CLI）与企业端点家族
-// （/v2 → /console 补缺），并集 = v3 条目为主、企业端点补 v3 缺失的 id
+// 以 /v3/config 为主，按需从企业端点（/v2 → /console）补缺。
+// 合并时保留 v3 的同名条目，企业目录只补 v3 缺失的 id
 // （如 gpt-5.3-codex 只在 /v2 下发）。倍率字段（credits）虽随目录下发，但
 // 只透出展示，不注入 costTier、不参与选号。
 //
@@ -72,8 +72,7 @@ const (
 
 // globalModelsProbePaths global 企业模型目录端点候选序列（按 realm 切 base，路径"家族"）：
 // /v2 家族优先（实测 /v2/enterprises/personal/models 200 含完整模型表），
-// /console 作 fallback（同域旧路径，或 500）。v3-config-merge 后该家族降为企业补充路
-// （/v3/config 为主路，与家族并发探测；gpt-5.3-codex 等家族独有模型经此进并集）。
+// /console 作兼容回退。任一路明确拒绝后不再请求其他端点。
 var globalModelsProbePaths = []string{
 	"/v2/enterprises/personal/models",
 	"/console/enterprises/personal/models",
@@ -227,62 +226,33 @@ func (c *Client) fetchGlobalCatalog(a *auth.Auth, force bool) (names []string, i
 	return merged, infos
 }
 
-// probeGlobalModels 发起一次 global 模型目录探测（v3-config-merge + desktop-ua）：
-// /v3/config（三路 UA：桌面端主路 + IDE + CLI）与企业端点家族（/v2 → /console 兜底，
-// 补缺）**并发**探测后并集合并。返回模型名列表（已合并、未再去重——去重在
-// fetchGlobalModelsOnce）、全字段 ModelInfo（对象形态；窄表为 nil）及 effort
-// 能力桶（supportedEfforts/defaultEffort，可为空）。
-//
-// 三路 UA 缺一不可（2026-10-02 实测，同一 global 账号）：
-//   - 桌面端 UA → 29 条：**唯一含 gpt-6-sol / gpt-6-luna / grok-4.7 / gemini-3.8-flash**
-//   - IDE UA    → 13 条：独有 o4-mini / enhance-1.0 / auto-chat
-//   - CLI UA    → 22 条：独有 deepseek 系列 / gpt-6-astra / kimi-k2.8-preview
-//
-// 桌面端 UA 为主路：它是项目 chat 路径实际使用的 UA（与客户端看到的目录同源），
-// 且实测在两路共有的模型上字段完整度不低于另两路（窗口/effort/credits 齐全）。
-// 合并口径：桌面端条目字段权威，IDE/CLI 只补桌面端缺失的模型 id；去重 key =
-// 模型 id，输出顺序稳定。全部 v3 路失败且企业端点也失败才返回错误；单路失败
-// 降级为其余路结果 + warn 日志，互不拖累。
+// probeGlobalModels 先取 /v3/config。个人账号只在目录不可用时回退，
+// 企业账号还需用企业端点补缺。串行判断拒绝，避免提前发出备用请求。
 func (c *Client) probeGlobalModels(a *auth.Auth) (names []string, infos []ModelInfo, efforts map[string][]string, defaults map[string]string, err error) {
-	// probeV3 单次 /v3/config 探测（UA 参数化）。该端点对不同 UA 下发**不同模型集合**：
-	// 桌面端 / IDE / CLI 三路各有独有模型（见 probeGlobalModels 注释），故并发三路取并集。
-	probeV3 := func(ua string) chan probeResult {
-		ch := make(chan probeResult, 1)
-		go func() {
-			// chatBase 已按 realm 切 global base。
-			byID, perr := c.fetchV3ConfigModelMap(a, ua)
-			if perr != nil {
-				ch <- probeResult{err: perr}
-				return
-			}
-			ids := make([]string, 0, len(byID))
-			outInfos := make([]ModelInfo, 0, len(byID))
-			for _, mi := range byID {
-				if nonChatModel(mi.ID, mi.MaxTokens, mi.Tags) {
-					continue
-				}
-				ids = append(ids, mi.ID)
-				outInfos = append(outInfos, mi)
-			}
-			sort.Strings(ids) // map 迭代序随机，排序保输出稳定
-			ch <- probeResult{names: ids, infos: outInfos}
-		}()
-		return ch
+	byID, v3Err := c.fetchV3ConfigModelMap(a, c.modelsProbeUA(a))
+	if MaintenanceStopped(v3Err) || IsAuthRejected(v3Err) {
+		return nil, nil, nil, nil, v3Err
 	}
-	// 桌面端 UA（主路）：项目 chat 路径实际使用的 UA，与官方客户端看到的目录同源。
-	// 按账号 realm 生成（平台段两个 realm 同为 `WorkBuddy`，仅版本段随 realm 变），
-	// 故必须传 a 而非用常量。
-	// 只探桌面端一路：与 chat 同身份。
-	// 此前并发 IDE/CLI 两路取并集（多拿 auto-chat / deep-model / o4-mini /
-	// enhance-1.0 等 4 个 chat 模型），代价是同一账号秒级出现三种客户端身份。
-	// 若日后需要这些模型，恢复对应 probeV3(...) 行并在下方 mergeV3Routes 里加回。
+	v3Desktop := probeResult{
+		err:   v3Err,
+		names: make([]string, 0, len(byID)),
+		infos: make([]ModelInfo, 0, len(byID)),
+	}
+	for _, mi := range byID {
+		if nonChatModel(mi.ID, mi.MaxTokens, mi.Tags) {
+			continue
+		}
+		v3Desktop.names = append(v3Desktop.names, mi.ID)
+		v3Desktop.infos = append(v3Desktop.infos, mi)
+	}
+	sort.Strings(v3Desktop.names)
 	probeEnterprise := func() probeResult {
 		// 企业端点家族：/v2 首选 → /console 兜底（既有探活序，零回归）。
 		var lastErr error
 		for _, path := range globalModelsProbePaths {
 			names, infos, perr := c.globalModelsOnce(a, path)
 			if perr != nil {
-				if MaintenanceStopped(perr) {
+				if MaintenanceStopped(perr) || IsAuthRejected(perr) {
 					return probeResult{err: perr}
 				}
 				lastErr = perr
@@ -292,29 +262,16 @@ func (c *Client) probeGlobalModels(a *auth.Auth) (names []string, infos []ModelI
 		}
 		return probeResult{err: lastErr}
 	}
-	var v3Desktop, enterprise probeResult
+	var enterprise probeResult
 	personalOnly := a == nil || !a.IsEnterprise()
-	if personalOnly {
-		v3Desktop = <-probeV3(c.modelsProbeUA(a))
-		if MaintenanceStopped(v3Desktop.err) {
-			return nil, nil, nil, nil, v3Desktop.err
+	missing := v3Err != nil || len(v3Desktop.infos) == 0
+	if !personalOnly || missing {
+		enterprise = probeEnterprise()
+		// If no catalog is usable, surface the refusal instead of a prior 404.
+		if missing && (MaintenanceStopped(enterprise.err) || IsAuthRejected(enterprise.err)) {
+			return nil, nil, nil, nil, enterprise.err
 		}
-		if v3Desktop.err != nil || (len(v3Desktop.names) == 0 && len(v3Desktop.infos) == 0) {
-			// 个人号 /v3/config 失败时降级尝试企业端点（成功时不再打 /console/enterprises/personal/models 免 500 HTML 告警）
-			enterprise = probeEnterprise()
-		}
-	} else {
-		v3DesktopCh := probeV3(c.modelsProbeUA(a))
-		enterpriseCh := make(chan probeResult, 1)
-		go func() {
-			enterpriseCh <- probeEnterprise()
-		}()
-		v3Desktop = <-v3DesktopCh
-		enterprise = <-enterpriseCh
 	}
-	// v3 三路自合并：桌面端路字段权威（主路），IDE/CLI 只补主路缺失的模型 id
-	// （只补 id，字段仍取自各自条目——主路没有该 id 时才轮到它们）。
-	// 逐路容错：全失败才带 err 进入下游降级判断，部分失败 warn 后继续。
 	v3 := mergeV3Routes([]struct {
 		label string
 		res   probeResult

@@ -41,7 +41,8 @@ func TestBareModelCrossDomainFallbackOnModelBlocked(t *testing.T) {
 	})
 	p := newRealmPool(t)
 	p.SetCrossDomainFallback(true)
-	h := NewHandler(Config{Pool: p, Upstream: up})
+	up.GlobalEnabled = true
+	h := NewHandler(Config{GlobalEnabled: true, Pool: p, Upstream: up})
 
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
@@ -68,7 +69,8 @@ func TestBareModelCrossDomainFallbackDisabledByDefault(t *testing.T) {
 	if p.CrossDomainFallback() {
 		t.Fatal("cross_domain_fallback 缺省必须为 false（零回归）")
 	}
-	h := NewHandler(Config{Pool: p, Upstream: up})
+	up.GlobalEnabled = true
+	h := NewHandler(Config{GlobalEnabled: true, Pool: p, Upstream: up})
 
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
@@ -93,7 +95,8 @@ func TestExplicitRealmNeverFallsBack(t *testing.T) {
 	})
 	p := newRealmPool(t)
 	p.SetCrossDomainFallback(true)
-	h := NewHandler(Config{Pool: p, Upstream: up})
+	up.GlobalEnabled = true
+	h := NewHandler(Config{GlobalEnabled: true, Pool: p, Upstream: up})
 
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
@@ -116,7 +119,8 @@ func TestBareModelCrossDomainFallbackOnNoHealthyAccount(t *testing.T) {
 	p := newRealmPool(t)
 	p.SetCrossDomainFallback(true)
 	p.Cooldown("cn1", pool.CoolSoft, time.Hour, "test: account-level cooldown")
-	h := NewHandler(Config{Pool: p, Upstream: up})
+	up.GlobalEnabled = true
+	h := NewHandler(Config{GlobalEnabled: true, Pool: p, Upstream: up})
 
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",

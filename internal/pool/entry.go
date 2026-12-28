@@ -115,11 +115,12 @@ type Status struct {
 	Disabled       bool      `json:"disabled"`
 	DisabledReason string    `json:"disabled_reason,omitempty"` // 仅 disabled 账号：禁用原因（运维可见）
 	// Paused stops selection and maintenance. Resume does not clear existing upstream waits.
-	Paused          bool      `json:"paused,omitempty"`
-	SuccessCount    int64     `json:"success_count,omitempty"`
-	ErrTotal        int64     `json:"err_total,omitempty"`
-	LastSuccessTime time.Time `json:"last_success,omitempty"`
-	LastErrTime     time.Time `json:"last_err,omitempty"`
+	Paused                    bool      `json:"paused,omitempty"`
+	LoginVerificationRequired bool      `json:"login_verification_required,omitempty"`
+	SuccessCount              int64     `json:"success_count,omitempty"`
+	ErrTotal                  int64     `json:"err_total,omitempty"`
+	LastSuccessTime           time.Time `json:"last_success,omitempty"`
+	LastErrTime               time.Time `json:"last_err,omitempty"`
 	// CheckinDone 本地今日已签到（签到成功或上游"今天已签到"幂等拒绝均算）。
 	// global 域账号无签到体系，恒为 false。面板签到按钮据此显示 签到/已签。
 	CheckinDone bool       `json:"checkin_done,omitempty"`
@@ -277,6 +278,7 @@ type entry struct {
 	// renewDead 不可续期标记。已撤销凭据通过独立的 account_stops 恢复。
 	renewDead     bool
 	renewDeadKind string
+	verifyLogin   bool // rejected/uncertain credentials, reset only by a replacement login
 	// stickyFloorLogs 粘性保底解绑 WARN 按 (uid, model, credits) 10 分钟去重限频（运行态，不持久化）。
 	stickyFloorLogs map[stickyFloorLogKey]time.Time
 	// consecutiveFails 连续失败计数（连败降权，issue #114）——「不知道原因的兜底」：
@@ -320,10 +322,10 @@ func (e *entry) modelCostOf(model string, now time.Time) (modelCostEntry, bool) 
 // 连败降权与冷却/熔断同入本判定（取更长者不叠加：三个截止是并列的或门，
 // 只要任一未到期即不可选，天然「并存取更远者」——不需要显式比较长短）。
 func (e *entry) healthy(now time.Time) bool {
-	if e.disabled || e.paused || e.regionDisabled() {
+	if e.disabled || e.paused || e.regionDisabled() || e.credentialPaused() {
 		return false
 	}
-	if now.Before(e.upstreamUntil) || now.Before(e.until) {
+	if now.Before(e.loginUntil()) || now.Before(e.upstreamUntil) || now.Before(e.until) {
 		return false
 	}
 	if !e.breakerUntil.IsZero() && now.Before(e.breakerUntil) {
@@ -341,7 +343,7 @@ func (e *entry) healthy(now time.Time) bool {
 // healthyForModel 与 ServableNow 共用本谓词，保证 chat 选号与探活口径一致。
 // 调用方负责 now 与冷却有效性的判断（本方法只看形态，不看冷却是否已过期）。
 func (e *entry) modelExempt() bool {
-	if e.disabled || e.paused || e.regionDisabled() || !e.until.IsZero() || !e.degradeUntil.IsZero() || !e.breakerUntil.IsZero() {
+	if e.disabled || e.paused || e.regionDisabled() || e.credentialPaused() || time.Now().Before(e.loginUntil()) || !e.until.IsZero() || !e.degradeUntil.IsZero() || !e.breakerUntil.IsZero() {
 		return false
 	}
 	for _, mc := range e.modelCooldowns {

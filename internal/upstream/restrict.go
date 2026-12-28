@@ -1,7 +1,12 @@
 // restrict.go 上游 11140「账号被风控限制」的判据（连坐暂停与停手防线，见 server/restrict.go）。
 package upstream
 
-import "strings"
+import (
+	"encoding/json"
+	"strings"
+
+	"github.com/linguo2625469/workbuddy2api-panel/internal/loginsite"
+)
 
 // restrictionMarkers 账号风控限制文书专属措辞（避免把模型限流或泛化文案误判为设备级扫荡）。
 var restrictionMarkers = []string{
@@ -9,46 +14,67 @@ var restrictionMarkers = []string{
 	"unusual activity",
 }
 
-// IsRestricted 报告响应是否为 code 11140 + 账号风控限制文书。
-func IsRestricted(body string) bool {
-	if !has11140(body) {
+// The code and the explanation must come from a single complete error.
+// A number in the response metadata or a truncated body is not proof.
+func restrictionEvidence(body string, allowIllegal bool) bool {
+	if !strings.Contains(body, "11140") && !strings.Contains(body, "11-140") && !strings.Contains(body, "\\u") {
 		return false
 	}
-	lower := strings.ToLower(body)
-	for _, m := range restrictionMarkers {
-		if strings.Contains(lower, m) {
+	root, ok := loginsite.ProtocolObject([]byte(body))
+	if !ok {
+		return false
+	}
+	detail, _ := loginsite.ProtocolObject(root["error"])
+	data, _ := loginsite.ProtocolObject(root["data"])
+	dataError, _ := loginsite.ProtocolObject(data["error"])
+	errorData, _ := loginsite.ProtocolObject(detail["data"])
+	for _, node := range []map[string]json.RawMessage{root, detail, dataError, errorData} {
+		switch string(node["code"]) {
+		case "11140", `"11140"`, `"11-140"`:
+		default:
+			continue
+		}
+		var parts []string
+		for _, key := range []string{"msg", "message", "error_description"} {
+			var m string
+			if json.Unmarshal(node[key], &m) == nil && m != "" {
+				parts = append(parts, m)
+			}
+		}
+		for _, key := range []string{"displaymsg", "displaytips"} {
+			var text string
+			var localized map[string]string
+			if json.Unmarshal(node[key], &text) == nil {
+				parts = append(parts, text)
+			} else if json.Unmarshal(node[key], &localized) == nil {
+				for _, m := range localized {
+					parts = append(parts, m)
+				}
+			}
+		}
+		lower := strings.ToLower(strings.Join(parts, "\n"))
+		limited := false
+		for _, marker := range softRateMarkers {
+			if strings.Contains(lower, strings.ToLower(marker)) {
+				limited = true
+				break
+			}
+		}
+		if limited {
+			continue
+		}
+		for _, m := range restrictionMarkers {
+			if strings.Contains(lower, m) {
+				return true
+			}
+		}
+		if allowIllegal && strings.Contains(lower, "request illegal") {
 			return true
 		}
 	}
 	return false
 }
 
-// IsAccountRestriction 报告 body 是否属于 11140 账号级限制的任一形态（限制文书或 request illegal）。
-// 两种形态均要求结构化 code 11140，且显式排除模型级限流文案，避免误命中 11-128 或模型限流。
-func IsAccountRestriction(body string) bool {
-	if IsRestricted(body) {
-		return true
-	}
-	if !has11140(body) {
-		return false
-	}
-	lower := strings.ToLower(body)
-	if !strings.Contains(lower, "request illegal") {
-		return false
-	}
-	for _, m := range softRateMarkers {
-		if strings.Contains(lower, strings.ToLower(m)) {
-			return false
-		}
-	}
-	return true
-}
-
-// IsAccountRestricted 保留既有导出的兼容名称（等价 IsAccountRestriction）。
-func IsAccountRestricted(body string) bool {
-	return IsAccountRestriction(body)
-}
-
-func has11140(body string) bool {
-	return hasBusinessCode(body, "11140")
-}
+func IsRestricted(body string) bool         { return restrictionEvidence(body, false) }
+func IsAccountRestriction(body string) bool { return restrictionEvidence(body, true) }
+func IsAccountRestricted(body string) bool  { return IsAccountRestriction(body) }

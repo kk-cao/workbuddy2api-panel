@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httptrace"
@@ -98,6 +99,7 @@ func TestGroup1HeadersAndFingerprints(t *testing.T) {
 		gotV3XRW = r.Header.Get("X-Requested-With")
 		return jsonResp(200, `{"code":0,"data":{"models":[{"id":"m1"}]}}`), nil
 	})
+	cProbe.GlobalEnabled = true
 	if _, err := cProbe.fetchV3ConfigModelMap(gl, cProbe.modelsProbeUA(gl)); err != nil {
 		t.Fatal(err)
 	}
@@ -381,10 +383,10 @@ func TestRefreshHardeningSafetyAndTwoStep(t *testing.T) {
 	}
 
 	cPre := testClient(func(r *http.Request) (*http.Response, error) {
-		return nil, errors.New("dial failed")
+		return nil, &net.OpError{Op: "dial", Err: errors.New("dial failed")}
 	})
 	reqPre, _ := http.NewRequest(http.MethodPost, "https://chat.example/v2/plugin/auth/token/refresh", nil)
-	_, errPre := cPre.doJSONAttempt(reqPre, true)
+	_, errPre := cPre.doJSONAttempt(reqPre, new(int))
 	if !IsSafeRefreshRetry(errPre) {
 		t.Fatalf("expected pre-send error retryable, got %v", errPre)
 	}
@@ -395,14 +397,14 @@ func TestRefreshHardeningSafetyAndTwoStep(t *testing.T) {
 		return nil, context.DeadlineExceeded
 	})
 	reqPost, _ := http.NewRequest(http.MethodPost, "https://chat.example/v2/plugin/auth/token/refresh", nil)
-	_, errPost := cPost.doJSONAttempt(reqPost, true)
+	_, errPost := cPost.doJSONAttempt(reqPost, new(int))
 	if IsSafeRefreshRetry(errPost) {
 		t.Fatalf("post-send timeout must NOT be retryable, got %v", errPost)
 	}
 
-	// 写包后失败 → 阻止紧接重放同一旧 RT；磁盘出现新 RT 后放行
+	// 写包后失败，文件变化不可引发旧对象盲用新 RT。显式重载新凭据后才允许换发。
 	dir := t.TempDir()
-	fpUnc := filepath.Join(dir, "unc.json")
+	fpUnc := filepath.Join(dir, "workbuddy-unc.json")
 	au := &auth.Auth{UID: "u-unc", AccessToken: "at0", RefreshToken: "rt0", ExpiresAt: 1, FilePath: fpUnc}
 	if err := au.SaveAtomic(); err != nil {
 		t.Fatal(err)
@@ -430,11 +432,19 @@ func TestRefreshHardeningSafetyAndTwoStep(t *testing.T) {
 	if err := os.WriteFile(fpUnc, []byte(`{"auth":{"accessToken":"at-disk","refreshToken":"rt-disk","expiresAt":1999999999,"domain":"copilot.tencent.com","realm":"cn"},"account":{"uid":"u-unc"}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := cUnc.RefreshToken(au); err != nil || au.RefreshToken != "rt2" || atomic.LoadInt32(&uncCalls) != 2 {
-		t.Fatalf("newer disk RT should release pause: err=%v rt=%q calls=%d", err, au.RefreshToken, atomic.LoadInt32(&uncCalls))
+	if err := cUnc.RefreshToken(au); err == nil || atomic.LoadInt32(&uncCalls) != 1 {
+		t.Fatal("stale source must not exchange either token")
+	}
+	loaded, err := auth.LoadDir(dir)
+	if err != nil || len(loaded) != 1 {
+		t.Fatalf("reload after rotation: %v", err)
+	}
+	if err := cUnc.RefreshToken(loaded[0]); err != nil || loaded[0].RefreshToken != "rt2" || atomic.LoadInt32(&uncCalls) != 2 {
+		t.Fatalf("new login should release pause: err=%v calls=%d", err, atomic.LoadInt32(&uncCalls))
 	}
 
 	// 同 UID 两个不同对象并发单飞：等待方同步新 token；HasSavedRefresh 按 FilePath 区分
+	dir = t.TempDir()
 	fp1 := filepath.Join(dir, "a1.json")
 	fp2 := filepath.Join(dir, "a2.json")
 	a1 := &auth.Auth{UID: "u-rt", AccessToken: "at0", RefreshToken: "rt0", ExpiresAt: 1, FilePath: fp1}
@@ -483,7 +493,7 @@ func TestRefreshHardeningSafetyAndTwoStep(t *testing.T) {
 	if err := os.WriteFile(fp1, []byte(staleDisk), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if adoptNewerTokensFromDisk(a1) {
+	if err := a1.CheckRefreshSource(); err == nil {
 		t.Fatal("must not adopt older ExpiresAt from disk")
 	}
 	if a1.RefreshToken != "rt1" {

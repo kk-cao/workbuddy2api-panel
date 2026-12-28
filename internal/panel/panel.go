@@ -72,13 +72,14 @@ type Config struct {
 // Panel 管理面板 handler。挂载方式：外层 mux Handle("/panel/", panel)，
 // 本 mux 的 pattern 均带 /panel 前缀（外层不做前缀剥离）。
 type Panel struct {
-	cfg          Config
-	mux          *http.ServeMux
-	configMu     sync.Mutex
-	credentialMu sync.Mutex // 仅串行化本地凭据和池的变更，不跨上游请求。
-	origins      *http.CrossOriginProtection
-	started      time.Time
-	logs         *Ring
+	cfg               Config
+	mux               *http.ServeMux
+	configMu          sync.Mutex
+	credentialMu      sync.Mutex           // 仅串行化本地凭据和池的变更，不跨上游请求。
+	credentialChanged map[string]time.Time // recent publish/remove times, guarded by credentialMu
+	origins           *http.CrossOriginProtection
+	started           time.Time
+	logs              *Ring
 
 	// logins 进行中的 OAuth 设备授权会话（state → 会话信息）。
 	// poll 成功或超时（loginTTL）后剔除；面板常驻进程，容量天然有界。
@@ -131,8 +132,12 @@ type loginSession struct {
 	created    time.Time
 	realm      string // "cn" / "global"，缺省 cn
 	site       string // "cn" / "intl" / "workbuddy"
-	lastMsg    string // 去重轮询日志
-	processing bool   // 防并发 poll 重复落盘
+	retryAt    time.Time
+	token      *loginToken
+	account    *loginAccount
+	saveTries  int
+	expiry     *time.Timer
+	processing bool // 防并发 poll 重复落盘
 }
 
 // New 构建面板。
@@ -162,6 +167,7 @@ func (p *Panel) routes() {
 	p.mux.HandleFunc("GET /panel/mobile.js", p.mobileScript)
 	p.mux.HandleFunc("GET /panel/api/overview", p.withAuth(p.overview))
 	p.mux.HandleFunc("GET /panel/api/logs", p.withAuth(p.logsHandler))
+	p.mux.HandleFunc("GET /panel/api/auth-events", p.withAuth(p.authEvents))
 	p.mux.HandleFunc("GET /panel/api/diagnostics", p.withAuth(p.diagnostics))
 	p.mux.HandleFunc("GET /panel/api/request_metrics", p.withAuth(p.requestMetrics))
 	p.mux.HandleFunc("GET /panel/api/request_logs", p.withAuth(p.requestLogs))
@@ -297,6 +303,12 @@ func (p *Panel) balanceRefreshedAt() time.Time {
 		return time.Time{}
 	}
 	return p.cfg.Scheduler.BalanceRefreshedAt()
+}
+
+// Keep the redacted diagnostic export independent of raw application logs.
+func (p *Panel) authEvents(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, map[string]any{"events": p.cfg.Upstream.AuthEvents()})
 }
 
 // logsHandler 返回日志环形缓冲快照（时间升序，含频道标记 chat/task/sys）。
@@ -580,6 +592,10 @@ func (p *Panel) accountPause(w http.ResponseWriter, r *http.Request) {
 // accountResume 解除暂停选号（幂等，对未暂停账号为空操作）。
 func (p *Panel) accountResume(w http.ResponseWriter, r *http.Request) {
 	uid := r.PathValue("uid")
+	if st, ok := p.cfg.Pool.Status(uid); ok && (st.LoginVerificationRequired || st.Disabled) {
+		writeErr(w, http.StatusConflict, "此登录当前无法恢复，请先核实账号状态")
+		return
+	}
 	if !p.cfg.Pool.Resume(uid) {
 		writeErr(w, http.StatusNotFound, "account not found")
 		return
@@ -597,6 +613,7 @@ func (p *Panel) accountCheckin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "account not found")
 		return
 	}
+	login := p.cfg.Pool.LoginAttempt(a)
 	checkinMsg := ""
 	checkinDone := false
 	// 企业版无签到体系（上游 400 code 10001「企业账号不支持该操作」）：不发起该调用，
@@ -605,15 +622,21 @@ func (p *Panel) accountCheckin(w http.ResponseWriter, r *http.Request) {
 	if a.IsEnterprise() {
 		checkinMsg = "企业账号无签到体系（已跳过签到，仅刷新额度）"
 	} else if err := p.cfg.Upstream.DailyCheckin(a); err != nil {
-		checkinMsg = err.Error() // "今天已签到"等业务错误照常查余额
-		// 幂等拒绝同样是「今日已签」，标记后按钮显示「已签」。
+		if upstream.StopFollowups(err) {
+			writeJSON(w, http.StatusOK, map[string]any{"ok": false, "checkin_done": false, "checkin_message": "上游拒绝了本次签到，已停止后续查询"})
+			return
+		}
+		checkinMsg = "签到未完成"
 		if upstream.IsAlreadyCheckin(err) {
-			p.cfg.Pool.NoteCheckinDone(uid)
-			checkinDone = true
+			checkinDone = p.cfg.Pool.NoteLoginCheckin(login)
+			checkinMsg = "今天已签到"
 		}
 	} else {
-		p.cfg.Pool.NoteCheckinDone(uid)
-		checkinDone = true
+		checkinDone = p.cfg.Pool.NoteLoginCheckin(login)
+	}
+	if !p.cfg.Pool.LoginCurrent(login) {
+		writeErr(w, http.StatusConflict, "登录已更新")
+		return
 	}
 	resp := map[string]any{"ok": true, "checkin_done": checkinDone}
 	if a.IsEnterprise() {
@@ -628,17 +651,20 @@ func (p *Panel) accountCheckin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, resp)
 		return
 	}
-	p.cfg.Pool.ApplyBalance(a, pool.CreditsSnapshot{
+	if !p.cfg.Pool.RecordBalance(login, pool.CreditsSnapshot{
 		Remain:            remain,
 		Total:             total,
 		Expiring:          expiring,
 		EarliestAt:        earliestAt,
 		EarliestRemaining: earliestRemaining,
 		ExpiryBuckets:     poolExpiryBuckets(buckets),
-	})
+	}, true) {
+		writeErr(w, http.StatusConflict, "登录已更新或暂停")
+		return
+	}
 	resp["credits"] = remain
 	resp["credits_total"] = total
-	log.Printf("panel: checkin uid=%s msg=%q credits=%d/%d", uid, checkinMsg, remain, total)
+	log.Printf("panel: checkin realm=%s done=%t", a.Realm(), checkinDone)
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -650,19 +676,23 @@ func (p *Panel) accountBalance(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "account not found")
 		return
 	}
+	login := p.cfg.Pool.LoginAttempt(a)
 	remain, total, expiring, earliestAt, earliestRemaining, buckets, err := p.cfg.Upstream.UserResourceSnapshot(a, p.expiringSoonWindow())
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, "user resource: "+err.Error())
 		return
 	}
-	p.cfg.Pool.SetCreditsSnapshot(uid, pool.CreditsSnapshot{
+	if !p.cfg.Pool.RecordBalance(login, pool.CreditsSnapshot{
 		Remain:            remain,
 		Total:             total,
 		Expiring:          expiring,
 		EarliestAt:        earliestAt,
 		EarliestRemaining: earliestRemaining,
 		ExpiryBuckets:     poolExpiryBuckets(buckets),
-	})
+	}, false) {
+		writeErr(w, http.StatusConflict, "登录已更新或暂停")
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "credits": remain, "credits_total": total})
 }
 
@@ -677,6 +707,7 @@ func (p *Panel) removeCredential(uid string) (bool, error) {
 		return true, err
 	}
 	p.cfg.Pool.Remove(uid)
+	p.noteCredentialChange(uid)
 	return true, nil
 }
 
@@ -834,13 +865,14 @@ func (p *Panel) refreshCreditsQuiet(uid string) {
 	if a == nil {
 		return
 	}
+	login := p.cfg.Pool.LoginAttempt(a)
 	remain, total, expiring, earliestAt, earliestRemaining, err :=
 		p.cfg.Upstream.UserResourceDetailedWithExpiry(a, p.expiringSoonWindow())
 	if err != nil {
 		log.Printf("panel: compensation 后刷新余额失败 uid=%s: %v", uid, err)
 		return
 	}
-	p.cfg.Pool.SetCreditsDetailed(uid, remain, total, expiring, earliestAt, earliestRemaining)
+	p.cfg.Pool.RecordBalance(login, pool.CreditsSnapshot{Remain: remain, Total: total, Expiring: expiring, EarliestAt: earliestAt, EarliestRemaining: earliestRemaining}, false)
 }
 
 // syncNicknames 手动刷新时的昵称同步（issue #94：上游改名免重登）。

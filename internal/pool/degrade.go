@@ -15,13 +15,14 @@ type LoginAttempt struct {
 	UID             string
 	Gen             uint64
 	access, refresh string
+	started         time.Time
 }
 
 func (p *Pool) LoginAttempt(a *auth.Auth) LoginAttempt {
 	gen := p.CredGenFor(a)
 	a.Lock()
 	defer a.Unlock()
-	return LoginAttempt{a.UID, gen, a.AccessToken, a.RefreshToken}
+	return LoginAttempt{a.UID, gen, a.AccessToken, a.RefreshToken, time.Now()}
 }
 
 // Caller holds the pool lock. The auth lock synchronizes with token exchange.
@@ -34,6 +35,13 @@ func (e *entry) matchesLogin(login LoginAttempt) bool {
 	return e.a.AccessToken == login.access && e.a.RefreshToken == login.refresh
 }
 
+// LoginCurrent also detects a rotation on the same Auth object.
+func (p *Pool) LoginCurrent(login LoginAttempt) bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.byUID[login.UID].matchesLogin(login)
+}
+
 func (p *Pool) DisableSession(login LoginAttempt) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -42,21 +50,73 @@ func (p *Pool) DisableSession(login LoginAttempt) {
 	}
 }
 
-// NoteGateway401 merges non-terminal 401s for the same login. A burst
-// has a fixed end so sustained failures still reach the existing threshold.
+// A rolling stream of 401s must not keep sending while we merge strikes.
+// Store the local pause with the other short, persisted operation holds.
+const loginHoldKey = "login_denied"
+const renewalProbeKey = "renewal_probe"
+const loginHold = time.Minute
+
+func (e *entry) loginUntil() time.Time { return e.operationHolds[loginHoldKey] }
+
 func (p *Pool) NoteGateway401(login LoginAttempt) {
+	p.HoldUnauthorized(login, 0)
+}
+
+// Until a successful chat, a new login or actual expiry pressure, don't
+// force another token exchange to diagnose an HTML edge denial.
+func (p *Pool) DeferRenewalProbe(login LoginAttempt) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	e := p.byUID[login.UID]
 	if !e.matchesLogin(login) || e.disabled || e.paused {
 		return
 	}
-	now := time.Now()
-	if now.Before(e.gateway401Until) {
+	until := accessExpiry(e)
+	if !until.After(time.Now()) || !until.After(e.operationHolds[renewalProbeKey]) {
 		return
 	}
-	e.gateway401Until = now.Add(5 * time.Second)
-	p.noteFailureLocked(e, now)
+	if e.operationHolds == nil {
+		e.operationHolds = make(map[string]time.Time)
+	}
+	e.operationHolds[renewalProbeKey] = until
+	p.dirty.Store(true)
+}
+
+func (p *Pool) RenewalProbeDeferred(a *auth.Auth) bool {
+	return p.OperationWait(a, renewalProbeKey) > 0 && !a.NeedsRefresh(auth.DefaultRefreshSkew)
+}
+
+// HoldUnauthorized stops traffic on this login without calling the upstream
+// or treating a bare 401 as proof of revocation. Late replies cannot affect
+// a new credential. Explicit upstream waits are separate from this local hold.
+func (p *Pool) HoldUnauthorized(login LoginAttempt, wait time.Duration) time.Duration {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e := p.byUID[login.UID]
+	if !e.matchesLogin(login) {
+		return 0
+	}
+	now := time.Now()
+	if wait > 0 && now.Add(wait).After(e.upstreamUntil) {
+		e.upstreamUntil = now.Add(wait)
+		e.enforceDeadline(now)
+		p.dirty.Store(true)
+	}
+	// Compare when the attempt began with the first observed denial. An
+	// already-running request can finish long after both clocks expire.
+	// Its server-specified deadline above remains authoritative.
+	if !e.disabled && !e.paused && !login.started.Before(e.gateway401Until) {
+		if !now.Before(e.loginUntil()) {
+			if e.operationHolds == nil {
+				e.operationHolds = map[string]time.Time{}
+			}
+			e.operationHolds[loginHoldKey] = now.Add(loginHold)
+			p.dirty.Store(true)
+		}
+		e.gateway401Until = now.Add(5 * time.Second)
+		p.noteFailureLocked(e, now)
+	}
+	return max(0, e.loginUntil().Sub(now), e.upstreamUntil.Sub(now), e.degradeUntil.Sub(now))
 }
 
 // NoteFailures 记录一次「不罚号的失败」（issue #114 连败兜底的喂入口）：

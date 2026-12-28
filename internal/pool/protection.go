@@ -53,15 +53,61 @@ func (p *Pool) restoreStopLocked(a *auth.Auth) {
 		return
 	}
 	rt := a.RefreshTokenValue()
-	if rt == "" || stop.Revoked[stopKey(rt)] {
+	if rt == "" && !a.LoginBlocked() || stop.Revoked[stopKey(rt)] || a.LoginBlocked() && e.reason == revokedReason {
 		if !e.disabled {
 			e.disabled, e.reason = true, revokedReason
 		}
 		e.renewDead, e.renewDeadKind = true, "revoked"
-	} else if e.disabled && e.reason == revokedReason && !e.restricted {
+	} else if rt != "" && e.disabled && e.reason == revokedReason && !e.restricted {
 		e.disabled, e.reason = false, ""
 		p.dirty.Store(true)
 	}
+}
+
+// A local pause is independent of manual pause and server revocation. A
+// subscription expiry or a gateway failure alone does not prove revocation.
+func (e *entry) credentialPaused() bool {
+	return e.verifyLogin || e.a.LoginBlocked() || e.renewDead && !e.a.ActiveLogin()
+}
+
+// StopRenewal consumes one physical result. A still-live access token is
+// not marked as revoked. Pause this login for verification without probing
+// the same refresh credential just to reach a failure threshold.
+func (p *Pool) StopRenewal(login LoginAttempt, kind string, accessRejected bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e := p.byUID[login.UID]
+	if !e.matchesLogin(login) || e.protected() || e.verifyLogin {
+		return
+	}
+	e.verifyLogin = true
+	if kind != "unverified" {
+		e.renewDead, e.renewDeadKind = true, kind
+		if accessRejected || !e.a.ActiveLogin() || e.sessionDeadFails > 0 {
+			e.sessionDeadFails++
+		}
+	}
+	p.dirty.Store(true)
+}
+
+// CredentialConflict also checks previous imports. A credential is never
+// proof of ownership for a second account.
+func (p *Pool) CredentialConflict(a *auth.Auth) bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	access, refresh := a.AccessTokenValue(), a.RefreshTokenValue()
+	for uid, e := range p.byUID {
+		if uid == a.UID || e.a == nil {
+			continue
+		}
+		e.a.Lock()
+		conflict := e.a.AccessToken == access || e.a.RefreshToken == refresh
+		e.a.Unlock()
+		if conflict {
+			return true
+		}
+	}
+	return false
 }
 
 // AddLogin is atomic with respect to any late platform refusal. Replacing
@@ -73,6 +119,11 @@ func (p *Pool) AddLogin(a *auth.Auth) {
 	changed := prev != nil && a.RefreshTokenValue() != "" && prev.a.RefreshTokenValue() != a.RefreshTokenValue()
 	p.upsertLocked(a)
 	e := p.byUID[a.UID]
+	if changed && !e.protected() {
+		delete(e.operationHolds, renewalProbeKey)
+		delete(e.operationHolds, loginHoldKey)
+		p.dirty.Store(true)
+	}
 	// 只清上次登录的本地连败状态。真实限流、手工停用和撤销记录仍由原逻辑处理。
 	if changed && !e.protected() && (e.consecutiveFails != 0 || !e.degradeUntil.IsZero()) {
 		e.consecutiveFails, e.degradeUntil = 0, time.Time{}
@@ -81,6 +132,15 @@ func (p *Pool) AddLogin(a *auth.Auth) {
 	if changed && e.disabled && !e.protected() && (e.reason == sessionDeadReason || e.reason == "refresh session dead") {
 		e.disabled, e.reason = false, ""
 		p.dirty.Store(true)
+	}
+}
+
+// RevokeLogin also covers standalone schedulers without a dispatch policy.
+func (p *Pool) RevokeLogin(login LoginAttempt) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if e := p.byUID[login.UID]; e.matchesLogin(login) {
+		p.markRenewDeadLocked(e, "revoked")
 	}
 }
 

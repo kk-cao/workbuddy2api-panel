@@ -9,7 +9,6 @@ package upstream
 import (
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"time"
 
@@ -55,10 +54,16 @@ func (c *Client) RunNightChats(a *auth.Auth, need int) (int64, error) {
 			if rc != nil {
 				rc.Close()
 			}
-			return ok, fmt.Errorf("第 %d 次对话失败: http=%d err=%v body=%.120s", i+1, status, err, respBody)
+			if err == nil {
+				err = &Error{Status: status, Kind: Classify(status, string(respBody)), Msg: truncate(string(respBody), 120)}
+			}
+			return ok, fmt.Errorf("第 %d 次对话失败: %w", i+1, err)
 		}
-		_, _ = io.Copy(io.Discard, io.LimitReader(rc, 1<<20))
+		_, streamErr := c.CheckAuxiliaryStream(a, rc)
 		rc.Close()
+		if streamErr != nil {
+			return ok, fmt.Errorf("第 %d 次对话失败: %w", i+1, streamErr)
+		}
 		if err := c.ReportChatActivityModel(a, fmt.Sprintf("wb2api-night-%d-%d", time.Now().UnixMilli(), i), "", "glm-5.2", "GLM-5.2"); err != nil {
 			return ok, fmt.Errorf("第 %d 次上报失败: %w", i+1, err)
 		}

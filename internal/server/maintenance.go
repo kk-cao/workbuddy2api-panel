@@ -1,9 +1,13 @@
 package server
 
 import (
+	"context"
+	"errors"
+	"net/http"
 	"time"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/upstream"
 )
 
@@ -94,23 +98,119 @@ func (h *Handler) stopOnRefusal(a *auth.Auth, op string, err error) *upstream.Er
 	return e
 }
 
-func (h *Handler) refreshForDispatch(a *auth.Auth) (bool, error, *upstream.Error) {
+// prepareDispatch shares the exact credential and cancellation checks between
+// chat and search. A failed refresh never falls through to a different login.
+func (h *Handler) prepareDispatch(ctx context.Context, a *auth.Auth) (pool.LoginAttempt, *upstream.Error) {
+	login := h.cfg.Pool.LoginAttempt(a)
+	if ctx.Err() != nil {
+		return login, cancelledDispatch()
+	}
+	if stop := h.BeforeSend(a, ""); stop != nil {
+		return login, stop
+	}
 	if !a.NeedsRefresh(h.cfg.RefreshSkew) {
-		return false, nil, nil
+		return login, nil
 	}
 	if wait := h.OperationWait(a, upstream.OpRefresh); wait > 0 {
-		return false, nil, &upstream.Error{Status: 429, Kind: upstream.ErrSoftRate, Msg: "credential refresh is temporarily paused", RetryAfter: wait, NoRetry: true}
+		return login, &upstream.Error{Status: 429, Kind: upstream.ErrSoftRate, Msg: "credential refresh is temporarily paused", RetryAfter: wait, NoRetry: true}
 	}
 	if stop := h.BeforeSend(a, upstream.OpRefresh); stop != nil {
-		return false, nil, stop
+		return login, stop
+	}
+	if ctx.Err() != nil {
+		return login, cancelledDispatch()
 	}
 	rt := a.RefreshTokenValue()
-	did, err := h.cfg.Upstream.RefreshTokenIfNeeded(a, h.cfg.RefreshSkew)
+	did, err := h.cfg.Upstream.RefreshForDispatch(ctx, a, h.cfg.RefreshSkew)
+	if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+		return login, cancelledDispatch()
+	}
 	if upstream.IsRevokedRefresh(err) {
 		h.RevokeRefresh(a, rt)
-		return false, err, &upstream.Error{Status: 403, Kind: upstream.ErrSessionDead, NoRetry: true, Msg: "refresh credential revoked; sign in again"}
+		return login, &upstream.Error{Status: 403, Kind: upstream.ErrSessionDead, NoRetry: true, Msg: "refresh credential revoked; sign in again"}
 	}
-	return did, err, h.stopOnRefusal(a, upstream.OpRefresh, err)
+	if err != nil && h.cfg.Upstream.RefreshUnavailable(a, err) {
+		var detail *upstream.Error
+		if !errors.As(err, &detail) || detail.Kind != upstream.ErrSessionDead && !detail.AccountRestricted() {
+			h.cfg.Pool.StopRenewal(login, "unverified", true)
+		}
+	}
+	if upstream.IsAuthRejected(err) {
+		var ue *upstream.Error
+		if errors.As(err, &ue) {
+			return login, h.stopAuth(login, ue)
+		}
+	}
+	if stop := h.stopOnRefusal(a, upstream.OpRefresh, err); stop != nil {
+		return login, stop
+	}
+	if err != nil {
+		// A temporary or uncertain exchange is not proof of a dead session.
+		// Back off the failed operation without moving this request to another user.
+		if !h.cfg.Pool.DispatchStillAllowed(a) {
+			return login, credentialStop()
+		}
+		h.cfg.Pool.HoldOperation(a, upstream.OpRefresh, time.Minute)
+		return login, &upstream.Error{Status: 503, Kind: upstream.ErrClient, NoRetry: true, RetryAfter: time.Minute, Msg: "credential refresh unavailable; check account status"}
+	}
+	if ctx.Err() != nil {
+		return login, cancelledDispatch()
+	}
+	if !h.cfg.Pool.DispatchStillAllowed(a) {
+		return login, credentialStop()
+	}
+	if did {
+		if h.cfg.Pool.ClearSessionDeadForGen(a.UID, login.Gen) && a.FilePath != "" && !h.cfg.Upstream.HasSavedRefresh(a) {
+			if err := a.SaveAtomic(); err != nil {
+				return login, &upstream.Error{Status: 503, NoRetry: true, LocalStop: true, Msg: "could not persist refreshed credentials"}
+			}
+		}
+		login = h.cfg.Pool.LoginAttempt(a)
+	}
+	return login, nil
+}
+
+func cancelledDispatch() *upstream.Error {
+	return &upstream.Error{Status: 499, Kind: upstream.ErrClient, LocalStop: true, NoRetry: true, Msg: "request cancelled"}
+}
+func credentialStop() *upstream.Error {
+	return &upstream.Error{Status: 403, Kind: upstream.ErrClient, LocalStop: true, NoRetry: true, Msg: "login changed or unavailable"}
+}
+
+// A gateway 401 is ambiguous. An explicit 12153 describes this session,
+// while an account restriction survives a replacement login.
+func (h *Handler) stopAuth(login pool.LoginAttempt, ue *upstream.Error) *upstream.Error {
+	stop := *ue
+	stop.NoRetry = true
+	stop.Status = http.StatusServiceUnavailable
+	if ue.Kind == upstream.ErrSessionDead || ue.Code == 12153 {
+		h.cfg.Pool.DisableSession(login)
+		stop.Kind = upstream.ErrSessionDead
+		stop.Msg = "upstream session is no longer valid; check account status"
+	} else {
+		stop.RetryAfter = max(ue.RetryAfter, h.cfg.Pool.HoldUnauthorized(login, ue.RetryAfter))
+		if upstream.IsGatewayPage401(ue) {
+			h.cfg.Pool.DeferRenewalProbe(login)
+		}
+		stop.Msg = "upstream authentication failed; dispatch temporarily paused"
+	}
+	return &stop
+}
+
+func (h *Handler) handleFrameFailure(a *auth.Auth, login pool.LoginAttempt, incident *incidents, realm, model string, e *upstream.Error) *upstream.Error {
+	h.cfg.Upstream.ObserveFrame(a, e)
+	if upstream.IsAuthRejected(e) {
+		return h.stopAuth(login, e)
+	}
+	incident.note(&h.dispatch, realm, model, e)
+	h.pauseMaintenanceOnChatError(a, e)
+	if e.Status != http.StatusForbidden || e.Kind != upstream.ErrClient {
+		h.applyErrorPolicy(login, e.Kind, e.Msg, model, e)
+	}
+	if upstream.IsAccountRestriction(e.Msg) {
+		h.noteAccountRestriction(a.Realm(), a.UID)
+	}
+	return e
 }
 
 // Keep a separate maintenance deadline. A refusal from a single endpoint
@@ -149,6 +249,9 @@ func (h *Handler) BeforeSend(a *auth.Auth, op string) *upstream.Error {
 	}
 	if wait := h.cfg.Pool.ExplicitWait(a, ""); wait > 0 {
 		return &upstream.Error{Status: 429, Kind: upstream.ErrSoftRate, Msg: "upstream wait is active", NoRetry: true, LocalStop: true, RetryAfter: wait}
+	}
+	if wait := h.cfg.Pool.LoginWait(a); wait > 0 {
+		return &upstream.Error{Status: 503, Kind: upstream.ErrClient, Msg: "login temporarily unavailable", NoRetry: true, LocalStop: true, RetryAfter: wait}
 	}
 	if !h.cfg.Pool.DispatchStillAllowed(a) {
 		return &upstream.Error{Status: 403, Kind: upstream.ErrClient, Msg: "account unavailable", NoRetry: true, LocalStop: true}

@@ -9,21 +9,27 @@ import (
 	"github.com/linguo2625469/workbuddy2api-panel/internal/upstream"
 )
 
-func (s *Scheduler) checkinGlobal(a *auth.Auth) {
+func (s *Scheduler) checkinGlobal(a *auth.Auth) error {
 	if a.IsEnterprise() {
-		return
+		return nil
 	}
+	login := s.cfg.Pool.LoginAttempt(a)
 	label := logfmt.Label(a.UID, a.NicknameValue())
 	// DailyCheckin already checks activity once and fails closed on errors.
 	if err := s.cfg.Upstream.DailyCheckin(a); err != nil {
 		if upstream.IsAlreadyCheckin(err) {
-			s.cfg.Pool.NoteCheckinDone(a.UID)
+			if !s.cfg.Pool.NoteLoginCheckin(login) {
+				return upstream.ErrMaintenancePaused
+			}
 			log.Printf("checkin %s: 国际版今天已签到（幂等）", label)
-			return
+			return nil
 		}
 		log.Printf("WARN: checkin %s: 国际版签到失败: %v", label, err)
-		return
+		return err
 	}
-	s.cfg.Pool.NoteCheckinDone(a.UID)
+	if !s.cfg.Pool.NoteLoginCheckin(login) {
+		return upstream.ErrMaintenancePaused
+	}
 	log.Printf("checkin %s: 国际版签到成功", label)
+	return nil
 }

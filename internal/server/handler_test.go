@@ -945,7 +945,8 @@ func TestChatModelForbiddenByAccountTypeReturns400(t *testing.T) {
 		&auth.Auth{UID: "cn1", Domain: "www.codebuddy.cn", AccessToken: "at-cn", ExpiresAt: 9999999999},
 		&auth.Auth{UID: "g1", Domain: "www.workbuddy.ai", AccessToken: "at-global", ExpiresAt: 9999999999},
 	)
-	h := NewHandler(Config{Pool: p, Upstream: up})
+	up.GlobalEnabled = true
+	h := NewHandler(Config{GlobalEnabled: true, Pool: p, Upstream: up})
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
 		strings.NewReader(`{"model":"global:gpt-5.6-sol","messages":[]}`)))

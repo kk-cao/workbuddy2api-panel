@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/loginsite"
 )
@@ -88,12 +89,12 @@ func TestPollAuthorization(t *testing.T) {
 			{"tokenRejected", `{"code":999,"msg":"secret-msg"}`, "", 200, 1, "999"},
 			{"wrongRealm", strings.Replace(good, site.Domain, other, 1), account, 200, 1, "realm"},
 			{"missingRefresh", strings.Replace(good, "secret-refresh", "", 1), account, 200, 1, "token"},
-			{"blankAccess", strings.Replace(good, "secret-access", " ", 1), account, 200, 1, "waiting"},
+			{"blankAccess", strings.Replace(good, "secret-access", " ", 1), account, 200, 1, "token"},
 			{"noExpiry", strings.Replace(good, "3600", "0", 1), account, 200, 1, "token"},
 		} {
 			t.Run(id+"/"+tc.name, func(t *testing.T) {
 				path := filepath.Join(t.TempDir(), "state.json")
-				raw, _ := json.Marshal(loginState{State: "secret-state+&#", Realm: site.Realm, Site: id})
+				raw, _ := json.Marshal(loginState{CreatedAt: time.Now().UTC(), State: "secret-state+&#", Realm: site.Realm, Site: id})
 				if err := os.WriteFile(path, raw, 0600); err != nil {
 					t.Fatal(err)
 				}
@@ -128,7 +129,13 @@ func TestPollAuthorization(t *testing.T) {
 				}
 				saved, err := os.ReadFile(path)
 				if tc.want != "" {
-					if !failed || out.Len() != 0 || !bytes.Equal(saved, raw) || err != nil {
+					// Only a pending token exchange is safe to repeat. In particular,
+					// an account or output failure must not restore the spent state.
+					stateOK := os.IsNotExist(err)
+					if tc.name == "tokenPending" {
+						stateOK = err == nil && bytes.Equal(saved, raw)
+					}
+					if !failed || out.Len() != 0 || !stateOK {
 						t.Errorf("failed=%v stdout bytes=%d state err=%v", failed, out.Len(), err)
 					}
 					if strings.Contains(msg, "secret") || !strings.Contains(msg, tc.want) {
@@ -162,6 +169,7 @@ func TestPollRejectsInvalidStateBeforeRequest(t *testing.T) {
 		{State: "secret-state", Realm: "global", Site: "workbuddy"},
 	} {
 		path := filepath.Join(t.TempDir(), "state.json")
+		st.CreatedAt = time.Now().UTC()
 		raw, _ := json.Marshal(st)
 		if err := os.WriteFile(path, raw, 0600); err != nil {
 			t.Fatal(err)

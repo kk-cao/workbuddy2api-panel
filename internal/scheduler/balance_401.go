@@ -1,16 +1,14 @@
 package scheduler
 
-// balance_401.go 余额探测 401 的登录态求证：通过 RefreshToken 区分会话真死（12153）与
-// 降级 token（billing 401 但 refresh 可换新），仅前者的过期 AT 才喂 NoteSessionDead。
+// 余额接口只允许一次普通 401 的合并求证。明确拒绝、禁止重试和
+// 不确定的换发结果都不能通过再次发送旧 RT 来确认。
 
 import (
 	"errors"
 	"log"
-	"net/http"
 	"time"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
-	"github.com/linguo2625469/workbuddy2api-panel/internal/logfmt"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/upstream"
 )
@@ -22,9 +20,14 @@ type authHealStamp struct {
 	gen uint64
 }
 
-func (s *Scheduler) noteBalanceAuthFailure(a *auth.Auth, uid string, probeErr error) {
+func (s *Scheduler) noteBalanceAuthFailure(a *auth.Auth, login pool.LoginAttempt, probeErr error) {
+	uid, credGen := login.UID, login.Gen
 	var ue *upstream.Error
-	if !errors.As(probeErr, &ue) || ue.Status != http.StatusUnauthorized {
+	if !errors.As(probeErr, &ue) || !upstream.IsAuthRejected(probeErr) {
+		return
+	}
+	if ue.Kind == upstream.ErrSessionDead || ue.Code == 12153 {
+		s.cfg.Pool.DisableSession(login)
 		return
 	}
 	if a.RefreshTokenValue() == "" {
@@ -35,13 +38,19 @@ func (s *Scheduler) noteBalanceAuthFailure(a *auth.Auth, uid string, probeErr er
 		return
 	}
 	defer release()
-	credGen := s.cfg.Pool.CredGenFor(a)
-	if credGen == 0 {
+	if !s.cfg.Pool.LoginCurrent(login) {
 		return
 	}
-	label := logfmt.Label(uid, a.NicknameValue())
-	// 降级 token 刷新成功与「RT 失效但 AT 仍有效」均进入退避窗口，避免每 5 分钟白刷；
-	// 真死号不进入退避，确保连续失败按原阈值及时禁用。
+	if upstream.IsGatewayPage401(probeErr) && !a.NeedsRefresh(auth.DefaultRefreshSkew) {
+		s.cfg.Pool.HoldUnauthorized(login, ue.RetryAfter)
+		s.cfg.Pool.DeferRenewalProbe(login)
+		log.Printf("balance realm=%s: gateway 401, premature renewal suppressed", a.Realm())
+		return
+	}
+	if s.cfg.Pool.RenewalProbeDeferred(a) {
+		return
+	}
+	label := a.Realm()
 	if !s.allowAuthHeal(uid, credGen) {
 		s.logAuthSkipOnce(uid, label)
 		return
@@ -49,52 +58,43 @@ func (s *Scheduler) noteBalanceAuthFailure(a *auth.Auth, uid string, probeErr er
 	if !s.canMaintain(a) || upstream.MaintenanceStopped(probeErr) || s.cfg.Upstream.OperationWait(a, upstream.OpRefresh) > 0 {
 		return
 	}
-	rt := a.RefreshTokenValue()
-	rerr := s.cfg.Upstream.RefreshToken(a)
-	if upstream.IsRevokedRefresh(rerr) {
-		s.cfg.Pool.RevokeRefresh(a, rt)
+	if !s.cfg.Pool.LoginCurrent(login) {
 		return
 	}
+	rerr := s.cfg.Upstream.RefreshForBalance(a)
 	if rerr != nil {
-		s.cfg.Upstream.ObserveRefreshError(a, rerr)
-	}
-	if rerr == nil {
-		cleared := s.cfg.Pool.ClearSessionDeadForGen(uid, credGen)
-		if cleared && !s.cfg.Upstream.HasSavedRefresh(a) {
-			if serr := a.SaveAtomic(); serr != nil {
-				log.Printf("balance %s: 401 后刷新成功但落盘失败: %v", label, serr)
-			}
-		}
-		if cleared {
-			s.noteAuthHeal(uid, credGen)
-			log.Printf("balance %s: 401 经 refresh 求证为降级 token（会话仍活），已换新 token 并清 session dead 计数", label)
-		}
+		s.renewalFailure(a, login, rerr, true)
 		return
 	}
-	var re *upstream.Error
-	if errors.As(rerr, &re) && re.Kind == upstream.ErrSessionDead {
-		// SessionDeadFails>0 例外：已真打过 401 且 refresh 求证死亡，JWT exp 不代表可用（#296）。
-		usable := upstream.SessionDeadButUsable(a)
-		if st, ok := s.cfg.Pool.Status(uid); ok && st.SessionDeadFails > 0 {
-			usable = false
-		}
-		kind := upstream.RefreshDeadKind(rerr)
-		if usable {
-			if s.cfg.Pool.MarkRenewDeadForGen(uid, credGen, kind) {
-				s.noteAuthHeal(uid, credGen)
-				log.Printf("balance %s: refresh token 已失效（kind=%s）但 access token 仍有效，不计 session dead", label, kind)
-			}
-			return
-		}
-		if fails, disabled := s.cfg.Pool.NoteSessionDeadForGen(uid, credGen); disabled {
-			log.Printf("balance %s: 连续 %d 次 401 且 refresh 判死（kind=%s）— 禁用（需重新登录）", label, pool.SessionDeadThreshold(), kind)
-			return
-		} else if fails > 0 {
-			log.Printf("balance %s: 401 且 refresh 判死（kind=%s，计入 session dead 计数，连续 %d 次将禁用）", label, kind, pool.SessionDeadThreshold())
-		}
+	if s.cfg.Pool.ClearSessionDeadForGen(uid, credGen) {
+		s.noteAuthHeal(uid, credGen)
+		log.Printf("balance realm=%s: access renewed after authentication failure", label)
+	}
+}
+
+// Only the leader of a physical renewal records its outcome, while still
+// holding beginRenewal. No error text or account identifier enters the log.
+func (s *Scheduler) renewalFailure(a *auth.Auth, login pool.LoginAttempt, err error, accessRejected bool) {
+	kind := upstream.RefreshDeadKind(err)
+	log.Printf("renewal realm=%s kind=%s", a.Realm(), kind)
+	if upstream.IsRevokedRefresh(err) {
+		s.cfg.Pool.RevokeLogin(login)
 		return
 	}
-	log.Printf("balance %s: 401 但 refresh 失败（非 session dead，不计罚）: %v", label, rerr)
+	s.cfg.Upstream.ObserveRefreshError(a, err)
+	var ue *upstream.Error
+	if errors.As(err, &ue) && !ue.LocalStop {
+		if ue.Kind == upstream.ErrSessionDead || ue.Code == 12153 && ue.Status < 500 {
+			s.cfg.Pool.StopRenewal(login, kind, accessRejected)
+			return
+		}
+		if upstream.IsAuthRejected(err) {
+			s.cfg.Pool.HoldUnauthorized(login, ue.RetryAfter)
+		}
+	}
+	if s.cfg.Upstream.RefreshUnavailable(a, err) {
+		s.cfg.Pool.StopRenewal(login, "unverified", true)
+	}
 }
 
 func (s *Scheduler) allowAuthHeal(uid string, gen uint64) bool {

@@ -12,7 +12,6 @@ package server
 import (
 	"context"
 	"errors"
-	"log"
 	"net/http"
 	"strings"
 
@@ -62,6 +61,9 @@ func (h *Handler) runSearch(ctx context.Context, query string, maxResults int, m
 	var lastKind upstream.ErrKind
 
 	for i := 0; i < h.cfg.MaxRotate; i++ {
+		if ctx.Err() != nil {
+			return nil, &searchFailure{status: 499, msg: "request cancelled", stop: cancelledDispatch()}
+		}
 		acct := h.cfg.Pool.PickExcluding(tried)
 		if acct == nil {
 			break
@@ -84,58 +86,10 @@ func (h *Handler) runSearch(ctx context.Context, query string, maxResults int, m
 			}
 			continue
 		}
-		// token 临近过期先刷新：搜索与 chat 共用同一 accessToken，把过期 token
-		// 打到搜索端点会换回 401，被 applyErrorPolicy 当账号故障处置、误伤健康号。
-		login := h.cfg.Pool.LoginAttempt(acct)
-		credGen := login.Gen
-		didRefresh, rerr, denied := h.refreshForDispatch(acct)
+		login, denied := h.prepareDispatch(ctx, acct)
 		if denied != nil {
 			h.cfg.Pool.Release(acct.UID)
 			return nil, &searchFailure{status: denied.Status, msg: denied.Msg, stop: denied}
-		}
-		if !h.cfg.Pool.DispatchStillAllowed(acct) {
-			h.cfg.Pool.Release(acct.UID)
-			return nil, &searchFailure{status: http.StatusForbidden, msg: "account no longer available after credential check"}
-		}
-		if rerr != nil {
-			var ue *upstream.Error
-			usable := upstream.SessionDeadButUsable(acct)
-			if st, ok := h.cfg.Pool.Status(acct.UID); ok && st.SessionDeadFails > 0 {
-				usable = false
-			}
-			if errors.As(rerr, &ue) && ue.Kind == upstream.ErrSessionDead && usable {
-				if h.cfg.Pool.MarkRenewDeadForGen(acct.UID, credGen, upstream.RefreshDeadKind(rerr)) {
-					log.Printf("INFO: [server] search 账号 %s refresh token 已失效但 access token 仍有效，用现有 token 继续",
-						logfmt.Label(acct.UID, acct.NicknameValue()))
-				}
-			} else {
-				h.cfg.Pool.Release(acct.UID)
-				lastErr = rerr
-				if errors.As(rerr, &ue) {
-					lastStatus, lastKind = ue.Status, ue.Kind
-					if ue.Kind == upstream.ErrSessionDead {
-						h.cfg.Pool.DisableForGen(acct.UID, credGen, "refresh session dead")
-					} else {
-						h.applyErrorPolicy(login, ue.Kind, ue.Msg, "", ue)
-					}
-				} else {
-					h.cfg.Pool.NoteFailures(acct.UID)
-					lastStatus = http.StatusServiceUnavailable
-				}
-				if !rotateBackoff(i, ctx) {
-					break
-				}
-				continue
-			}
-		} else if didRefresh {
-			login = h.cfg.Pool.LoginAttempt(acct)
-			if h.cfg.Pool.ClearSessionDeadForGen(acct.UID, credGen) && !h.cfg.Upstream.HasSavedRefresh(acct) {
-				if serr := acct.SaveAtomic(); serr != nil {
-					// 刷新成功但落盘失败：下次启动会拿旧 token，必须暴露。
-					log.Printf("ERR: [server] search refresh acct=%s: save auth failed: %v",
-						logfmt.Label(acct.UID, acct.NicknameValue()), serr)
-				}
-			}
 		}
 
 		// 记账：搜索没有 chatStat，账号信息直接写进 trace，面板才能看出「这次搜索用了哪个号」。
@@ -153,10 +107,21 @@ func (h *Handler) runSearch(ctx context.Context, query string, maxResults int, m
 		if serr == nil {
 			return out, nil
 		}
+		if upstream.IsAuthRejected(serr) {
+			var rejected *upstream.Error
+			if errors.As(serr, &rejected) {
+				stop := h.stopAuth(login, rejected)
+				return nil, &searchFailure{status: stop.Status, msg: stop.Msg, stop: stop}
+			}
+		}
 		if stop := h.stopOnRefusal(acct, upstream.OpSearch, serr); stop != nil {
 			if stop.Kind == upstream.ErrWafBlock {
 				h.applyErrorPolicy(login, stop.Kind, stop.Msg, "", stop)
 			}
+			return nil, &searchFailure{status: stop.Status, msg: stop.Msg, stop: stop}
+		}
+		if ctx.Err() != nil || errors.Is(serr, context.Canceled) {
+			stop := cancelledDispatch()
 			return nil, &searchFailure{status: stop.Status, msg: stop.Msg, stop: stop}
 		}
 		lastErr = serr

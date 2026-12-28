@@ -75,7 +75,8 @@ func (e *Error) readChatPolicy(h http.Header, raw []byte) {
 		data, _ := node["data"].(map[string]any)
 		for _, env := range []map[string]any{node, data} {
 			policy, _ := env["retry_policy"].(map[string]any)
-			for _, flag := range []any{env["retry"], policy["retry"]} {
+			alternate, _ := env["retryPolicy"].(map[string]any)
+			for _, flag := range []any{env["retry"], policy["retry"], alternate["retry"]} {
 				switch v := flag.(type) {
 				case bool:
 					if !v {
@@ -87,8 +88,10 @@ func (e *Error) readChatPolicy(h http.Header, raw []byte) {
 					}
 				}
 			}
-			readWait(policy["retry_after"])
-			readWait(env["retry_after"])
+			for _, where := range []map[string]any{env, policy, alternate} {
+				readWait(where["retry_after"])
+				readWait(where["retryAfter"])
+			}
 			if nested, ok := env["error"].(map[string]any); ok {
 				visit(nested, depth+1)
 			}

@@ -171,6 +171,7 @@ func TestFetchGlobalModelsPersonalSkipsEnterpriseOnV3OKAndFallbacksOnFail(t *tes
 			entCalled++
 			return jsonResp(500, `<html>error</html>`), nil
 		})
+		c.GlobalEnabled = true
 		a := &auth.Auth{UID: "p1", AccessToken: "at", Domain: "www.workbuddy.ai"}
 		a.BackfillRealm()
 		names, _, _, _, err := c.probeGlobalModels(a)
@@ -194,6 +195,7 @@ func TestFetchGlobalModelsPersonalSkipsEnterpriseOnV3OKAndFallbacksOnFail(t *tes
 			entCalled++
 			return jsonResp(200, `{"code":0,"data":{"models":[{"id":"glm-5.2","maxInputTokens":128000,"maxOutputTokens":32000}],"agents":[{"name":"cli","models":["glm-5.2"]}]}}`), nil
 		})
+		c.GlobalEnabled = true
 		a := &auth.Auth{UID: "p1", AccessToken: "at", Domain: "www.workbuddy.ai"}
 		a.BackfillRealm()
 		names, _, _, _, err := c.probeGlobalModels(a)
@@ -217,6 +219,7 @@ func TestFetchGlobalModelsPersonalSkipsEnterpriseOnV3OKAndFallbacksOnFail(t *tes
 			entCalled++
 			return jsonResp(200, `{"code":0,"data":{"models":[{"id":"m-ent","maxInputTokens":128000,"maxOutputTokens":32000}],"agents":[{"name":"cli","models":["m-ent"]}]}}`), nil
 		})
+		c.GlobalEnabled = true
 		a := &auth.Auth{UID: "e1", AccessToken: "at", EnterpriseID: "ent-1", Domain: "www.workbuddy.ai"}
 		a.BackfillRealm()
 		names, _, _, _, err := c.probeGlobalModels(a)

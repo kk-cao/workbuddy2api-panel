@@ -65,8 +65,8 @@ func TestSaveAtomicRoundtrip(t *testing.T) {
 // 解析失败的文件静默跳过。
 func TestLoadDirLoadsAllValid(t *testing.T) {
 	dir := t.TempDir()
-	cn := `{"auth":{"accessToken":"at1","refreshToken":"r","expiresAt":1,"domain":""},"account":{"uid":"cn1"}}`
-	other := `{"auth":{"accessToken":"at2","refreshToken":"r","expiresAt":1,"domain":"example.com"},"account":{"uid":"u2"}}`
+	cn := `{"auth":{"accessToken":"at1","refreshToken":"r-cn1","expiresAt":1,"domain":""},"account":{"uid":"cn1"}}`
+	other := `{"auth":{"accessToken":"at2","refreshToken":"r-u2","expiresAt":1,"domain":"example.com"},"account":{"uid":"u2"}}`
 	bad := `not json`
 	os.WriteFile(filepath.Join(dir, "workbuddy-cn1.json"), []byte(cn), 0o600)
 	os.WriteFile(filepath.Join(dir, "workbuddy-u2.json"), []byte(other), 0o600)
@@ -146,10 +146,10 @@ func TestLoadDirBackfillsRealm(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	fixtures := map[string]string{
-		"workbuddy-g1.json": `{"auth":{"accessToken":"at","refreshToken":"r","expiresAt":1,"domain":"www.workbuddy.ai"},"account":{"uid":"g1"}}`,
-		"workbuddy-c1.json": `{"auth":{"accessToken":"at","refreshToken":"r","expiresAt":1,"domain":""},"account":{"uid":"c1"}}`,
+		"workbuddy-g1.json": `{"auth":{"accessToken":"at-g1","refreshToken":"r-g1","expiresAt":1,"domain":"www.workbuddy.ai"},"account":{"uid":"g1"}}`,
+		"workbuddy-c1.json": `{"auth":{"accessToken":"at-c1","refreshToken":"r-c1","expiresAt":1,"domain":""},"account":{"uid":"c1"}}`,
 		// 已有 realm 的不因 domain 变化被覆盖：global domain + 显式 cn → 保持 cn
-		"workbuddy-c2.json": `{"auth":{"accessToken":"at","refreshToken":"r","expiresAt":1,"domain":"www.workbuddy.ai","realm":"cn"},"account":{"uid":"c2"}}`,
+		"workbuddy-c2.json": `{"auth":{"accessToken":"at-c2","refreshToken":"r-c2","expiresAt":1,"domain":"www.workbuddy.ai","realm":"cn"},"account":{"uid":"c2"}}`,
 	}
 	for name, body := range fixtures {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
@@ -191,7 +191,7 @@ func TestLoadDirBackfillsRealm(t *testing.T) {
 func TestLoadDirBackfillWriteFailureDoesNotBlock(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	good := `{"auth":{"accessToken":"at","refreshToken":"r","expiresAt":1,"domain":"www.workbuddy.ai"},"account":{"uid":"g1"}}`
+	good := `{"auth":{"accessToken":"at-g1","refreshToken":"r-g1","expiresAt":1,"domain":"www.workbuddy.ai"},"account":{"uid":"g1"}}`
 	if err := os.WriteFile(filepath.Join(dir, "workbuddy-g1.json"), []byte(good), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -199,7 +199,7 @@ func TestLoadDirBackfillWriteFailureDoesNotBlock(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(dir, "workbuddy-c1.json.tmp"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	bad := `{"auth":{"accessToken":"at","refreshToken":"r","expiresAt":1},"account":{"uid":"c1"}}`
+	bad := `{"auth":{"accessToken":"at-c1","refreshToken":"r-c1","expiresAt":1},"account":{"uid":"c1"}}`
 	if err := os.WriteFile(filepath.Join(dir, "workbuddy-c1.json"), []byte(bad), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -219,15 +219,12 @@ func TestLoadDirBackfillWriteFailureDoesNotBlock(t *testing.T) {
 	}
 }
 
-// TestLoadDirDuplicateUIDWarning 同 UID 双 realm auth 文件（概率近零的 EDGE）：LoadDir
-// 检测到重复 UID 时打 WARN（含两文件路径），且不改变加载行为——后载入者胜出（返回 1 个、
-// 不 panic、realm 为后载入者值）。LoadDir 现在有额外 seenUID 副作用，逐字验证 WARN。
+// 重复 UID 仍按原顺序返回，但全部隔离，警告不得泄漏 UID 或路径。
 func TestLoadDirDuplicateUIDWarning(t *testing.T) {
 	dir := t.TempDir()
-	// 同一 UID u9 的两个文件：cn realm 文件按文件名排序在前（workbuddy-a-...），
-	// global realm 文件在后 → 后载入者（global）胜出。
+
 	cn := `{"auth":{"accessToken":"at1","refreshToken":"r","expiresAt":1,"domain":"www.codebuddy.cn"},"account":{"uid":"u9"}}`
-	gl := `{"auth":{"accessToken":"at2","refreshToken":"r","expiresAt":1,"domain":"www.workbuddy.ai"},"account":{"uid":"u9"}}`
+	gl := `{"auth":{"accessToken":"at2","refreshToken":"r2","expiresAt":1,"domain":"www.workbuddy.ai"},"account":{"uid":"u9"}}`
 	if err := os.WriteFile(filepath.Join(dir, "workbuddy-a-cn.json"), []byte(cn), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -256,11 +253,14 @@ func TestLoadDirDuplicateUIDWarning(t *testing.T) {
 	if len(list) != 2 {
 		t.Fatalf("want 2 accounts loaded (dedup later in pool), got %d", len(list))
 	}
-	// WARN 已触发且含两文件路径。
+	if !list[0].LoginBlocked() || !list[1].LoginBlocked() || filepath.Base(list[0].FilePath) != "workbuddy-a-cn.json" || filepath.Base(list[1].FilePath) != "workbuddy-z-global.json" {
+		t.Fatal("duplicate UID was not isolated in file order")
+	}
 	if !strings.Contains(string(raw), "WARN: uid") ||
 		!strings.Contains(string(raw), "duplicated") ||
-		!strings.Contains(string(raw), "workbuddy-a-cn.json") ||
-		!strings.Contains(string(raw), "workbuddy-z-global.json") {
-		t.Errorf("expected WARN with both paths, got output: %s", string(raw))
+		strings.Contains(string(raw), "u9") ||
+		strings.Contains(string(raw), "workbuddy-a-cn.json") ||
+		strings.Contains(string(raw), "workbuddy-z-global.json") {
+		t.Errorf("expected redacted duplicate warning, got output: %s", string(raw))
 	}
 }

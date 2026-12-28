@@ -82,9 +82,9 @@ func TestRefreshTokenSingleFlightIsPerAccount(t *testing.T) {
 		return jsonResp(200, `{"code":0,"data":{"accessToken":"at1","refreshToken":"rt1","expiresIn":3600}}`), nil
 	})
 	accounts := []*auth.Auth{
-		{UID: "uid-a", AccessToken: "at0", RefreshToken: "rt0", ExpiresAt: 1},
-		{UID: "uid-b", AccessToken: "at0", RefreshToken: "rt0", ExpiresAt: 1},
-		{UID: "uid-c", AccessToken: "at0", RefreshToken: "rt0", ExpiresAt: 1},
+		{UID: "uid-a", AccessToken: "at0", RefreshToken: "rt0-a", ExpiresAt: 1},
+		{UID: "uid-b", AccessToken: "at0", RefreshToken: "rt0-b", ExpiresAt: 1},
+		{UID: "uid-c", AccessToken: "at0", RefreshToken: "rt0-c", ExpiresAt: 1},
 	}
 	var wg sync.WaitGroup
 	for _, a := range accounts {
@@ -102,10 +102,8 @@ func TestRefreshTokenSingleFlightIsPerAccount(t *testing.T) {
 	}
 }
 
-// TestRefreshAdoptsNewerDiskTokenAfterSessionDead 验证跨进程兜底：内存 RT 已被上游
-// 判 12153，但磁盘上的 auth 文件已被另一进程（如 signin 工具）rotate 过时，采纳
-// 磁盘 token 重试一次即可自救，而不是直接把账号判死。
-func TestRefreshAdoptsNewerDiskTokenAfterSessionDead(t *testing.T) {
+// A longer expiry is not proof that a file is the newer login.
+func TestRefreshRejectsUnverifiedDiskTokenBeforeSend(t *testing.T) {
 	dir := t.TempDir()
 	fp := filepath.Join(dir, "uid-a.json")
 	disk := `{"auth":{"accessToken":"at-disk","refreshToken":"rt-disk","expiresAt":1999999999,"domain":"copilot.tencent.com","realm":"cn"},"account":{"uid":"uid-a"}}`
@@ -113,37 +111,14 @@ func TestRefreshAdoptsNewerDiskTokenAfterSessionDead(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var mu sync.Mutex
-	var seen []string
+	hits := 0
 	c := testClient(func(r *http.Request) (*http.Response, error) {
-		if strings.HasSuffix(r.URL.Path, "/console/account") {
-			return jsonResp(200, `{"code":0,"data":{"uid":"uid-a","nickname":"n"}}`), nil
-		}
-		rt := r.Header.Get("X-Refresh-Token")
-		mu.Lock()
-		seen = append(seen, rt)
-		mu.Unlock()
-		if rt != "rt-disk" {
-			return &http.Response{
-				StatusCode: 401,
-				Header:     http.Header{"Content-Type": []string{"application/json"}},
-				Body:       io.NopCloser(strings.NewReader(`{"code":12153,"msg":"refresh token is invalid"}`)),
-			}, nil
-		}
-		return jsonResp(200, `{"code":0,"data":{"accessToken":"at2","refreshToken":"rt2","expiresIn":3600}}`), nil
+		hits++
+		return jsonResp(401, `{"code":12153,"msg":"refresh token is invalid"}`), nil
 	})
 	a := &auth.Auth{UID: "uid-a", AccessToken: "at0", RefreshToken: "rt0", ExpiresAt: 1, FilePath: fp}
-
-	if err := c.RefreshToken(a); err != nil {
-		t.Fatalf("refresh should recover from disk token: %v", err)
-	}
-	if a.RefreshToken != "rt2" || a.AccessToken != "at2" {
-		t.Errorf("tokens not updated after retry: at=%q rt=%q", a.AccessToken, a.RefreshToken)
-	}
-	mu.Lock()
-	defer mu.Unlock()
-	if len(seen) != 2 || seen[0] != "rt0" || seen[1] != "rt-disk" {
-		t.Errorf("refresh attempts = %v, want [rt0 rt-disk]", seen)
+	if err := c.RefreshToken(a); err == nil || hits != 0 || a.RefreshToken != "rt0" || a.AccessToken != "at0" {
+		t.Fatalf("disk replacement was not isolated, attempts=%d", hits)
 	}
 }
 

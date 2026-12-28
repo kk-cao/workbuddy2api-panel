@@ -34,6 +34,72 @@ func IsEmptyStreamError(err error) bool { return errors.Is(err, errEmptyStream) 
 // IsOrphanMarkupError 报告错误是否为「上游流仅产出孤立 DSML 闭标签」。
 func IsOrphanMarkupError(err error) bool { return errors.Is(err, errOrphanMarkupStream) }
 
+// readReplyLine keeps SSE incremental. Only a bare JSON body (HTTP 200
+// instead of an event stream) needs a decoder spanning multiple lines.
+// Process payload before err: the final read can also carry a complete denial.
+func readReplyLine(br *bufio.Reader) (payload, other string, err error) {
+	line, err := br.ReadString('\n')
+	text := strings.TrimRight(line, "\r\n")
+	if data, ok := strings.CutPrefix(text, "data:"); ok {
+		return strings.TrimPrefix(data, " "), "", err
+	}
+	if strings.HasPrefix(strings.TrimSpace(text), "{") {
+		var raw json.RawMessage
+		var body io.Reader = strings.NewReader(line)
+		if err == nil {
+			body = io.MultiReader(body, br)
+		}
+		if decodeErr := json.NewDecoder(body).Decode(&raw); decodeErr != nil {
+			if err != nil && err != io.EOF {
+				return "", "", err
+			}
+			return "", "", ErrStreamRead
+		}
+		return string(raw), "", io.EOF
+	}
+	if text != "" {
+		other = line
+	}
+	return "", other, err
+}
+
+// Inspect only the envelope. Text, tool arguments and usage can contain
+// arbitrary codes or even quoted upstream errors.
+func replyFrameError(obj map[string]any, payload string) *Error {
+	if obj["error"] == nil && obj["code"] == nil && obj["data"] == nil {
+		return nil
+	}
+	env, failed, err := decodeMaintenanceEnvelope([]byte(payload))
+	if err != nil {
+		// Legacy errors sometimes carry a symbolic code instead of a number.
+		if obj["error"] != nil && obj["error"] != false {
+			return FrameError(payload)
+		}
+		return nil
+	}
+	if !failed {
+		return nil
+	}
+	if env.nestedFailure || protectedReplyCode(env.Code) {
+		return FrameError(payload)
+	}
+	return nil
+}
+
+// Malformed error envelopes are read failures, never revocation evidence.
+// Keep the existing fallback for unrelated non-JSON SSE messages.
+func partialReplyError(payload string) bool {
+	return looksLikeJSON(payload) && (strings.Contains(payload, `"error"`) || strings.Contains(payload, `"code"`))
+}
+
+func protectedReplyCode(code int) bool {
+	switch code {
+	case 401, 403, 429, 12153, 11140:
+		return true
+	}
+	return false
+}
+
 // Aggregate 读取完整 SSE 流，聚合 delta.content 为单个 OpenAI chat.completion 响应。
 // 分片/半行由 bufio.Reader.ReadString 处理；遇到 "data: [DONE]" 结束。
 // tool_calls 以流式 delta 到达（按 index 合并：首片带 id/type/name，后续只带 arguments 片段）。
@@ -170,35 +236,31 @@ func aggregateReply(r io.Reader, tap *ExtraFieldsTap, toolNames *ToolNameMap, re
 		}
 	}
 	for {
-		line, err := br.ReadString('\n')
-		if err != nil && err != io.EOF {
-			return nil, err
-		}
-		line = strings.TrimRight(line, "\r\n")
-		if strings.HasPrefix(line, "data: ") {
-			payload := strings.TrimPrefix(line, "data: ")
+		payload, _, err := readReplyLine(br)
+		if payload != "" {
 			if payload == "[DONE]" {
-				// 上游显式结束：停止读取，DONE 之后的任何数据一律忽略。
 				sawDone = true
 				break
 			} else {
-				var chunks []map[string]any
 				var whole map[string]any
-				if json.Unmarshal([]byte(payload), &whole) == nil {
-					chunks = []map[string]any{whole}
-				} else {
-					for _, part := range SplitConcatenatedJSON(payload) {
-						var c map[string]any
-						if json.Unmarshal([]byte(part), &c) == nil {
-							chunks = append(chunks, c)
-						}
-					}
+				parts := []string{payload}
+				if json.Unmarshal([]byte(payload), &whole) != nil {
+					whole = nil
+					parts = SplitConcatenatedJSON(payload)
 				}
-				for _, chunk := range chunks {
+				for _, part := range parts {
+					chunk := whole
+					if chunk == nil && json.Unmarshal([]byte(part), &chunk) != nil {
+						if requireTerminal && partialReplyError(part) {
+							return nil, ErrStreamRead
+						}
+						continue
+					}
 					progress.observe(chunk)
-					if requireTerminal && chunk["error"] != nil {
-						raw, _ := json.Marshal(chunk)
-						return nil, FrameError(string(raw))
+					if requireTerminal {
+						if failure := replyFrameError(chunk, part); failure != nil {
+							return nil, failure
+						}
 					}
 					// 有效事件计数：仅 JSON 解析成功的数据帧计入（解析失败沿用静默 continue）。
 					validEvents++
@@ -252,8 +314,11 @@ func aggregateReply(r io.Reader, tap *ExtraFieldsTap, toolNames *ToolNameMap, re
 				}
 			}
 		}
-		if err == io.EOF {
-			break
+		if err != nil {
+			if err == io.EOF {
+				break
+			}
+			return nil, err
 		}
 	}
 	if validEvents == 0 {
@@ -519,9 +584,7 @@ func normalizeFrame(obj map[string]any) map[string]any {
 // 调用方必须先设置过 status 200；本函数自设 SSE headers。
 // 流式策略：逐帧透传（规范化已剥空 content 噪声），恢复与上游一致的平滑流式。
 //
-// StreamHint 变体（gateway_hint 任务）：上游 error 帧透传时附加
-// error.gateway_hint 字段——message 原文不动，hint 并列补充；hintFn 返回空串
-// 或 nil 时与 Stream 行为逐字节一致。
+// 鉴权与拒绝帧只向观察者提供原文，向客户端写出固定错误。
 func Stream(w http.ResponseWriter, r io.Reader) error {
 	return StreamHint(w, r, nil)
 }
@@ -583,11 +646,9 @@ func WithErrorFrameObserver(fn func(payload string)) StreamOption {
 	return func(o *streamOptions) { o.onErrorFrame = fn }
 }
 
-// StreamHint 同 Stream，但上游 error 帧透出前把 hintFn(payload) 的返回值写入
-// error.gateway_hint。hintFn 为 nil 或返回空串 → 原样透传（零改写）。
-// 空流兜底 error 帧（"empty upstream stream"）不带 hint（网关本地故障形态
-// 未覆盖，不编造）。
-// opts：旁路观测开关（见 WithErrorFrameObserver），不改变任何透传字节。
+// StreamHint 在写出前按需给错误帧追加 gateway_hint。鉴权与拒绝帧先脱敏。
+// 受保护的拒绝总是返回错误。使用 WithStreamReport 时，其他错误帧也返回错误；
+// 旧调用方仍可从流中直接消费普通业务错误。
 func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, opts ...StreamOption) error {
 	var o streamOptions
 	for _, f := range opts {
@@ -629,6 +690,7 @@ func streamHintImpl(w io.Writer, r io.Reader, hintFn func(string) string, o stre
 	toolFinishSent := false
 	sawNativeToolCall := false
 	sawErrorFrame := false
+	var frameFailure error
 	var heldStopFrame map[string]any
 	unmask := newRedactStreamState(redact)
 
@@ -868,8 +930,7 @@ func streamHintImpl(w io.Writer, r io.Reader, hintFn func(string) string, o stre
 		var obj map[string]any
 		if json.Unmarshal([]byte(payload), &obj) != nil {
 			if parts := SplitConcatenatedJSON(payload); len(parts) > 1 {
-				log.Printf("WARN: [upstream] data 帧内含 %d 个 JSON 对象（上游粘帧）→ 拆成独立帧透传，首个 %.120q",
-					len(parts), truncate(parts[0], 120))
+				log.Printf("WARN: [upstream] splitting %d concatenated frames", len(parts))
 				n := 0
 				for _, part := range parts {
 					c, werr := writeFrame(part)
@@ -880,8 +941,9 @@ func streamHintImpl(w io.Writer, r io.Reader, hintFn func(string) string, o stre
 				}
 				return n, nil
 			}
-			if looksLikeJSON(payload) {
-				log.Printf("WARN: [upstream] data 帧不是合法 JSON → 原样透传 %.160q", truncate(payload, 160))
+			// Never forward or log a partial error document as free-form text.
+			if partialReplyError(payload) {
+				return 0, ErrStreamRead
 			}
 			if err := flushContinuation(); err != nil {
 				return 0, err
@@ -896,18 +958,33 @@ func streamHintImpl(w io.Writer, r io.Reader, hintFn func(string) string, o stre
 		if o.onChunk != nil {
 			o.onChunk(obj)
 		}
-		// 上游错误帧透传（error-passthrough）：带 error 键的帧**原样写出**，不走
-		// normalizeFrame 白名单——白名单会剥掉 error 字段，客户端就看不到上游
-		// code/msg/requestId。error.message 即上游原文（如 6004 限流、审核拦截），
-		// 计入有效帧（避免误判空流补写 "empty upstream stream"）。
-		if obj["error"] != nil {
+		// Classify before writes. Even a disconnected peer cannot cancel
+		// observation of a denial already received. Auth envelopes can echo
+		// credential material and must never be copied to the caller.
+		if failure := replyFrameError(obj, payload); failure != nil {
+			sawErrorFrame = true
+			if onErrorFrame != nil {
+				onErrorFrame(payload)
+			}
 			if err := flushContinuation(); err != nil {
 				return 0, err
 			}
-			sawErrorFrame = true
-			// 旁路通知（账号处置用）：原始 payload 交给观察者，透传字节不变。
-			if onErrorFrame != nil {
-				onErrorFrame(payload)
+			authFailure := IsAuthRejected(failure) || failure.Code == 401 || failure.Code == 12153
+			protected := protectedReplyCode(failure.Code) || authFailure
+			// Legacy passthrough callers consume ordinary error frames in-band.
+			// Checked streams must not record a partial reply as a success.
+			if protected || o.report != nil {
+				frameFailure = errors.New("upstream rejected the request")
+			}
+			switch {
+			case authFailure:
+				payload = `{"error":{"type":"upstream_error","code":"upstream_auth_failed","message":"Upstream authentication failed."}}`
+			case protected:
+				payload = `{"error":{"type":"upstream_error","code":"upstream_rejected","message":"Upstream rejected the request."}}`
+			case strings.ContainsAny(payload, "\r\n"):
+				// Bare pretty-printed JSON must become one SSE data line.
+				raw, _ := json.Marshal(obj)
+				payload = string(raw)
 			}
 			if werr := writeRaw(payload); werr != nil {
 				return 0, werr
@@ -932,26 +1009,28 @@ func streamHintImpl(w io.Writer, r io.Reader, hintFn func(string) string, o stre
 	validFrames := 0
 readLoop:
 	for {
-		line, err := br.ReadString('\n')
-		trimmed := strings.TrimRight(line, "\r\n")
+		payload, other, err := readReplyLine(br)
 		switch {
-		case strings.HasPrefix(trimmed, "data: [DONE]"):
-			// 上游显式结束：停止读取，DONE 之后的任何数据（含垃圾帧）一律不再透传。
-			// [DONE] 统一在循环结束后写出，保证恰好一个。
+		case payload == "[DONE]":
 			sawDone = true
 			break readLoop
-		case strings.HasPrefix(trimmed, "data: "):
-			n, werr := writeFrame(strings.TrimPrefix(trimmed, "data: "))
+		case payload != "":
+			n, werr := writeFrame(payload)
 			validFrames += n
 			if werr != nil {
 				return werr
 			}
 			if sawErrorFrame {
-				break readLoop
+				// Do not manufacture a successful tool finish or drain held output
+				// after the upstream has explicitly ended the turn with an error.
+				if err := sendSSE("[DONE]"); err != nil {
+					return err
+				}
+				return frameFailure
 			}
-		case trimmed != "":
+		case other != "":
 			// 注释/其他行：原样透传
-			if _, werr := io.WriteString(w, line); werr != nil {
+			if _, werr := io.WriteString(w, other); werr != nil {
 				return werr
 			}
 			if fl != nil {
@@ -999,7 +1078,7 @@ readLoop:
 		}
 		validFrames++
 	}
-	orphanFail := !sawErrorFrame && repair.Enabled() && repair.OrphanOnly() && !sawNativeToolCall && synthIdx == 0
+	orphanFail := repair.Enabled() && repair.OrphanOnly() && !sawNativeToolCall && synthIdx == 0
 	if !orphanFail && heldStopFrame != nil {
 		if synthIdx > 0 {
 			rewriteFinishReason(heldStopFrame, "tool_calls")
@@ -1015,7 +1094,7 @@ readLoop:
 			return werr
 		}
 	}
-	if len(heldTools) > 0 && !sawErrorFrame && !orphanFail && (sawDone || sawFinish) && !tools.incomplete() {
+	if len(heldTools) > 0 && !orphanFail && (sawDone || sawFinish) && !tools.incomplete() {
 		if err := tools.receiptError(); err != nil {
 			return err
 		}
@@ -1042,8 +1121,8 @@ readLoop:
 	}
 	if validFrames > 0 && o.report != nil {
 		o.report.IncompleteTools = tools.incomplete()
-		o.report.MissingTerminal = !sawDone && !sawFinish && !sawErrorFrame
-		if o.report.ExplicitErrors && !sawErrorFrame && (o.report.MissingTerminal || o.report.IncompleteTools) {
+		o.report.MissingTerminal = !sawDone && !sawFinish
+		if o.report.ExplicitErrors && (o.report.MissingTerminal || o.report.IncompleteTools) {
 			if err := writeRaw(`{"error":{"type":"upstream_error","code":"upstream_stream_interrupted","message":"The upstream reply was incomplete. Check tool results before retrying."}}`); err != nil {
 				return err
 			}

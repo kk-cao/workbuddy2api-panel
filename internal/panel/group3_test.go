@@ -112,11 +112,15 @@ func TestLoginGlobalPersonalCheckinAndEnterpriseSkip(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v2/plugin/auth/token":
+			suffix := "-personal"
+			if enterpriseResp.Load() {
+				suffix = "-enterprise"
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"code": 0,
 				"data": map[string]any{
-					"accessToken":  "at-gl",
-					"refreshToken": "rt-gl",
+					"accessToken":  "at-gl" + suffix,
+					"refreshToken": "rt-gl" + suffix,
 					"expiresIn":    3600,
 					"domain":       "www.workbuddy.ai",
 				},
@@ -231,7 +235,7 @@ func TestImportGlobalPersonalCheckin(t *testing.T) {
 		},
 	})
 
-	payload := `[{"id":"1","uid":"imp-gl-1","nickname":"gl1","access_token":"at","refresh_token":"rt","domain":"www.workbuddy.ai"}]`
+	payload := `[{"id":"1","uid":"imp-gl-1","nickname":"gl1","expires_at":1950000000000,"access_token":"at","refresh_token":"rt","domain":"www.workbuddy.ai"}]`
 	var body bytes.Buffer
 	mw := multipart.NewWriter(&body)
 	fw, err := mw.CreateFormFile("file", "accounts.json")

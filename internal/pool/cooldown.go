@@ -54,12 +54,27 @@ func (p *Pool) SetNicknameFor(a *auth.Auth, nickname string) bool {
 func (p *Pool) NoteCheckinDone(uid string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if e, ok := p.byUID[uid]; ok {
-		day := time.Now().Format("2006-01-02")
-		if e.lastCheckinDay != day {
-			e.lastCheckinDay = day
-			p.dirty.Store(true)
-		}
+	if e := p.byUID[uid]; e != nil {
+		p.checkinDoneLocked(e)
+	}
+}
+
+func (p *Pool) NoteLoginCheckin(login LoginAttempt) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e := p.byUID[login.UID]
+	if !e.matchesLogin(login) || e.disabled || e.paused || e.credentialPaused() {
+		return false
+	}
+	p.checkinDoneLocked(e)
+	return true
+}
+
+func (p *Pool) checkinDoneLocked(e *entry) {
+	day := time.Now().Format("2006-01-02")
+	if e.lastCheckinDay != day {
+		e.lastCheckinDay = day
+		p.dirty.Store(true)
 	}
 }
 
@@ -91,13 +106,19 @@ func (p *Pool) SetCreditsSnapshot(uid string, s CreditsSnapshot) {
 // ApplyBalance only reconciles the login that originated the query.
 // A response from the previous login must not clear the new login's cooldown.
 func (p *Pool) ApplyBalance(a *auth.Auth, s CreditsSnapshot) bool {
+	return p.RecordBalance(p.LoginAttempt(a), s, true)
+}
+
+// RecordBalance rejects replies for replaced or rotated credentials. Only
+// reconciliation jobs may undo an existing credit hold.
+func (p *Pool) RecordBalance(login LoginAttempt, s CreditsSnapshot, reconcile bool) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	e := p.byUID[a.UID]
-	if e == nil || e.a != a || e.disabled || e.paused {
+	e := p.byUID[login.UID]
+	if !e.matchesLogin(login) || e.disabled || e.paused || e.credentialPaused() {
 		return false
 	}
-	if s.Remain > 0 {
+	if reconcile && s.Remain > 0 {
 		p.reviveCoolingLocked(e, s.Remain, s.Total)
 	}
 	p.setCreditsSnapshotLocked(e, s)

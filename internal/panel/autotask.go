@@ -25,7 +25,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"log"
 	"math/rand/v2"
 	"net/http"
@@ -36,6 +35,11 @@ import (
 	"github.com/linguo2625469/workbuddy2api-panel/internal/logfmt"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/upstream"
 )
+
+// 任务链还需处理独立客户端的普通 401 和被包装的账号拒绝。
+func taskStopped(err error) bool {
+	return upstream.StopFollowups(err)
+}
 
 // autoAction 一个可自动化的任务动作。
 type autoAction struct {
@@ -265,6 +269,9 @@ func (p *Panel) taskByCodeWaiting(a *auth.Auth, code string) (*upstream.Task, er
 	for i := 1; i < claimPollAttempts; i++ {
 		time.Sleep(claimPollGap)
 		t2, err2 := p.taskByCode(a, code)
+		if taskStopped(err2) {
+			return nil, err2
+		}
 		if err2 != nil {
 			return t, nil // 轮询期间的查询失败不覆盖已拿到的结果
 		}
@@ -296,20 +303,26 @@ func (p *Panel) taskByCodeMP(a *auth.Auth, code string) (*upstream.Task, error) 
 // acceptWithVerifyMP accept 并回读验证登记生效：上游存在 200+OK 但 accept 未真正
 // 登记的形态（此时上报事件全部不归账，任务永远点不亮，上游 task_runner c793ae3
 // 实测）——判定以回读 accept_status 为准，未生效重试一次。
-func (p *Panel) acceptWithVerifyMP(a *auth.Auth, code string) bool {
+func (p *Panel) acceptWithVerifyMP(a *auth.Auth, code string) (bool, error) {
 	for attempt := 1; attempt <= 2; attempt++ {
 		if err := p.cfg.Upstream.AcceptTasksMP(a, []string{code}); err != nil {
 			log.Printf("autotask %s %s: accept 尝试%d: %v", logfmt.Label(a.UID, a.NicknameValue()), code, attempt, err)
+			if taskStopped(err) {
+				return false, err
+			}
 			continue
 		}
 		time.Sleep(mpActionGap)
 		t, err := p.taskByCodeMP(a, code)
+		if taskStopped(err) {
+			return false, err
+		}
 		if err == nil && t != nil && t.AcceptStatus != "not_accepted" && t.AcceptStatus != "" {
-			return true
+			return true, nil
 		}
 		log.Printf("autotask %s %s: accept 尝试%d 未登记生效（回读=%q）", logfmt.Label(a.UID, a.NicknameValue()), code, attempt, acceptStatusOr(t))
 	}
-	return false
+	return false, nil
 }
 
 // acceptStatusOr 安全读取任务 accept_status（nil 任务返回 "?"）。
@@ -350,7 +363,9 @@ func (p *Panel) runMPMiniChatTask(a *auth.Auth, code string, withActivityId bool
 		return "已领取", nil
 	}
 	if t.AcceptStatus == "not_accepted" || t.AcceptStatus == "" {
-		if !p.acceptWithVerifyMP(a, code) {
+		if ok, err := p.acceptWithVerifyMP(a, code); err != nil {
+			return "", err
+		} else if !ok {
 			return "accept 未登记生效（上游 200+OK 但未落账形态），待下次重试", nil
 		}
 		// accept 前的任务进度为 null（target 下发 0），兜底 target=1 会少报——
@@ -358,6 +373,8 @@ func (p *Panel) runMPMiniChatTask(a *auth.Auth, code string, withActivityId bool
 		// （claim 400 task not completed）。接受后回读一次拿真实 target/current。
 		if t2, err := p.taskByCodeMP(a, code); err == nil && t2 != nil {
 			t = t2
+		} else if taskStopped(err) {
+			return "", err
 		}
 	}
 	// 已达标（含 completed 未领）：直接领奖。
@@ -385,6 +402,9 @@ func (p *Panel) runMPMiniChatTask(a *auth.Auth, code string, withActivityId bool
 			ev = upstream.SchoolChatTimesEvents(conv)
 		}
 		if err := p.cfg.Upstream.ReportMPEvent(a, ev); err != nil {
+			if taskStopped(err) {
+				return "", err
+			}
 			return fmt.Sprintf("完成 %d/%d 次上报后中断: %v", i, need, err), nil
 		}
 	}
@@ -392,6 +412,9 @@ func (p *Panel) runMPMiniChatTask(a *auth.Auth, code string, withActivityId bool
 	for i := 0; i < 2; i++ {
 		time.Sleep(claimPollGap)
 		t2, err2 := p.taskByCodeMP(a, code)
+		if taskStopped(err2) {
+			return "", err2
+		}
 		if err2 != nil || t2 == nil {
 			continue
 		}
@@ -471,17 +494,25 @@ func (p *Panel) runSequentialEventTask(a *auth.Auth, code string, primary, fallb
 		return fmt.Sprintf("已领取奖励（+%dc +%de）", credit, energy), nil
 	}
 	if t.AcceptStatus == "not_accepted" || t.AcceptStatus == "" {
-		if !p.acceptWithVerifyMP(a, code) {
+		if ok, err := p.acceptWithVerifyMP(a, code); err != nil {
+			return "", err
+		} else if !ok {
 			return "accept 未登记生效（任务可能处于每日锁定窗口，等解锁后自动重试）", nil
 		}
 	}
 	if err := primary(); err != nil {
+		if taskStopped(err) {
+			return "", err
+		}
 		return fmt.Sprintf("判据上报失败: %v", err), nil
 	}
 	// 回读（两轮各隔 3s）；未点亮且有 fallback 时补报一轮再读。
 	for round := 0; round < 2; round++ {
 		time.Sleep(claimPollGap)
 		t2, err2 := p.taskByCodeMP(a, code)
+		if taskStopped(err2) {
+			return "", err2
+		}
 		if err2 != nil || t2 == nil {
 			continue
 		}
@@ -491,6 +522,9 @@ func (p *Panel) runSequentialEventTask(a *auth.Auth, code string, primary, fallb
 		}
 		if round == 0 && fallback != nil {
 			if err := fallback(); err != nil {
+				if taskStopped(err) {
+					return "", err
+				}
 				return fmt.Sprintf("备选判据上报失败: %v", err), nil
 			}
 		}
@@ -582,6 +616,9 @@ func runMiniExpert(p *Panel, a *auth.Auth) (string, error) {
 	}
 	// 判据载体前置（accept 之前）：市场真实专家 id。
 	experts, merr := p.cfg.Upstream.MarketExpertList(a, "")
+	if taskStopped(merr) {
+		return "", merr
+	}
 	if merr != nil || len(experts) == 0 {
 		return fmt.Sprintf("专家市场不可用（%v），跳过以防半程态", merr), nil
 	}
@@ -591,18 +628,26 @@ func runMiniExpert(p *Panel, a *auth.Auth) (string, error) {
 		name = e.ProfessionZH
 	}
 	if t.AcceptStatus == "not_accepted" || t.AcceptStatus == "" {
-		if !p.acceptWithVerifyMP(a, code) {
+		if ok, err := p.acceptWithVerifyMP(a, code); err != nil {
+			return "", err
+		} else if !ok {
 			return "accept 未登记生效（上游 200+OK 但未落账形态），待下次重试", nil
 		}
 	}
 	ev := upstream.MiniExpertUseEvent(e.ExpertID, name, e.ExpertType)
 	if err := p.cfg.Upstream.ReportMPEvent(a, ev); err != nil {
+		if taskStopped(err) {
+			return "", err
+		}
 		return fmt.Sprintf("上报 expert_actual_use 失败: %v", err), nil
 	}
 	// 回读（异步计分，两轮各隔 3s——与 runMPMiniChatTask 同预算）。
 	for i := 0; i < 2; i++ {
 		time.Sleep(claimPollGap)
 		t2, err2 := p.taskByCodeMP(a, code)
+		if taskStopped(err2) {
+			return "", err2
+		}
 		if err2 != nil || t2 == nil {
 			continue
 		}
@@ -782,6 +827,9 @@ func runChat5(p *Panel, a *auth.Auth) (string, error) {
 	for i := int64(0); i < need; i++ {
 		cid := fmt.Sprintf("wb2api-chat5-%d-%d", time.Now().UnixMilli(), i)
 		if err := p.cfg.Upstream.ReportChatActivity(a, cid, ""); err != nil {
+			if taskStopped(err) {
+				return "", err
+			}
 			return fmt.Sprintf("上报第 %d/%d 条失败: %v", i+1, need, err), nil
 		}
 		if i < need-1 {
@@ -801,6 +849,9 @@ func runFirstBuddy(p *Panel, a *auth.Auth) (string, error) {
 		return "", fmt.Errorf("同意协议: %w", err)
 	}
 	if err := p.cfg.Upstream.BuddyFirst(a); err != nil {
+		if taskStopped(err) {
+			return "", err
+		}
 		if upstream.IsBuddyTaskIncomplete(err) {
 			return "前置已上报，但领养门槛未过（上游要求当日活跃），请稍后重试", nil
 		}
@@ -812,8 +863,11 @@ func runFirstBuddy(p *Panel, a *auth.Auth) (string, error) {
 // runModelChat 完成 Model_chat_GLM5.2：accept → 真实对话 → 对齐模型上报。
 func runModelChat(p *Panel, a *auth.Auth) (string, error) {
 	const code, modelID, modelName = "Model_chat_GLM5.2", "glm-5.2", "GLM-5.2"
-	// 1. accept（报名；失败不阻塞——行为事件才是判据）
+	// 1. 明确拒绝报名时不可再发起对话。
 	if err := p.cfg.Upstream.AcceptTasks(a, []string{code}); err != nil {
+		if taskStopped(err) {
+			return "", err
+		}
 		log.Printf("panel: accept %s: %v（继续走行为链路）", code, err)
 	}
 	time.Sleep(reportGap)
@@ -830,15 +884,22 @@ func runModelChat(p *Panel, a *auth.Auth) (string, error) {
 		return "", fmt.Errorf("对话请求: %w", err)
 	}
 	if status >= 400 {
-		rc.Close()
-		return "", fmt.Errorf("对话失败 http=%d: %s", status, truncateStr(string(respBody), 160))
+		if rc != nil {
+			rc.Close()
+		}
+		return "", &upstream.Error{Status: status, Kind: upstream.Classify(status, string(respBody)), Msg: truncateStr(string(respBody), 160)}
 	}
-	// 读干 SSE（网关对上游强制 flow：不读完会残留连接）
-	_, _ = io.Copy(io.Discard, io.LimitReader(rc, 1<<20))
+	_, err = p.cfg.Upstream.CheckAuxiliaryStream(a, rc)
 	rc.Close()
+	if err != nil {
+		return "", err
+	}
 	time.Sleep(reportGap)
 	// 3. 对齐模型的上报（触发进度）
 	if err := p.cfg.Upstream.ReportChatActivityModel(a, fmt.Sprintf("wb2api-glm52-%d", time.Now().UnixMilli()), "", modelID, modelName); err != nil {
+		if taskStopped(err) {
+			return "", err
+		}
 		return "对话已完成，但进度上报失败：" + err.Error(), nil
 	}
 	return "已完成 glm-5.2 对话并上报", nil
@@ -914,6 +975,9 @@ func runBlackCat(p *Panel, a *auth.Auth) (string, error) {
 	}
 	ok, err := p.cfg.Upstream.RunNightChats(a, int(need))
 	if err != nil {
+		if taskStopped(err) {
+			return "", err
+		}
 		return fmt.Sprintf("完成 %d/%d 次后中断: %v", ok, need, err), nil
 	}
 	return fmt.Sprintf("已完成 %d 次夜间对话并上报", ok), nil
@@ -974,6 +1038,8 @@ func runExpertLighthouse(p *Panel, a *auth.Auth) (string, error) {
 				break
 			}
 		}
+	} else if taskStopped(err) {
+		return "", err
 	}
 	if err := p.cfg.Upstream.ReportDesktopEvent(a, upstream.DesktopExpertSummonSequence(lh)...); err != nil {
 		return "", fmt.Errorf("召唤链: %w", err)
@@ -1032,6 +1098,9 @@ func runTemplateUse(p *Panel, a *auth.Auth) (string, error) {
 		req := fmt.Sprintf("wb2api-tpl-req-%d-%d", ms, i)
 		events := upstream.DesktopTemplateUseSequence(conv, req, tp[0], tp[1])
 		if err := p.cfg.Upstream.ReportDesktopEvent(a, events...); err != nil {
+			if taskStopped(err) {
+				return "", err
+			}
 			return fmt.Sprintf("第 %d 组模板事件上报失败: %v", i+1, err), nil
 		}
 		time.Sleep(300 * time.Millisecond)
@@ -1098,12 +1167,18 @@ func runExpertBatch(p *Panel, a *auth.Auth, expertType string, count int) (strin
 		// 召唤链（web_element_click + summon_click + summoned）。
 		summonEvents := upstream.DesktopExpertSummonSequence(e)
 		if err := p.cfg.Upstream.ReportDesktopEvent(a, summonEvents...); err != nil {
+			if taskStopped(err) {
+				return "", err
+			}
 			fail++
 			continue
 		}
 		// 真实 chat（带 X-Expert-Id）→ 服务端 requestId。
 		conv, req, cerr := p.cfg.Upstream.DesktopChatWithExpert(a, e.ExpertID)
 		if cerr != nil {
+			if taskStopped(cerr) {
+				return "", cerr
+			}
 			fail++
 			continue
 		}
@@ -1111,6 +1186,9 @@ func runExpertBatch(p *Panel, a *auth.Auth, expertType string, count int) (strin
 		events := append(upstream.DesktopChatSequence(conv, req, "msg-"+req[len(req)-8:], "fast-model", "fast-model"),
 			upstream.DesktopExpertActualUseEvent(e, conv, req))
 		if err := p.cfg.Upstream.ReportDesktopEvent(a, events...); err != nil {
+			if taskStopped(err) {
+				return "", err
+			}
 			fail++
 			continue
 		}
@@ -1128,14 +1206,14 @@ func runExpertBatch(p *Panel, a *auth.Auth, expertType string, count int) (strin
 // ---------------------------------------------------------------------------
 
 // runAutoAll 对单账号依次执行所有可自动化任务，返回逐项结果。
-// 供「一键完成全部可自动任务」使用；单项失败不影响后续项。
+// 普通业务错误只影响当前项。上游明确拒绝时停止本轮。
 //
 // 流程：先把所有未接受的任务批量 accept（规范状态机；上游脚本建议"先 accept"），
 // 再逐项执行行为链路。accept 不是进度产生的必要条件，但让后续状态流转规范。
 func (p *Panel) runAutoAll(a *auth.Auth) []map[string]any {
 	var out []map[string]any
 
-	// 阶段 0：批量接受尚未接受的任务（失败不阻塞——行为事件才是进度唯一判据）。
+	// 阶段 0：批量接受任务。明确拒绝终止本轮，普通业务错误保留原有处理。
 	if tasks, err := p.cfg.Upstream.ListTasks(a); err == nil {
 		var codes []string
 		for _, t := range tasks {
@@ -1147,8 +1225,11 @@ func (p *Panel) runAutoAll(a *auth.Auth) []map[string]any {
 			if err := p.cfg.Upstream.AcceptTasks(a, codes); err != nil {
 				out = append(out, map[string]any{
 					"task_code": "(批量接受)", "status": "error",
-					"message": "接受任务失败（不阻塞后续）: " + err.Error(),
+					"message": "接受任务失败: " + err.Error(),
 				})
+				if taskStopped(err) {
+					return out
+				}
 			} else {
 				out = append(out, map[string]any{
 					"task_code": "(批量接受)", "status": "done",
@@ -1157,9 +1238,11 @@ func (p *Panel) runAutoAll(a *auth.Auth) []map[string]any {
 				time.Sleep(reportGap)
 			}
 		}
+	} else if taskStopped(err) {
+		return append(out, map[string]any{"task_code": "(查询)", "status": "error", "message": err.Error()})
 	}
 
-	// 阶段 0b：小程序口径任务单独接受（默认列表不含 mp 码；失败不阻塞）。
+	// 阶段 0b：小程序口径任务单独接受。
 	if mpTasks, err := p.cfg.Upstream.ListTasksMP(a); err == nil {
 		var mpCodes []string
 		for _, t := range mpTasks {
@@ -1171,8 +1254,11 @@ func (p *Panel) runAutoAll(a *auth.Auth) []map[string]any {
 			if err := p.cfg.Upstream.AcceptTasksMP(a, mpCodes); err != nil {
 				out = append(out, map[string]any{
 					"task_code": "(批量接受-mp)", "status": "error",
-					"message": "接受小程序任务失败（不阻塞后续）: " + err.Error(),
+					"message": "接受小程序任务失败: " + err.Error(),
 				})
+				if taskStopped(err) {
+					return out
+				}
 			} else {
 				out = append(out, map[string]any{
 					"task_code": "(批量接受-mp)", "status": "done",
@@ -1181,6 +1267,8 @@ func (p *Panel) runAutoAll(a *auth.Auth) []map[string]any {
 				time.Sleep(reportGap)
 			}
 		}
+	} else if taskStopped(err) {
+		return append(out, map[string]any{"task_code": "(查询-mp)", "status": "error", "message": err.Error()})
 	}
 
 	for _, act := range autoActions {
@@ -1190,6 +1278,9 @@ func (p *Panel) runAutoAll(a *auth.Auth) []map[string]any {
 			item["status"] = "error"
 			item["message"] = "查询失败: " + err.Error()
 			out = append(out, item)
+			if taskStopped(err) {
+				return out
+			}
 			continue
 		}
 		if before == nil {
@@ -1212,6 +1303,10 @@ func (p *Panel) runAutoAll(a *auth.Auth) []map[string]any {
 				switch {
 				case cerr != nil:
 					item["claim_error"] = cerr.Error()
+					if taskStopped(cerr) {
+						item["message"] = msg + "；领奖被拒，本轮停止"
+						return append(out, item)
+					}
 					msg += "；补领失败（可在列表手动重试）"
 				case credit > 0 || energy > 0:
 					item["claimed"] = true
@@ -1231,13 +1326,20 @@ func (p *Panel) runAutoAll(a *auth.Auth) []map[string]any {
 			item["status"] = "error"
 			item["message"] = err.Error()
 			out = append(out, item)
+			if taskStopped(err) {
+				return out
+			}
 			continue
 		}
 		var after *upstream.Task
 		if isMPTaskCode(act.TaskCode) {
-			after, _ = p.taskByCodeMP(a, act.TaskCode)
+			after, err = p.taskByCodeMP(a, act.TaskCode)
 		} else {
-			after, _ = p.taskByCodeWaiting(a, act.TaskCode)
+			after, err = p.taskByCodeWaiting(a, act.TaskCode)
+		}
+		if taskStopped(err) {
+			item["status"], item["message"] = "error", err.Error()
+			return append(out, item)
 		}
 		item["status"] = "done"
 		item["message"] = msg
@@ -1258,6 +1360,10 @@ func (p *Panel) runAutoAll(a *auth.Auth) []map[string]any {
 				}
 			} else {
 				item["claim_error"] = cerr.Error()
+				if taskStopped(cerr) {
+					item["message"] = msg + "；领奖被拒，本轮停止"
+					return append(out, item)
+				}
 				item["message"] = msg + "；达标但领奖失败（可在列表手动重试）"
 			}
 		}

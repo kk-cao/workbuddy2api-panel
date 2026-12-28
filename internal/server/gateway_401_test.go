@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"sync"
@@ -173,7 +174,7 @@ func TestDisabledGlobalDoesNotSendCredentialsToCN(t *testing.T) {
 		if h.BeforeSend(a, "") == nil || h.BeforeSend(a, upstream.OpSearch) == nil {
 			t.Error("allowed disabled global dispatch")
 		}
-		_, _, stop := h.refreshForDispatch(a)
+		_, stop := h.prepareDispatch(context.Background(), a)
 		if stop == nil || n.Load() != 0 {
 			t.Errorf("allowed disabled global refresh: calls=%d", n.Load())
 		}
@@ -193,7 +194,8 @@ func TestGateway401Burst(t *testing.T) {
 				}
 			}
 			st, _ := h.cfg.Pool.Status(realm + "-0")
-			if n.Load() != 6 || st.ConsecutiveFails != 1 || !st.DegradeUntil.IsZero() || st.Disabled || st.InFlight != 0 {
+			// Subsequent independent requests during the hold must not reach upstream.
+			if n.Load() != 1 || st.ConsecutiveFails != 1 || !st.Cooling || !st.DegradeUntil.IsZero() || st.Disabled || st.InFlight != 0 {
 				t.Fatalf("sent=%d strikes=%d degraded=%t disabled=%t in_flight=%d", n.Load(), st.ConsecutiveFails, !st.DegradeUntil.IsZero(), st.Disabled, st.InFlight)
 			}
 		})

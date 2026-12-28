@@ -29,6 +29,9 @@ type dispatchPolicy interface {
 }
 
 func (c *Client) beforeSend(a *auth.Auth, op string) *Error {
+	if a != nil && (a.LoginBlocked() || c.wrongRegion(a) || op != OpRefresh && a.CheckDispatchSource() != nil) {
+		return credentialChanged()
+	}
 	if guard, ok := c.Maintenance.(dispatchPolicy); ok {
 		return guard.BeforeSend(a, op)
 	}
@@ -80,8 +83,12 @@ func (c *Client) CanFetchCatalog(a *auth.Auth) bool {
 	return a != nil && c.AllowMaintenance(a) && c.OperationWait(a, OpCatalog) == 0
 }
 
+func (c *Client) wrongRegion(a *auth.Auth) bool {
+	return (!c.GlobalEnabled || !auth.GlobalEnabled()) && (a.RealmStored() == "global" || auth.ResolveRealm("", a.DomainValue()) == "global")
+}
+
 func (c *Client) AllowMaintenance(a *auth.Auth) bool {
-	return c.Maintenance == nil || c.Maintenance.AllowMaintenance(a)
+	return (a == nil || !a.LoginBlocked() && !c.wrongRegion(a)) && (c.Maintenance == nil || c.Maintenance.AllowMaintenance(a))
 }
 
 var ErrMaintenancePaused = errors.New("account maintenance paused")
@@ -99,6 +106,52 @@ type interruptedResponse struct {
 
 func (e *interruptedResponse) Error() string { return e.cause.Error() }
 func (e *interruptedResponse) Unwrap() error { return e.cause }
+
+// An HTML gateway page gives no evidence that exchanging a still-valid
+// refresh token would help. Never infer a platform action from this page.
+func IsGatewayPage401(err error) bool {
+	var e *Error
+	return errors.As(err, &e) && !e.LocalStop && e.Status == http.StatusUnauthorized &&
+		e.Code == 0 && IsAuthRejected(e) && isRefreshHTMLPage(strings.ToLower(e.Msg))
+}
+
+// IsAuthRejected reports an upstream authentication failure. Keep it separate
+// from MaintenanceStopped: a plain billing 401 allows one on-demand check.
+func IsAuthRejected(err error) bool {
+	var e *Error
+	if !errors.As(err, &e) || e == nil || e.LocalStop || e.restricted || e.Status >= 500 || e.Status == 429 {
+		return false
+	}
+	switch e.Kind {
+	case ErrNone, ErrClient, ErrSessionDead, ErrAccountFault:
+		// SSE errors can carry a complete error frame without an HTTP
+		// failure status. Never infer a code from arbitrary message text.
+		code := e.Code
+		if code == 0 && (e.Status == 0 || e.Status == http.StatusOK) && strings.HasPrefix(strings.TrimSpace(e.Msg), "{") {
+			if env, failed, parseErr := decodeMaintenanceEnvelope([]byte(e.Msg)); parseErr == nil && failed {
+				code = env.Code
+			}
+		}
+		switch code {
+		case 429, 403, 11140, 11128:
+			return false
+		}
+		return e.Status == http.StatusUnauthorized || e.Kind == ErrSessionDead ||
+			code == 12153 || code == 401 && (e.Status == 0 || e.Status == http.StatusOK || e.Status == http.StatusBadRequest)
+	}
+	return false
+}
+
+// StopFollowups ends a chain of optional work after a refusal. A normal
+// billing 401 has its own single, bounded validation path in the scheduler.
+func StopFollowups(err error) bool {
+	if err == nil {
+		return false
+	}
+	var e *Error
+	return errors.Is(err, ErrMaintenancePaused) || IsAuthRejected(err) || MaintenanceStopped(err) || Refusal(err) != nil ||
+		(errors.As(err, &e) && (e.Kind == ErrAccountFault || e.Kind == ErrSessionDead || e.Status == http.StatusUnauthorized))
+}
 
 // MaintenanceStopped also prevents switching paths when a summary, activity
 // check or optional detail endpoint explicitly refused the request.
@@ -120,7 +173,7 @@ func Refusal(err error) *Error {
 		return nil
 	}
 	e := *ue
-	if e.restricted || IsAccountRestriction(e.Msg) || e.Code == 11140 && IsAccountRestriction(fmt.Sprintf(`{"code":11140,"msg":%q}`, e.businessMsg)) {
+	if e.Status < 500 && (e.restricted || IsAccountRestriction(e.Msg)) {
 		e.Kind, e.NoRetry, e.restricted = ErrAccountFault, true, true
 	}
 	if !MaintenanceStopped(&e) {
@@ -148,7 +201,14 @@ func decodeMaintenanceEnvelope(raw []byte) (apiEnvelope, bool, error) {
 		Error json.RawMessage `json:"error"`
 	}
 	if err := json.Unmarshal(raw, &wire); err != nil {
-		return apiEnvelope{}, false, err
+		// A non-numeric error code can coexist with a real retry deadline.
+		// Discard all partial data, but preserve a complete failure envelope.
+		var opaque struct {
+			Code  json.RawMessage
+			Error json.RawMessage
+		}
+		failed := json.Unmarshal(raw, &opaque) == nil && (hasErrorField(opaque.Code) || hasErrorField(opaque.Error))
+		return apiEnvelope{}, failed, err
 	}
 	env := apiEnvelope{Msg: wire.Msg, Data: wire.Data, hasCode: wire.Code != ""}
 	// Only inspect documented error containers, not fields inside arbitrary
@@ -163,13 +223,17 @@ func decodeMaintenanceEnvelope(raw []byte) (apiEnvelope, bool, error) {
 		}
 	}
 	nested := hasErrorField(wire.Error)
+	env.nestedFailure = nested
 	if nested {
 		var detail struct {
 			Code    json.Number `json:"code"`
 			Message string      `json:"message"`
 		}
 		if json.Unmarshal(wire.Error, &detail) == nil {
-			if detail.Code != "" && (wire.Code == "" || wire.Code == "0") {
+			// Prefer explicit authentication errors over generic failures.
+			authCode := detail.Code == "401" || detail.Code == "12153" || detail.Code == "403" || detail.Code == "429" || detail.Code == "11140" || detail.Code == "11128"
+			protected := wire.Code == "403" || wire.Code == "429" || wire.Code == "11140" || wire.Code == "11128" || wire.Code == "12153"
+			if detail.Code != "" && (wire.Code == "" || wire.Code == "0" || authCode && !protected) {
 				wire.Code = detail.Code
 			}
 			if env.Msg == "" {
@@ -195,11 +259,25 @@ func hasErrorField(raw json.RawMessage) bool {
 	return true
 }
 
-func (c *Client) maintenanceRequest(a *auth.Auth, req *http.Request) (*http.Response, error) {
-	if !c.AllowMaintenance(a) || c.OperationWait(a, maintenanceOperation(req.URL.Path)) > 0 {
-		return nil, maintenancePaused()
+// Never allow net/http to forward an account credential to a redirect
+// target. A copied client shares only the original transport and cookie jar.
+func sendCredential(client *http.Client, req *http.Request) (*http.Response, error) {
+	local := *client
+	local.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return local.Do(req)
+}
+
+func (c *Client) maintenanceRequest(a *auth.Auth, req *http.Request) (*http.Response, authAttempt, error) {
+	if a != nil && a.CheckDispatchSource() != nil {
+		return nil, authAttempt{}, credentialChanged()
 	}
-	return c.httpClientFor(authUID(a)).Do(req)
+	if !c.AllowMaintenance(a) || c.OperationWait(a, maintenanceOperation(req.URL.Path)) > 0 {
+		return nil, authAttempt{}, maintenancePaused()
+	}
+	attempt := c.beginAttempt()
+	defer c.endAttempt()
+	resp, err := sendCredential(c.httpClientFor(authUID(a)), req)
+	return resp, attempt, err
 }
 
 // Inspect the complete error before shortening it for diagnostics. With a
@@ -210,11 +288,13 @@ func rpcFailure(resp *http.Response, raw []byte, readErr error, env apiEnvelope)
 	}
 	status := resp.StatusCode
 	body := string(raw)
-	ue := &Error{Status: status, Code: env.Code, businessMsg: env.Msg, Msg: truncate(body, 200)}
-	// OAuth errors can carry only error/error_description. Preserve the
-	// complete diagnostic before shortening the body or formatting HTTP 200.
-	if strings.HasPrefix(strings.TrimSpace(body), "{") && (env.Msg == "" || bytes.Contains(raw, []byte(`"error_description"`))) {
-		if text := refreshEnvelopeText(raw); text != "" {
+	ue := &Error{Status: status, Code: env.Code, businessMsg: env.Msg, Msg: truncate(body, 200), nestedFailure: env.nestedFailure}
+	// Preserve complete refresh evidence before shortening the body, while
+	// keeping unrelated business messages (e.g. check-in) intact.
+	if strings.HasPrefix(strings.TrimSpace(body), "{") {
+		if text := refreshEnvelopeText(raw); text != "" && (env.Msg == "" || reRevocation.MatchString(text) ||
+			text == "revoked=false" || strings.Contains(strings.ToLower(text), "expired") ||
+			strings.Contains(text, "过期") || bytes.Contains(raw, []byte(`"error_description"`))) {
 			ue.businessMsg = text
 		}
 	}
@@ -226,6 +306,25 @@ func rpcFailure(resp *http.Response, raw []byte, readErr error, env apiEnvelope)
 		ue.Kind, ue.NoRetry, ue.Msg = ErrClient, true, "incomplete upstream error response"
 	} else {
 		ue.Kind = Classify(status, body)
+		if status >= 500 && (ue.Kind == ErrSessionDead || ue.Kind == ErrAccountFault || env.Code == 12153 || env.Code == 401 || env.Code == 403 || env.Code == 11140) {
+			// A failed gateway is not evidence against this account. Stop
+			// before any failover and suppress the contradictory body.
+			ue.Kind, ue.NoRetry, ue.Msg, ue.businessMsg = ErrServer, true, "upstream response unconfirmed", ""
+			return ue
+		}
+		if status < 500 && status != http.StatusTooManyRequests && status != http.StatusForbidden {
+			switch env.Code {
+			case 403, 11158, 11140:
+				ue.NoRetry = true
+			case 429:
+				ue.Kind = ErrSoftRate
+			case 401:
+				ue.Kind = ErrClient
+			}
+		}
+		if status == http.StatusUnauthorized && ue.Kind != ErrSessionDead && ue.Kind != ErrSoftRate && ue.Kind != ErrChannelRefused {
+			ue.Kind = ErrClient
+		}
 		if status < 400 {
 			ue.Msg = fmt.Sprintf("code=%d msg=%s", env.Code, truncate(env.Msg, 160))
 			if ue.Kind == ErrNone {
@@ -233,20 +332,32 @@ func rpcFailure(resp *http.Response, raw []byte, readErr error, env apiEnvelope)
 			}
 		}
 	}
-	restricted := IsAccountRestriction(body)
+	if status >= 300 && status < 400 {
+		return &Error{Status: status, Kind: ErrClient, NoRetry: true, Msg: "upstream redirect refused"}
+	}
+	restricted := status < 500 && IsAccountRestriction(body)
 	if restricted {
 		ue.Kind, ue.NoRetry, ue.restricted = ErrAccountFault, true, true
 	}
 	return ue
 }
 
-func (c *Client) maintenanceError(a *auth.Auth, req *http.Request, resp *http.Response, raw []byte, readErr error, env apiEnvelope) error {
+func (c *Client) maintenanceError(a *auth.Auth, attempt authAttempt, req *http.Request, resp *http.Response, raw []byte, readErr error, env apiEnvelope) error {
 	err := rpcFailure(resp, raw, readErr, env)
+	op := maintenanceOperation(req.URL.Path)
+	c.recordAuth(a, attempt, op, "http", resp.StatusCode, err)
 	ue := Refusal(err)
+	if ue == nil && IsAuthRejected(err) && op != OpBalance {
+		var failure *Error
+		if errors.As(err, &failure) {
+			failure.NoRetry = true
+			ue = Refusal(failure)
+		}
+	}
 	if ue == nil {
 		return err
 	}
-	ue.Operation = maintenanceOperation(req.URL.Path)
+	ue.Operation = op
 	ue.NoRetry = true
 	if c.Maintenance != nil {
 		c.Maintenance.MaintenanceRefused(a, ue, ue.restricted)
@@ -257,7 +368,7 @@ func (c *Client) maintenanceError(a *auth.Auth, req *http.Request, resp *http.Re
 // Read both billing envelopes and raw model catalogs through the same guard.
 // Successful responses often contain quota headers. They are not refusals.
 func (c *Client) readMaintenance(a *auth.Auth, req *http.Request, limit int64, envelope bool) ([]byte, error) {
-	resp, err := c.maintenanceRequest(a, req)
+	resp, attempt, err := c.maintenanceRequest(a, req)
 	if err != nil {
 		return nil, err
 	}
@@ -267,8 +378,8 @@ func (c *Client) readMaintenance(a *auth.Auth, req *http.Request, limit int64, e
 		readErr = errors.New("maintenance response too large")
 	}
 	env, failed, parseErr := decodeMaintenanceEnvelope(raw)
-	if readErr != nil || resp.StatusCode >= 400 || failed || (parseErr != nil && envelope) {
-		err := c.maintenanceError(a, req, resp, raw, readErr, env)
+	if readErr != nil || resp.StatusCode >= 300 || failed || (parseErr != nil && envelope) {
+		err := c.maintenanceError(a, attempt, req, resp, raw, readErr, env)
 		if !envelope {
 			return nil, fmt.Errorf("models status %d: %w", resp.StatusCode, err)
 		}

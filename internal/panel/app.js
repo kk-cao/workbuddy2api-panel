@@ -2,7 +2,7 @@
 /* ── 状态 ─────────────────────────────────────────────────────────── */
 const LS_THEME = 'wb2api.theme';
 let lanAccess = false;
-let adminKey = '';
+let adminKey = '', keyAttempt = 0;
 // A key saved by the legacy panel is an inference credential, never a management login.
 /* 账号备注与「积分到期提醒」折叠的本机键（同上：模块级声明放顶部，避开 TDZ）。 */
 const LS_REMARKS = 'wb2api.remarks.v1', LS_EXP_FOLD = 'wb2api.expfold.v1';
@@ -15,7 +15,7 @@ let batchPauseBusy = false, overviewReqSeq = 0, lastExpTierSig = '';
 let theme = localStorage.getItem(LS_THEME) || 'auto';   // auto | light | dark
 let view = 'accounts';
 let overviewData = null, cfgLoaded = null;
-let logPin = true, loginState = null, loginTimer = null, loginStartAt = 0;
+let logPin = true, addSession = null;
 let refTimer = null;
 /* 视图级筛选状态（模块级声明放在文件顶部，避免顶层 go() 早于声明执行时踩 TDZ）。 */
 let mdFilter = { q: '', realm: '', cap: '', effort: '', promo: '', sort: 'default' };
@@ -52,16 +52,34 @@ $('btnTheme').onclick = () => {
 applyTheme();
 
 /* ── 请求 ─────────────────────────────────────────────────────────── */
-async function api(path, opts = {}) {
+async function api(path, opts = {}, session = null) {
   const h = Object.assign({}, opts.headers || {});
   h['X-Panel-Request'] = '1';
-  const k = adminKey;
+  const k = adminKey, attempt = keyAttempt;
   if (k) h['Authorization'] = 'Bearer ' + k;
-  if (opts.body) h['Content-Type'] = 'application/json';
-  const r = await fetch('/panel/api/' + path, Object.assign({}, opts, { headers: h }));
-  if (r.status === 401) { if (k === adminKey) { adminKey = ''; clearInterval(refTimer); openKey(); } throw new Error('管理密钥无效或未填写'); }
-  const d = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(d.error || ('HTTP ' + r.status));
+  if (typeof opts.body === 'string') h['Content-Type'] = 'application/json';
+  const url = '/panel/api/' + path;
+  const r = await fetch(url, Object.assign({}, opts, { headers: h, redirect: 'manual' }));
+  const direct = !r.redirected && r.type !== 'opaqueredirect' &&
+    (!r.url || r.url === new URL(url, location.origin).href);
+  const type = r.headers?.get?.('Content-Type');
+  const json = !type || /^application\/json\b/i.test(type);
+  const d = direct && json ? await r.json().catch(() => null) : null;
+  if (!r.ok || d === null) {
+    const invalid = r.status === 401 && d?.ok === false && d.error === 'invalid_admin_key';
+    if (invalid && attempt === keyAttempt && k === adminKey && (!session || session === addSession)) {
+      adminKey = '';
+      clearInterval(refTimer);
+      openKey();
+    }
+    const detail = typeof d?.error === 'string' && !d.error.includes('<') ? d.error : '';
+    const err = new Error(invalid ? '管理密钥无效或未填写' : detail || ('面板请求失败（HTTP ' + r.status + '）'));
+    err.status = r.status;
+    err.fatal = invalid || !!d?.fatal || !!d?.expired;
+    err.retry_at = d?.retry_at;
+    err.save_pending = d?.save_pending;
+    throw err;
+  }
   return d;
 }
 function toast(msg, cls) {
@@ -396,15 +414,21 @@ function openKey() { $('keyVeil').classList.add('on'); setTimeout(() => $('keyIn
 $('btnKey').onclick = async () => {
   const v = $('keyInput').value.trim();
   if (!v) return;
+  const attempt = ++keyAttempt;
   adminKey = v;
   $('keyInput').value = '';
   try {
     await api('overview');
+    if (attempt !== keyAttempt || v !== adminKey) return;
     $('keyErr').hidden = true;
     $('keyVeil').classList.remove('on');
     start();
     go(view);
-  } catch (e) { adminKey = ''; $('keyErr').hidden = false; }
+  } catch (e) {
+    if (attempt !== keyAttempt || (adminKey && v !== adminKey)) return;
+    $('keyErr').textContent = e.message;
+    $('keyErr').hidden = false;
+  }
 };
 $('keyInput').addEventListener('keydown', e => { if (e.key === 'Enter') $('btnKey').click(); });
 
@@ -514,14 +538,15 @@ function renderAccounts(list) {
     const dg = (new Date(s.degrade_until || 0) - Date.now()) / 1000;
     const cool = Math.max(s.cool_remaining_sec || 0, bl > 0 ? bl : 0, dg > 0 ? dg : 0);
     let cls = '', tag;
-    if (s.disabled) { cls = 'off'; tag = '<span class="tag bad">已禁用</span>'; }
+    if (s.login_verification_required) { cls = 'off'; tag = '<span class="tag warn">需核实登录</span>'; }
+    else if (s.disabled) { cls = 'off'; tag = '<span class="tag bad">已禁用</span>'; }
     else if (s.paused) { cls = 'off'; tag = '<span class="tag warn">已暂停选号</span>'; }
     else if (cool > 0) {
       cls = 'cool';
       // 标签按服务端给的 cool_kind 判，不比较秒数：cool_remaining_sec 是服务端向上取整的整秒，
       // bl 是前端后算的浮点秒，只差几十毫秒 ⇒ bl > cool_remaining_sec 恒为 false，
       // 导致「只有熔断」永远错显为「限流冷却」。state.go 已在 CoolKind 里给出权威结论。
-      const kind = s.cool_kind === 'breaker' ? '熔断'
+      const kind = s.cool_kind === 'auth' ? '认证冷却' : s.cool_kind === 'breaker' ? '熔断'
         : (dg > (s.cool_remaining_sec || 0) ? '连败降权' : (s.cool_kind === 'hard_credit' ? '积分冷却' : '限流冷却'));
       tag = '<span class="tag warn">' + kind + ' · ' + dur(cool) + '</span>';
     } else tag = '<span class="tag ok">可用</span>' + (s.in_flight ? '' : '');
@@ -598,6 +623,7 @@ function renderAccounts(list) {
         (s.enterprise ? '' :
           '<button class="xs ghost" data-a="tasks" data-u="' + esc(s.uid) + '">任务</button>') +
         (s.upstream_restricted ? '<span class="hint">平台限制中，请联系官方</span>' :
+          s.login_verification_required ? '<span class="hint">请核实登录状态并重新授权</span>' :
           revoked ? '<span class="hint">需要重新登录</span>' :
           frozen ? '<button class="xs primary" title="解除本地停用，保留上游等待期限" data-a="revive" data-u="' + esc(s.uid) + '">解冻</button>'
                 : (s.paused ? '<button class="xs primary" data-a="resume" data-u="' + esc(s.uid) + '">恢复选号</button>'
@@ -783,7 +809,8 @@ if ($('btnSelPause')) $('btnSelPause').onclick = () => {
 };
 if ($('btnSelResume')) $('btnSelResume').onclick = () => {
   const list = (overviewData && overviewData.accounts) || [];
-  const targets = list.filter(s => accSel.has(s.uid) && !s.disabled && s.paused).map(s => s.uid);
+  const targets = list.filter(s => accSel.has(s.uid) && !s.disabled && s.paused &&
+    !s.login_verification_required && !s.upstream_restricted && s.renew_dead_kind !== 'revoked').map(s => s.uid);
   if (!targets.length) { toast('所选账号无需恢复', 'ok'); return; }
   batchTogglePause(targets, 'resume');
 };
@@ -1676,17 +1703,31 @@ $('cfgForm').onsubmit = async ev => {
 /* ── 添加账号 ─────────────────────────────────────────────────────── */
 function openAdd() {
   $('addVeil').classList.add('on');
-  // 重置到登录标签
-  switchAddTab('login');
-  $('addPick').hidden = false;
-  $('addLoad').hidden = true; $('addReady').hidden = true; $('addQr').hidden = true; $('addQr').innerHTML = '';
-  $('addDone').hidden = true; $('addErr').hidden = true;
-  $('importDone').hidden = true; $('importErr').hidden = true;
-  $('btnCopyUrl').hidden = true; $('btnOpenUrl').hidden = true;
-  $('btnStartLogin').hidden = false; $('btnStartLogin').disabled = false;
-  stopPoll();
+  switchAddTab('login', true);
 }
-function switchAddTab(tab) {
+function clearLoginLink() {
+  $('addUrl').textContent = '';
+  $('addQr').innerHTML = '';
+  $('addQr').hidden = true;
+  $('addReady').hidden = true;
+  $('btnCopyUrl').hidden = true;
+  $('btnOpenUrl').hidden = true;
+}
+function resetAdd() {
+  if (addSession) clearTimeout(addSession.timer);
+  addSession = null;
+  clearLoginLink();
+  $('importFile').value = '';
+  $('importDone').hidden = true; $('importErr').hidden = true;
+  $('addPick').hidden = false; $('addLoad').hidden = true;
+  $('addDone').hidden = true; $('addErr').hidden = true;
+  $('btnStartLogin').disabled = false;
+}
+function switchAddTab(tab, reopen = false) {
+  if (!reopen && tab === addSession?.tab) return;
+  resetAdd();
+  addSession = { tab };
+  $('btnStartLogin').hidden = tab !== 'login';
   document.querySelectorAll('#addTabs .tab').forEach(b => b.classList.toggle('on', b.dataset.tab === tab));
   $('addTabLogin').hidden = tab !== 'login';
   $('addTabImport').hidden = tab !== 'import';
@@ -1694,13 +1735,18 @@ function switchAddTab(tab) {
 document.querySelectorAll('#addTabs .tab').forEach(b => {
   b.onclick = () => switchAddTab(b.dataset.tab);
 });
-function startAddLogin() {
+async function startAddLogin() {
+  const session = addSession;
+  if (session?.tab !== 'login' || $('btnStartLogin').disabled) return;
   const realm = (document.querySelector('input[name="addRealm"]:checked') || {}).value || 'cn';
   $('btnStartLogin').disabled = true;
   $('addLoad').hidden = false; $('addErr').hidden = true;
-  api('login/start', { method: 'POST', body: JSON.stringify({ realm }) }).then(r => {
-    loginState = r.state;
-    loginStartAt = Date.now();
+  try {
+    const r = await api('login/start', { method: 'POST', body: JSON.stringify({ realm }) }, session);
+    if (session !== addSession) return;
+    if (!r.state || !r.url) throw new Error('授权链接无效');
+    session.state = r.state;
+    session.started = Date.now();
     $('addUrl').textContent = r.url;
     try {
       const M = qrMatrix(r.url);
@@ -1714,79 +1760,101 @@ function startAddLogin() {
     $('addLoad').hidden = true; $('addReady').hidden = false;
     $('btnStartLogin').hidden = true;
     $('btnCopyUrl').hidden = false; $('btnOpenUrl').hidden = false;
-    pollFails = 0;
-    loginTimer = setInterval(pollLogin, 3000);
-  }).catch(e => {
+    session.fails = 0;
+    scheduleLogin(session, r);
+  } catch (e) {
+    if (session !== addSession) return;
     $('addLoad').hidden = true;
     $('btnStartLogin').disabled = false;
-    $('addErr').hidden = false;
-    $('addErr').textContent = e.message;
-  });
-}
-function stopPoll() { if (loginTimer) { clearInterval(loginTimer); loginTimer = null; } }
-let pollFails = 0;
-const POLL_MAX_FAILS = 20;
-async function pollLogin() {
-  if (!loginState) return;
-  try {
-    const r = await api('login/poll?state=' + encodeURIComponent(loginState));
-    pollFails = 0;
-    if (r.fatal) {
-      stopPoll();
-      $('addReady').hidden = true;
-      $('addErr').hidden = false;
-      $('addErr').textContent = r.message || '登录被上游拒绝';
-      return;
-    }
-    if (r.done) {
-      stopPoll();
-      $('addReady').hidden = true;
-      $('addDone').hidden = false;
-      const warn = r.balance_error ? '；但余额校验失败：' + r.balance_error + '（若持续 401，请在浏览器退出腾讯账号后重登）' : '';
-      $('addDone').textContent = '已添加 ' + (r.nickname || r.uid) + (r.realm === 'global' ? '（国际版）' : '') + (r.credits >= 0 ? ' · 积分 ' + r.credits + (r.credits_total > 0 ? '/' + r.credits_total : '') : '') + '，账号已载入池中' + warn;
-      setTimeout(() => { closeAdd(); loadOverview(true); }, 1600);
-    }
-    if (!r.done && loginStartAt && Date.now() - loginStartAt > 90000 && $('addErr').hidden) {
-      $('addErr').hidden = false;
-      $('addErr').textContent = '仍在等待浏览器完成登录。若浏览器已显示「登录失败」，请关闭本窗口重新获取授权链接（链接 15 分钟内有效）。';
-    }
-  } catch (e) {
-    if (e.status === 404 || e.status === 410) {
-      stopPoll();
-      $('addReady').hidden = true;
-      $('addErr').hidden = false;
-      $('addErr').textContent = '登录会话已过期，请关闭后重新添加';
-      return;
-    }
-    pollFails++;
-    if (pollFails >= POLL_MAX_FAILS) {
-      stopPoll();
-      $('addReady').hidden = true;
-      $('addErr').hidden = false;
-      $('addErr').textContent = '连续 ' + POLL_MAX_FAILS + ' 次查询失败，已停止轮询：' + e.message + '（授权可能已完成，可关闭后重新添加）';
-    }
+    loginNotice('获取授权链接失败，请核实登录状态');
   }
 }
-function closeAdd() { stopPoll(); loginState = null; $('addVeil').classList.remove('on'); }
+function loginNotice(text) {
+  $('addErr').hidden = !text;
+  $('addErr').textContent = text;
+}
+function finishLogin(session, message) {
+  clearTimeout(session.timer);
+  session.state = null;
+  clearLoginLink();
+  loginNotice(message);
+}
+const POLL_MAX_FAILS = 20;
+const LOGIN_TTL = 15 * 60 * 1000;
+const LOGIN_EXPIRED = '登录会话已过期，请关闭后重新添加';
+function scheduleLogin(session, result) {
+  const now = Date.now();
+  const retry = parseAPITime(result.retry_at);
+  session.next = Math.max(now + 3000, retry);
+  if (result.save_pending) {
+    session.saving = true;
+    clearLoginLink();
+  }
+  if (session.next >= session.started + LOGIN_TTL) {
+    return finishLogin(session, '下次查询时间 ' + new Date(session.next).toLocaleString() + ' 超出会话有效期，已停止查询');
+  }
+  if (session.saving || retry > now) {
+    const when = new Date(session.next).toLocaleString();
+    loginNotice(session.saving ? '授权已完成，将于 ' + when + ' 仅重试保存，不会重新发起授权'
+      : '请等待至 ' + when + '，届时自动继续查询');
+  } else {
+    loginNotice(now - session.started > 90000 ? '仍在等待浏览器完成登录，授权链接 15 分钟内有效。' : '');
+  }
+  session.timer = setTimeout(() => pollLogin(session), session.next - now);
+}
+async function pollLogin(session = addSession) {
+  if (session !== addSession || !session?.state || session.busy) return;
+  clearTimeout(session.timer);
+  const now = Date.now();
+  if (now >= session.started + LOGIN_TTL) return finishLogin(session, LOGIN_EXPIRED);
+  if (now < session.next) {
+    session.timer = setTimeout(() => pollLogin(session), session.next - now);
+    return;
+  }
+  session.busy = true;
+  try {
+    const r = await api('login/poll?state=' + encodeURIComponent(session.state), {}, session);
+    if (session !== addSession) return;
+    session.fails = 0;
+    if (r.expired) return finishLogin(session, LOGIN_EXPIRED);
+    if (r.fatal) return finishLogin(session, '本次登录无法继续，请核实登录状态');
+    if (!r.done) return scheduleLogin(session, r);
+    finishLogin(session, '');
+    $('addDone').hidden = false;
+    const warn = r.balance_error ? '；余额校验失败，请核实账号状态' : '';
+    $('addDone').textContent = '已添加 ' + (r.nickname || r.uid) + (r.realm === 'global' ? '（国际版）' : '') + (r.credits >= 0 ? ' · 积分 ' + r.credits + (r.credits_total > 0 ? '/' + r.credits_total : '') : '') + '，账号已载入池中' + warn;
+    session.timer = setTimeout(() => {
+      if (session !== addSession) return;
+      closeAdd();
+      loadOverview(true);
+    }, 1600);
+  } catch (e) {
+    if (session !== addSession) return;
+    if (e.status === 404 || e.status === 410) return finishLogin(session, LOGIN_EXPIRED);
+    if (e.status === 409) return finishLogin(session, '登录会话已被替换，已停止查询');
+    if (e.fatal) return finishLogin(session, '本次登录无法继续，请核实登录状态');
+    if (++session.fails >= POLL_MAX_FAILS) return finishLogin(session, '连续查询失败，已停止轮询，请核实账号状态');
+    scheduleLogin(session, e);
+  } finally {
+    session.busy = false;
+  }
+}
+function closeAdd() { resetAdd(); $('addVeil').classList.remove('on'); }
 $('btnCloseAdd').onclick = closeAdd;
 $('btnStartLogin').onclick = startAddLogin;
 $('btnOpenUrl').onclick = () => open($('addUrl').textContent, '_blank');
 $('btnCopyUrl').onclick = () => navigator.clipboard.writeText($('addUrl').textContent)
   .then(() => toast('链接已复制', 'ok'), () => toast('复制失败，请手动选择复制', 'err'));
 $('importFile').onchange = async () => {
+  const session = addSession;
   const file = $('importFile').files[0];
   if (!file) return;
   $('importDone').hidden = true; $('importErr').hidden = true;
   const fd = new FormData();
   fd.append('file', file);
-  const h = {};
-  h['X-Panel-Request'] = '1';
-  const k = adminKey;
-  if (k) h['Authorization'] = 'Bearer ' + k;
   try {
-    const r = await fetch('/panel/api/import/cockpit', { method: 'POST', body: fd, headers: h });
-    const d = await r.json();
-    if (!r.ok) throw new Error(d.error || ('HTTP ' + r.status));
+    const d = await api('import/cockpit', { method: 'POST', body: fd }, session);
+    if (session !== addSession) return;
     $('importDone').hidden = false;
     $('importDone').textContent = '导入完成：成功 ' + d.imported + ' 个' + (d.skipped ? '，跳过 ' + d.skipped + ' 个' : '');
     if (d.errors && d.errors.length) {
@@ -1794,6 +1862,7 @@ $('importFile').onchange = async () => {
     }
     loadOverview(true);
   } catch (e) {
+    if (session !== addSession) return;
     $('importErr').hidden = false;
     $('importErr').textContent = '导入失败：' + e.message;
   }

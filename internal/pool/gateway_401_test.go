@@ -14,8 +14,8 @@ func TestGateway401FixedWindows(t *testing.T) {
 		defer p.Close()
 		a := &auth.Auth{UID: "test", AccessToken: "a", RefreshToken: "r"}
 		p.Add(a)
-		login := p.LoginAttempt(a)
 		for i := 1; i <= defaultDegradeThreshold; i++ {
+			login := p.LoginAttempt(a)
 			p.NoteGateway401(login)
 			time.Sleep(4999 * time.Millisecond)
 			p.NoteGateway401(login)

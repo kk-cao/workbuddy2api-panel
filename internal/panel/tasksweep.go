@@ -37,7 +37,7 @@ type TaskSweepStats struct {
 	Claimed  int   `json:"claimed"`  // 本轮领奖成功的任务数
 	Credits  int64 `json:"credits"`  // 本轮到账积分
 	Energy   int64 `json:"energy"`   // 本轮到账能量
-	Errors   int   `json:"errors"`   // 本轮出错（不中断）的次数
+	Errors   int   `json:"errors"`   // 本轮出错次数
 }
 
 // RunTaskSweepOnce 对所有账号做一轮幂等补领清扫（账号间并发、账号内串行）。
@@ -118,6 +118,9 @@ func (p *Panel) sweepAccount(a *auth.Auth, uid string) (res sweepResult) {
 			mpOnly[t.TaskCode] = true
 			tasks = append(tasks, t)
 		}
+	} else if taskStopped(mErr) {
+		res.errors++
+		return res
 	}
 
 	// 阶段一：接受未接受的任务。默认口径与 mp 口径必须**分开提交**（端标记不同，
@@ -136,9 +139,9 @@ func (p *Panel) sweepAccount(a *auth.Auth, uid string) (res sweepResult) {
 			codes = append(codes, t.TaskCode)
 		}
 	}
-	acceptCodes := func(cs []string, isMP bool) {
+	acceptCodes := func(cs []string, isMP bool) error {
 		if len(cs) == 0 {
-			return
+			return nil
 		}
 		var aErr error
 		if isMP {
@@ -148,15 +151,20 @@ func (p *Panel) sweepAccount(a *auth.Auth, uid string) (res sweepResult) {
 		}
 		if aErr != nil {
 			res.errors++
-			return
+			return aErr
 		}
 		res.accepted += len(cs)
+		return nil
 	}
-	acceptCodes(codes, false)
-	acceptCodes(mpCodes, true)
+	if err := acceptCodes(codes, false); taskStopped(err) {
+		return res
+	}
+	if err := acceptCodes(mpCodes, true); taskStopped(err) {
+		return res
+	}
 
 	// 阶段二：领取已达标的奖励。claim 幂等（重复领 already_claimed → 0 分 0 能），
-	// 单项出错只记录、不中断后续任务。
+	// 普通业务错误只记录，明确拒绝则停止该账号本轮清扫。
 	for _, t := range tasks {
 		if !t.Claimable {
 			continue
@@ -172,6 +180,9 @@ func (p *Panel) sweepAccount(a *auth.Auth, uid string) (res sweepResult) {
 		}
 		if cErr != nil {
 			res.errors++
+			if taskStopped(cErr) {
+				return res
+			}
 			continue
 		}
 		res.credit += c

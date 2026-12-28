@@ -454,6 +454,9 @@ func (p *Pool) upsertLocked(a *auth.Auth) {
 	defer p.restoreStopLocked(a)
 	if e, ok := p.byUID[a.UID]; ok {
 		if e.a != nil && e.a != a {
+			if e.a.RefreshTokenValue() != a.RefreshTokenValue() {
+				e.verifyLogin = false
+			}
 			if e.a.RefreshTokenValue() != a.RefreshTokenValue() || e.a.AccessTokenValue() != a.AccessTokenValue() {
 				p.nextCredGen++
 				e.credGen = p.nextCredGen

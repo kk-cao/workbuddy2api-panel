@@ -52,7 +52,7 @@ func Problem(e Event, code string) string {
 		return "cancelled"
 	}
 	switch code {
-	case "session_dead", "hard_credit", "account_fault", "soft_rate", "rate_limit_exceeded":
+	case "session_dead", "upstream_auth_failed", "refresh_refused", "hard_credit", "account_fault", "soft_rate", "rate_limit_exceeded":
 		return "account"
 	case "model_blocked", "model_unavailable", "not_found":
 		return "model"

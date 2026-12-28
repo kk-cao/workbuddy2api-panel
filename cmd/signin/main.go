@@ -4,11 +4,9 @@ package main
 
 import (
 	"fmt"
-	"log"
 	"os"
 	"path/filepath"
-	"sort"
-	"strings"
+	"time"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/upstream"
@@ -29,33 +27,81 @@ func main() {
 	if len(os.Args) > 1 {
 		dir = os.Args[1]
 	}
-	files, err := filepath.Glob(filepath.Join(dir, "workbuddy-*.json"))
+	files, err := auth.CredentialFiles(dir)
 	if err != nil || len(files) == 0 {
 		fmt.Fprintf(os.Stderr, "no auth files in %s\n", dir)
 		os.Exit(1)
 	}
-	sort.Strings(files)
 	up := upstream.New()
+	reportSignin(signinBatch(up, files))
+}
 
+// DailyCheckin 和 UserResource 可能包含多次独立请求，逐次复核磁盘来源。
+// 续期本身由 RefreshToken 在持有自己的租约时校验。
+type signinPolicy struct {
+	upstream.MaintenancePolicy
+	global  bool
+	refused bool
+}
+
+func (p *signinPolicy) AllowMaintenance(a *auth.Auth) bool {
+	if p.refused || p.MaintenancePolicy != nil && !p.MaintenancePolicy.AllowMaintenance(a) {
+		return false
+	}
+	blocked, err := auth.RefreshBlocked(a, a.RefreshTokenValue())
+	realm := auth.ResolveRealm(a.RealmStored(), a.DomainValue())
+	p.refused = blocked || err != nil || a.CheckRefreshSource() != nil || a.Realm() != realm || realm == "global" && !p.global
+	return !p.refused
+}
+
+func (p *signinPolicy) OperationWait(a *auth.Auth, op string) time.Duration {
+	if p.MaintenancePolicy != nil {
+		return p.MaintenancePolicy.OperationWait(a, op)
+	}
+	return 0
+}
+
+func (p *signinPolicy) MaintenanceRefused(a *auth.Auth, e *upstream.Error, restricted bool) {
+	p.refused = true
+	if p.MaintenancePolicy != nil {
+		p.MaintenancePolicy.MaintenanceRefused(a, e, restricted)
+	}
+}
+
+func signinBatch(up *upstream.Client, files []string) ([]row, int, int, int) {
+	policy := up.Maintenance
+	guard := &signinPolicy{MaintenancePolicy: policy, global: up.GlobalEnabled}
+	up.Maintenance = guard
+	// 保留调用方已有的派发和撤销保护。
+	type dispatch interface {
+		BeforeSend(*auth.Auth, string) *upstream.Error
+		RevokeRefresh(*auth.Auth, string)
+	}
+	if d, ok := policy.(dispatch); ok {
+		up.Maintenance = struct {
+			*signinPolicy
+			dispatch
+		}{guard, d}
+	}
+	defer func() { up.Maintenance = policy }()
 	var rows []row
 	okN, alreadyN, failN := 0, 0, 0
+	set, loadErr := auth.LoadBatch(files)
 	for _, f := range files {
+		if !auth.BatchAccountFile(f) {
+			continue
+		}
 		r := row{file: filepath.Base(f)}
-		raw, err := os.ReadFile(f)
-		if err != nil {
-			r.status, r.detail = "LOAD_ERR", err.Error()
+		a := set[f]
+		if loadErr != nil || a == nil || a.LoginBlocked() {
+			r.status, r.detail = "LOAD_ERR", "credential unavailable"
 			rows = append(rows, r)
 			failN++
+			if loadErr != nil {
+				break
+			}
 			continue
 		}
-		a, err := auth.Parse(raw)
-		if err != nil {
-			r.status, r.detail = "LOAD_ERR", err.Error()
-			rows = append(rows, r)
-			failN++
-			continue
-		}
-		a.FilePath = f
 		r.uid, r.nick = a.UID, a.Nickname
 		if a.IsEnterprise() {
 			r.status, r.detail = "SKIP", "enterprise account"
@@ -63,49 +109,64 @@ func main() {
 			continue
 		}
 
+		if !guard.AllowMaintenance(a) {
+			r.status, r.detail = "AUTH_INVALID", "credential unavailable"
+			rows = append(rows, r)
+			failN++
+			break
+		}
 		// refresh 过期 token
-		if a.NeedsRefresh(2 * 3600) {
+		if a.NeedsRefresh(2 * time.Hour) {
 			if err := up.RefreshToken(a); err != nil {
 				if ue, ok := err.(*upstream.Error); ok && ue.Kind == upstream.ErrSessionDead {
 					r.status = "AUTH_INVALID"
 				} else {
 					r.status = "FAIL"
 				}
-				r.detail = "refresh: " + short(err.Error())
+				r.detail = "refresh failed"
 				rows = append(rows, r)
 				failN++
+				if upstream.StopFollowups(err) {
+					break
+				}
 				continue
-			}
-			// refresh 后写回文件（权限问题已修复）；落盘失败必须暴露，否则重启回旧 token
-			if err := a.SaveAtomic(); err != nil {
-				log.Printf("signin %s save: %v", a.UID, err)
 			}
 		}
 
-		err = up.DailyCheckin(a)
+		err := up.DailyCheckin(a)
 		switch {
 		case err == nil:
 			r.status = "OK"
 			okN++
 		default:
 			// DailyCheckin 已签到返回 code!=0 错误
-			if upstream.IsAlreadyCheckin(err) {
+			if !upstream.StopFollowups(err) && upstream.IsAlreadyCheckin(err) {
 				r.status = "ALREADY"
-				r.detail = short(err.Error())
+				r.detail = "already checked in"
 				alreadyN++
 			} else {
 				r.status = "FAIL"
-				r.detail = short(err.Error())
+				r.detail = "check-in failed"
 				failN++
+				if upstream.StopFollowups(err) {
+					return append(rows, r), okN, alreadyN, failN
+				}
 			}
 		}
 		// 顺手查余额
-		if remain, _, qerr := up.UserResource(a); qerr == nil {
+		if remain, _, qerr := up.UserResource(a); qerr == nil && !guard.refused {
 			r.remain, r.hasQuota = remain, true
+		} else if guard.refused || upstream.StopFollowups(qerr) {
+			r.detail = "余额查询被拒，本轮停止"
+			rows = append(rows, r)
+			break
 		}
 		rows = append(rows, r)
 	}
+	return rows, okN, alreadyN, failN
+}
 
+func reportSignin(rows []row, okN, alreadyN, failN int) {
 	// 报告
 	fmt.Printf("uid                                  | nick        | status       | remain | detail\n")
 	fmt.Printf("-------------------------------------+-------------+--------------+--------+------------------------------\n")
@@ -123,14 +184,6 @@ func main() {
 func trunc(s string, n int) string {
 	if len(s) > n {
 		return s[:n]
-	}
-	return s
-}
-
-func short(s string) string {
-	s = strings.ReplaceAll(s, "\n", " ")
-	if len(s) > 60 {
-		return s[:60]
 	}
 	return s
 }

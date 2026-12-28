@@ -275,7 +275,18 @@ func (h *Handler) messages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	ticket, denied := h.dispatch.begin(r.Header, raw, time.Now())
+	if denied != nil {
+		w.Header().Set("X-Should-Retry", "false")
+		writeRetryAfter(w, &upstream.Error{RetryAfter: denied.wait})
+		writeMessagesError(w, denied.status, "api_error", denied.message)
+		return
+	}
 	out, fail := h.runSearch(r.Context(), query, 0, searchMetaFromRequest(r))
+	if fail != nil && fail.stop != nil {
+		ticket.rememberRefusal(fail.status, fail.stop)
+	}
+	ticket.finish(&chatStat{}, false, time.Now())
 	if fail != nil {
 		if fail.stop != nil {
 			w.Header().Set("X-Should-Retry", "false")

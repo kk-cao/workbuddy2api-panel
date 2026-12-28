@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
@@ -84,6 +85,9 @@ func (p *Panel) tasksScanAll(w http.ResponseWriter, r *http.Request) {
 			}
 			if tasks, err := p.cfg.Upstream.ListTasks(a); err != nil {
 				it.GrowthErr = err.Error()
+				if taskStopped(err) {
+					return
+				}
 			} else {
 				for _, t := range tasks {
 					if growthPending(t) {
@@ -205,6 +209,7 @@ func (p *Panel) startGrowthQueue(concurrency int, growth, scheduled bool) (start
 
 	var accts []queueAccount
 	var wg sync.WaitGroup
+	var refused atomic.Bool
 	var mu sync.Mutex
 	for _, st := range states {
 		if st.Disabled || st.Paused {
@@ -235,6 +240,9 @@ func (p *Panel) startGrowthQueue(concurrency int, growth, scheduled bool) (start
 				return
 			}
 			if growth {
+				if refused.Load() {
+					return
+				}
 				if tasks, err := p.cfg.Upstream.ListTasks(a); err == nil {
 					for _, t := range tasks {
 						if growthPending(t) {
@@ -244,6 +252,9 @@ func (p *Panel) startGrowthQueue(concurrency int, growth, scheduled bool) (start
 					// 合并小程序口径待办（与 tasksScanAll 同口径：mp 列表是默认口径
 					// 超集，按 code 去重；失败静默）。此前此处漏合并——扫描显示
 					// mp 待办而队列报"无可执行待办"。
+					if refused.Load() {
+						return
+					}
 					if mpTasks, mpErr := p.cfg.Upstream.ListTasksMP(a); mpErr == nil {
 						seen := map[string]bool{}
 						for _, t := range one.grow {
@@ -254,10 +265,15 @@ func (p *Panel) startGrowthQueue(concurrency int, growth, scheduled bool) (start
 								one.grow = append(one.grow, t)
 							}
 						}
+					} else if taskStopped(mpErr) {
+						refused.Store(true)
+						return
 					}
 					sort.Slice(one.grow, func(i, j int) bool { // 按 autoActions 顺序（依赖前置）
 						return autoActionIndex(one.grow[i].TaskCode) < autoActionIndex(one.grow[j].TaskCode)
 					})
+				} else if taskStopped(err) {
+					refused.Store(true)
 				}
 			}
 			if len(one.grow) > 0 {
@@ -268,6 +284,13 @@ func (p *Panel) startGrowthQueue(concurrency int, growth, scheduled bool) (start
 		}(a)
 	}
 	wg.Wait()
+	if refused.Load() {
+		q.mu.Lock()
+		q.running = false
+		q.startedAt = time.Time{}
+		q.mu.Unlock()
+		return false, 0, 0, "上游拒绝扫描，本轮停止"
+	}
 
 	// 组装队列（账号分组，保持顺序）。
 	var items []queueItem
@@ -326,12 +349,16 @@ func (p *Panel) runQueueItems(accts []queueAccount, items []queueItem, concurren
 
 	sem := make(chan struct{}, concurrency)
 	var wg sync.WaitGroup
+	var refused atomic.Bool
 	for _, one := range accts {
 		wg.Add(1)
 		go func(one queueAccount) {
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
+			if refused.Load() {
+				return
+			}
 			// per-account 互斥：与单任务/一键完成共用一把锁。
 			if !p.tryLockAccount(one.a.UID) {
 				p.queueSet(q, one.a.UID, func(it *queueItem) {
@@ -348,11 +375,17 @@ func (p *Panel) runQueueItems(accts []queueAccount, items []queueItem, concurren
 			}
 			// 前置：批量接受尚未接受的任务。上游对 not_accepted 的任务不计数——
 			// 面板「一键完成」一直有这步，队列路径此前漏了（表现为上报 200 但进度
-			// 一直 not_accepted、无法领奖）。失败不阻塞（行为事件才是进度判据）。
-			if accepted := p.acceptPendingTasks(one.a); accepted > 0 {
+			// 一直 not_accepted、无法领奖）。明确拒绝后不再启动本轮后续任务。
+			if accepted, err := p.acceptPendingTasks(one.a); taskStopped(err) {
+				refused.Store(true)
+				return
+			} else if accepted > 0 {
 				time.Sleep(reportGap) // 给上游状态流转留时间
 			}
 			for i := range q.items {
+				if refused.Load() {
+					return
+				}
 				uid, kind, code := q.snapshotAt(i)
 				if uid != one.a.UID {
 					continue
@@ -370,6 +403,10 @@ func (p *Panel) runQueueItems(accts []queueAccount, items []queueItem, concurren
 				}
 				if err != nil {
 					p.queueMarkAt(i, "error", err.Error())
+					if taskStopped(err) {
+						refused.Store(true)
+						return
+					}
 				} else {
 					p.queueMarkAt(i, "done", msg)
 				}
@@ -378,6 +415,15 @@ func (p *Panel) runQueueItems(accts []queueAccount, items []queueItem, concurren
 		}(one)
 	}
 	wg.Wait()
+	if refused.Load() {
+		q.mu.Lock()
+		for i := range q.items {
+			if q.items[i].Status == "pending" {
+				q.items[i].Status, q.items[i].Message = "skipped", "上游拒绝，本轮停止"
+			}
+		}
+		q.mu.Unlock()
+	}
 }
 
 // queueAccount 队列执行的账号单元（runQueueItems 参数）。
@@ -412,11 +458,11 @@ func (p *Panel) queueSet(q *queueState, uid string, fn func(*queueItem)) {
 	}
 }
 
-// acceptPendingTasks 批量接受该账号未接受的任务，返回接受的个数（失败返回 0 不阻塞）。
-func (p *Panel) acceptPendingTasks(a *auth.Auth) int {
+// acceptPendingTasks 返回实际接受的任务数和上游错误。
+func (p *Panel) acceptPendingTasks(a *auth.Auth) (int, error) {
 	tasks, err := p.cfg.Upstream.ListTasks(a)
 	if err != nil {
-		return 0
+		return 0, err
 	}
 	var codes []string
 	for _, t := range tasks {
@@ -425,14 +471,14 @@ func (p *Panel) acceptPendingTasks(a *auth.Auth) int {
 		}
 	}
 	if len(codes) == 0 {
-		return 0
+		return 0, nil
 	}
 	if err := p.cfg.Upstream.AcceptTasks(a, codes); err != nil {
-		log.Printf("panel: 队列 accept uid=%s: %v（不阻塞）", a.UID, err)
-		return 0
+		log.Printf("panel: 队列 accept uid=%s: %v", a.UID, err)
+		return 0, err
 	}
 	log.Printf("panel: 队列 accept uid=%s: 已接受 %d 个任务", a.UID, len(codes))
-	return len(codes)
+	return len(codes), nil
 }
 
 // runGrowthQueued 执行单个成长任务（动作 + 回读 + 自动领奖；与
@@ -465,9 +511,12 @@ func (p *Panel) runGrowthQueued(a *auth.Auth, code string, scheduled bool) (stri
 			return "", err
 		}
 		if isMP {
-			after, _ = p.taskByCodeMP(a, code)
+			after, err = p.taskByCodeMP(a, code)
 		} else {
-			after, _ = p.taskByCodeWaiting(a, code)
+			after, err = p.taskByCodeWaiting(a, code)
+		}
+		if taskStopped(err) {
+			return "", err
 		}
 	}
 	if after != nil && after.Claimable {
@@ -477,6 +526,9 @@ func (p *Panel) runGrowthQueued(a *auth.Auth, code string, scheduled bool) (stri
 			credit, energy, cerr = p.cfg.Upstream.ClaimRewardMP(a, code)
 		} else {
 			credit, energy, cerr = p.cfg.Upstream.ClaimReward(a, code)
+		}
+		if taskStopped(cerr) {
+			return "", cerr
 		}
 		if cerr == nil && (credit > 0 || energy > 0) {
 			msg += fmt.Sprintf("；自动领奖 +%d 分 +%d 能", credit, energy)

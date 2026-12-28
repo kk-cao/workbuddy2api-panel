@@ -191,6 +191,22 @@ func FrameError(payload string) *Error {
 			ue.Status = http.StatusForbidden
 		}
 	}
+	if env, failed, err := decodeMaintenanceEnvelope([]byte(payload)); err == nil && failed {
+		ue.Code = env.Code
+		switch env.Code {
+		case 401:
+			ue.Status, ue.Kind, ue.NoRetry = http.StatusUnauthorized, ErrClient, true
+		case 12153:
+			ue.Status, ue.Kind, ue.NoRetry = http.StatusUnauthorized, ErrSessionDead, true
+		case 403:
+			ue.Status, ue.NoRetry = http.StatusForbidden, true
+		case 429:
+			ue.Status, ue.Kind, ue.NoRetry = http.StatusTooManyRequests, ErrSoftRate, true
+		}
+	}
+	if ue.Kind == ErrSessionDead {
+		ue.Status, ue.NoRetry = http.StatusUnauthorized, true
+	}
 	ue.readChatPolicy(nil, []byte(payload))
 	return ue
 }

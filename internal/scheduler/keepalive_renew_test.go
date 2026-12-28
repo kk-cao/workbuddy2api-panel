@@ -35,12 +35,12 @@ func TestKeepaliveMarksRenewDeadAndRespectsSessionDeadFails(t *testing.T) {
 		t.Fatalf("want RenewDead=true SessionDeadFails=0, got %+v", st)
 	}
 
-	// 一旦外部已记过 1 次 session dead（如 chat 确认 401），保活不再宣称 AT 仍有效，照常累计。
+	// The rejected refresh cannot be reused to manufacture another strike.
 	p.NoteSessionDead("u1")
 	s.RunKeepaliveNow()
 	st, _ = p.Status("u1")
-	if st.SessionDeadFails != 2 {
-		t.Fatalf("want SessionDeadFails=2, got %+v", st)
+	if st.SessionDeadFails != 1 || !st.RenewDead {
+		t.Fatalf("rejected refresh counted twice: %+v", st)
 	}
 }
 

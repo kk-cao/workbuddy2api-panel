@@ -91,7 +91,7 @@ func TestRefreshGuardExchange(t *testing.T) {
 					if field == "failure" {
 						return jsonResp(401, `{"code":12153,"msg":"refresh token revoked"}`), nil
 					}
-					return jsonResp(200, `{"code":0,"data":{"accessToken":"rotated","refreshToken":"rotated"}}`), nil
+					return jsonResp(200, `{"code":0,"data":{"accessToken":"rotated","refreshToken":"rotated","expiresIn":3600}}`), nil
 				})
 				c.GlobalEnabled = true
 				err := c.RefreshToken(a)
@@ -110,7 +110,7 @@ func TestRefreshGuardDisk(t *testing.T) {
 		if err := os.WriteFile(fp, []byte(`{"accessToken":"a","refreshToken":"r","expiresAt":1999999999,`+identity+`}`), 0600); err != nil {
 			t.Fatal(err)
 		}
-		if adoptNewerTokensFromDisk(a) || a.RefreshToken != "old" {
+		if a.CheckRefreshSource() == nil || a.RefreshToken != "old" {
 			t.Errorf("adopted %s", identity)
 		}
 	}
@@ -184,17 +184,20 @@ func TestRefreshGuardRefusalStopsBeforeDiskFallback(t *testing.T) {
 			revoked bool
 		}{
 			{`{"code":12153,"msg":"refresh token revoked"}`, true},
+			{`{"code":10001,"msg":"failed","data":{"error":{"code":"12153","message":"refresh token revoked"}}}`, true},
+			{`{"code":11140,"msg":"request illegal","error":{"message":"refresh token revoked"}}`, false},
 			{`{"code":11140,"msg":"request illegal","requestId":"12153"}`, false},
 		} {
 			fp := filepath.Join(t.TempDir(), "auth.json")
 			disk := &auth.Auth{UID: "u", FilePath: fp, Domain: domain, AccessToken: "disk", RefreshToken: "new", ExpiresAt: 1999999999}
-			if err := disk.SaveAtomic(); err != nil {
-				t.Fatal(err)
-			}
 			a := &auth.Auth{UID: "u", FilePath: fp, Domain: domain, RefreshToken: "old"}
 			hits := 0
 			c := testClient(func(r *http.Request) (*http.Response, error) {
 				hits++
+				// Another process publishes while the first request is in flight.
+				if err := disk.SaveAtomic(); err != nil {
+					t.Fatal(err)
+				}
 				if (r.URL.Host == "global.example") != (domain == "workbuddy.ai") {
 					t.Errorf("unexpected route %s", r.URL.Host)
 				}

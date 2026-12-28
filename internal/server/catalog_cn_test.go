@@ -95,8 +95,8 @@ func TestDirectory401AfterRestart(t *testing.T) {
 			t.Fatalf("bad fallback %+v", s)
 		}
 	}
-	if calls.Load() != 2 {
-		t.Fatalf("expected one pair of probes, got %d", calls.Load())
+	if calls.Load() != 1 {
+		t.Fatalf("a directory 401 must stop optional lookups and preserve the cached display, got %d calls", calls.Load())
 	}
 	if len(cachedModelsSnapshot()) != 0 {
 		t.Fatal("display cache leaked into routing hints")

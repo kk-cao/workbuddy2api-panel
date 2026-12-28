@@ -28,6 +28,7 @@ import (
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/logfmt"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/loginsite"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/session"
 )
 
@@ -101,12 +102,13 @@ func (k ErrKind) String() string {
 
 // Error 带分类的上游错误。
 type Error struct {
-	Kind        ErrKind
-	Status      int
-	Code        int
-	Msg         string
-	businessMsg string // 顶层 JSON msg 原文，供结构化业务判定使用（如重复签到）
-	err         error  // 可选底层哨兵（如 errAlreadyCheckedIn），供 errors.Is 判定
+	Kind          ErrKind
+	Status        int
+	Code          int
+	Msg           string
+	businessMsg   string // 顶层 JSON msg 原文，供结构化业务判定使用（如重复签到）
+	nestedFailure bool
+	err           error // 可选底层哨兵（如 errAlreadyCheckedIn），供 errors.Is 判定
 	// RetryAfter 上游明示的等待时长（Retry-After 秒 / retry-after-ms /
 	// x-ratelimit-reset 头解析，见 ParseRetryAfter）。零值 = 上游未明示，
 	// 冷却时长回落调用方计算值。挂载点选在 Error 信封：Kind 决定「罚不罚」，
@@ -121,6 +123,9 @@ type Error struct {
 func (e *Error) Unwrap() error { return e.err }
 
 func (e *Error) Error() string {
+	if e.NoRetry || e.RetryAfter > 0 || e.Status == 401 || e.Status == 403 || e.Status == 429 || e.Code == 401 || e.Code == 403 || e.Code == 429 || e.Code == 12153 || e.Kind == ErrSessionDead || e.Kind == ErrChannelRefused || e.restricted {
+		return fmt.Sprintf("upstream %s (http %d)", e.Kind, e.Status)
+	}
 	return fmt.Sprintf("upstream %s (http %d): %s", e.Kind, e.Status, e.Msg)
 }
 
@@ -810,10 +815,11 @@ func Classify(status int, body string) ErrKind {
 
 // apiEnvelope 上游统一信封。
 type apiEnvelope struct {
-	hasCode bool
-	Code    int             `json:"code"`
-	Msg     string          `json:"msg"`
-	Data    json.RawMessage `json:"data"`
+	nestedFailure bool
+	hasCode       bool
+	Code          int             `json:"code"`
+	Msg           string          `json:"msg"`
+	Data          json.RawMessage `json:"data"`
 }
 
 // Client 上游 HTTP 客户端。Base 字段可覆盖便于测试。
@@ -925,12 +931,14 @@ type Client struct {
 	// 一个 refresh 在途，其余调用等待并复用首个结果。上游对 refreshToken 反重放，
 	// 并发第二发会带着已被消费的 RT 撞 12153 并整链作废（issue #215：账号从此恒
 	// 401，只能人工重登）。单飞在这里是保号手段，不只是省流量。
+	history            authHistory
 	refreshMu          sync.Mutex
 	refreshInFlight    map[string]*refreshFlight
 	savedRefreshMu     sync.Mutex
-	savedRefreshRT     map[string]string
+	savedRefreshRT     map[string][sha256.Size]byte
 	uncertainRefreshMu sync.Mutex
 	uncertainRefreshRT map[[sha256.Size]byte]struct{}
+	refreshWait        map[[sha256.Size]byte]time.Time
 
 	// creditObserver 余额查询观察者（见 CreditObserver / SetCreditObserver）。
 	// atomic：启动期挂载、运行期并发读，不参与任何出站决策。
@@ -1269,32 +1277,31 @@ func (c *Client) webBase(a *auth.Auth) string {
 // doJSONAttempt 保留 token 请求写入阶段的跟踪。
 // body 读失败（连接中断/空闲掐流/截断）返回普通错误（非 *Error）——半截 body 不进
 // Classify，不参与账号惩罚（传输层故障不该喂熔断误罚号）。
-func (c *Client) doJSONAttempt(req *http.Request, trackPreSend bool) (json.RawMessage, error) {
+func (c *Client) doJSONAttempt(req *http.Request, status *int) (json.RawMessage, error) {
 	var wroteAny atomic.Bool
-	if trackPreSend {
-		trace := &httptrace.ClientTrace{
-			WroteHeaderField: func(string, []string) { wroteAny.Store(true) },
-			WroteHeaders:     func() { wroteAny.Store(true) },
-			WroteRequest:     func(httptrace.WroteRequestInfo) { wroteAny.Store(true) },
-		}
-		req = req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
+	trace := &httptrace.ClientTrace{
+		WroteHeaderField: func(string, []string) { wroteAny.Store(true) },
+		WroteHeaders:     func() { wroteAny.Store(true) },
+		WroteRequest:     func(httptrace.WroteRequestInfo) { wroteAny.Store(true) },
 	}
+	req = req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
 	client := c.httpClientFor(strings.TrimSpace(req.Header.Get("X-User-Id")))
-	if trackPreSend {
-		// Custom token headers must never follow a redirect.
-		local := *client
-		local.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-		client = &local
-	}
-	resp, err := client.Do(req)
+	resp, err := sendCredential(client, req)
 	if err != nil {
-		if trackPreSend && resp == nil && !wroteAny.Load() && !errors.Is(err, context.Canceled) {
+		// A custom transport may fail after dispatch without emitting httptrace
+		// events. Only a positive dial failure proves that nothing was sent.
+		var op *net.OpError
+		if resp == nil && !wroteAny.Load() && errors.As(err, &op) && op.Op == "dial" && !errors.Is(err, context.Canceled) {
 			return nil, &preSendRefreshError{err: err}
 		}
 		return nil, err
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	*status = resp.StatusCode
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, (1<<20)+1))
+	if len(raw) > 1<<20 {
+		err = errors.New("oversize response")
+	}
 	if err != nil {
 		cause := fmt.Errorf("read body: %w", err)
 		policy := &Error{Kind: ErrClient, Status: resp.StatusCode}
@@ -1305,9 +1312,16 @@ func (c *Client) doJSONAttempt(req *http.Request, trackPreSend bool) (json.RawMe
 		return nil, cause
 	}
 	env, failed, parseErr := decodeMaintenanceEnvelope(raw)
-	if resp.StatusCode >= 400 || failed || trackPreSend && resp.StatusCode >= 300 {
+	// A nominal rate limit accompanied by issued tokens cannot prove
+	// that the old refresh credential was unused.
+	if (json.Valid(raw) || bytes.HasPrefix(bytes.TrimSpace(raw), []byte("{"))) && !loginsite.ValidRefreshFields(raw, resp.StatusCode >= 300 || failed || parseErr != nil) {
+		problem := &Error{Kind: ErrClient, Status: resp.StatusCode, NoRetry: true, Msg: "ambiguous refresh response"}
+		problem.readChatPolicy(resp.Header, raw)
+		return nil, problem
+	}
+	if resp.StatusCode >= 300 || failed {
 		failure := rpcFailure(resp, raw, nil, env)
-		if trackPreSend && resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		if resp.StatusCode >= 300 && resp.StatusCode < 400 {
 			if ue, ok := failure.(*Error); ok {
 				ue.NoRetry = true
 			}
@@ -1346,14 +1360,13 @@ func IsSafeRefreshRetry(err error) bool {
 	}
 	var ue *Error
 	if errors.As(err, &ue) {
-		return ue.Status == http.StatusTooManyRequests && ue.Kind == ErrSoftRate
+		return ue.Status == http.StatusTooManyRequests && ue.Kind == ErrSoftRate &&
+			!ue.LocalStop && !ue.NoRetry && !ue.AccountRestricted() && ue.Code != 12153 && ue.Code != 11128 && ue.Code != 401 && ue.Code != 403
 	}
 	return false
 }
 
-// refreshTokenExpiresInMax refresh 响应 expiresIn 的量级上限（10 年，纯防御值：
-// 实测 R-D 响应恒 5184000=60d）。超限视为上游脏数据，不写 ExpiresAt（保留旧值），
-// 防止 NeedsRefresh 永假导致 token 永不刷新反而真过期失效。
+// Invalid or missing lifetimes cannot be inferred from the previous login.
 const refreshTokenExpiresInMax = 10 * 365 * 24 * time.Hour
 
 // SessionDeadButUsable 判断「refresh token 已被判死但 access token 尚未过期」的态。
@@ -1393,9 +1406,9 @@ func (c *Client) markSavedRefresh(a *auth.Auth, rt string) {
 	k := savedRefreshKey(a)
 	c.savedRefreshMu.Lock()
 	if c.savedRefreshRT == nil {
-		c.savedRefreshRT = make(map[string]string)
+		c.savedRefreshRT = make(map[string][sha256.Size]byte)
 	}
-	c.savedRefreshRT[k] = rt
+	c.savedRefreshRT[k] = sha256.Sum256([]byte(rt))
 	c.savedRefreshMu.Unlock()
 }
 
@@ -1420,7 +1433,7 @@ func (c *Client) HasSavedRefresh(a *auth.Auth) bool {
 	}
 	c.savedRefreshMu.Lock()
 	defer c.savedRefreshMu.Unlock()
-	return c.savedRefreshRT[savedRefreshKey(a)] == rt
+	return c.savedRefreshRT[savedRefreshKey(a)] == sha256.Sum256([]byte(rt))
 }
 
 // Time cannot prove a single-use RT was not consumed. Remember only
@@ -1441,7 +1454,14 @@ func (c *Client) uncertainRefreshBlocked(rt string) bool {
 	return blocked
 }
 
-func credentialChanged() error {
+// RefreshUnavailable does not classify a server revocation. It indicates
+// only that another automatic exchange cannot safely use this credential.
+func (c *Client) RefreshUnavailable(a *auth.Auth, err error) bool {
+	return a.LoginBlocked() || errors.Is(err, auth.ErrRefreshSpent) || errors.Is(err, auth.ErrCredentialChanged) ||
+		c.uncertainRefreshBlocked(a.RefreshTokenValue())
+}
+
+func credentialChanged() *Error {
 	return &Error{Status: 409, Kind: ErrClient, LocalStop: true, NoRetry: true, Msg: "credential changed during refresh"}
 }
 
@@ -1458,17 +1478,39 @@ func (c *Client) RefreshTokenIfNeeded(a *auth.Auth, within time.Duration) (bool,
 	if a == nil || !a.NeedsRefresh(within) {
 		return false, nil
 	}
-	return c.refreshSingleFlight(a, &within)
+	return c.refreshSingleFlight(context.Background(), a, &within, "dispatch")
 }
 
 // RefreshToken 按账号、区域和企业合并在途刷新。只有凭据匹配的调用者能复用结果。
-// 单次换发成功后立即落盘。仅普通会话失效允许采纳同账号的新磁盘凭据重试一次。
+// 不从其他版本或备份中猜测哪一份凭据更新。文件变更时先停止并等待重新加载。
 func (c *Client) RefreshToken(a *auth.Auth) error {
-	_, err := c.refreshSingleFlight(a, nil)
+	_, err := c.refreshSingleFlight(context.Background(), a, nil, "manual")
 	return err
 }
 
-func (c *Client) refreshSingleFlight(a *auth.Auth, checkWithin *time.Duration) (bool, error) {
+// RefreshForDispatch keeps a cancellation local until the exchange is sent.
+// Once sent, finish saving the result even if a waiting user disconnects.
+func (c *Client) RefreshForDispatch(ctx context.Context, a *auth.Auth, within time.Duration) (bool, error) {
+	return c.refreshSingleFlight(ctx, a, &within, "dispatch")
+}
+
+func (c *Client) RefreshForBalance(a *auth.Auth) error {
+	_, err := c.refreshSingleFlight(context.Background(), a, nil, "balance")
+	return err
+}
+
+func (c *Client) RefreshForKeepalive(a *auth.Auth) error {
+	_, err := c.refreshSingleFlight(context.Background(), a, nil, "keepalive")
+	return err
+}
+
+func (c *Client) refreshSingleFlight(ctx context.Context, a *auth.Auth, checkWithin *time.Duration, source string) (bool, error) {
+	if ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+	if a.LoginBlocked() {
+		return false, refreshBlocked(auth.ErrRetired)
+	}
 	key := refreshKey(a)
 	c.refreshMu.Lock()
 	if c.refreshInFlight == nil {
@@ -1476,7 +1518,14 @@ func (c *Client) refreshSingleFlight(a *auth.Auth, checkWithin *time.Duration) (
 	}
 	if f, ok := c.refreshInFlight[key]; ok {
 		c.refreshMu.Unlock()
-		<-f.done
+		select {
+		case <-ctx.Done():
+			return false, ctx.Err()
+		case <-f.done:
+		}
+		if a.LoginBlocked() {
+			return false, credentialChanged()
+		}
 		if !f.refreshed && f.err == nil {
 			// A conditional leader skipped I/O. Forced callers have no result.
 			if checkWithin != nil && !a.NeedsRefresh(*checkWithin) {
@@ -1516,19 +1565,7 @@ func (c *Client) refreshSingleFlight(a *auth.Auth, checkWithin *time.Duration) (
 	c.refreshInFlight[key] = f
 	c.refreshMu.Unlock()
 
-	if c.uncertainRefreshBlocked(expected.rt) {
-		adoptDiskTokens(a, &expected)
-	}
-	err := c.refreshTokenOnce(a, &expected)
-	var ue *Error
-	if errors.As(err, &ue) && ue.Kind == ErrSessionDead && ue.Status < 500 && !IsRevokedRefresh(err) && Refusal(err) == nil && adoptDiskTokens(a, &expected) {
-		c.clearSavedRefresh(a)
-		err = c.refreshTokenOnce(a, &expected)
-	}
-	if err != nil {
-		// Only copies of the credential that actually failed may inherit revocation.
-		f.originalAT, f.originalRT = expected.at, expected.rt
-	}
+	err := c.refreshTokenOnce(ctx, a, &expected, source)
 	refreshed := err == nil
 
 	a.Lock()
@@ -1576,52 +1613,69 @@ func isSessionDead(err error) bool {
 	return errors.As(err, &ue) && ue.Kind == ErrSessionDead
 }
 
-// adoptNewerTokensFromDisk 在 refresh 失败后读回 auth 文件：若磁盘 RT 与内存不同
-// （另一进程已刷新并写回），且 ExpiresAt 不倒退，采纳磁盘 token 并返回 true，供调用方重试一次。
-// 读文件失败、解析失败、RT 一致或磁盘 ExpiresAt 更旧均返回 false（不改内存状态）。
-func adoptNewerTokensFromDisk(a *auth.Auth) bool {
-	expected := currentTokens(a)
-	return adoptDiskTokens(a, &expected)
+// Refresh callers sharing a Client wait for one result. Other Clients
+// sharing only the credential must stop instead of exchanging it in parallel.
+var refreshingTokens sync.Map
+
+func (c *Client) pendingRefreshWait(key [sha256.Size]byte) error {
+	c.uncertainRefreshMu.Lock()
+	defer c.uncertainRefreshMu.Unlock()
+	if until := c.refreshWait[key]; time.Now().Before(until) {
+		return &auth.RefreshWait{Until: until}
+	}
+	delete(c.refreshWait, key)
+	return nil
 }
 
-func adoptDiskTokens(a *auth.Auth, expected *refreshTokens) bool {
-	if a.FilePath == "" {
-		return false
+func (c *Client) rememberRefreshWait(key [sha256.Size]byte, until time.Time) {
+	c.uncertainRefreshMu.Lock()
+	defer c.uncertainRefreshMu.Unlock()
+	if c.refreshWait == nil {
+		c.refreshWait = make(map[[sha256.Size]byte]time.Time)
 	}
-	raw, err := os.ReadFile(a.FilePath)
-	if err != nil {
-		return false
-	}
-	disk, err := auth.Parse(raw)
-	if err != nil || strings.TrimSpace(disk.RefreshToken) == "" || strings.TrimSpace(disk.AccessToken) == "" ||
-		strings.TrimSpace(a.UID) == "" || disk.UID != a.UID || disk.EnterpriseID != a.EnterpriseID {
-		return false
-	}
-	stored := a.RealmStored()
-	diskRealm := auth.ResolveRealm(disk.RealmStored(), disk.Domain)
-	a.Lock()
-	defer a.Unlock()
-	if a.RefreshToken != expected.rt || a.AccessToken != expected.at || disk.RefreshToken == a.RefreshToken ||
-		disk.ExpiresAt <= 0 || disk.ExpiresAt < a.ExpiresAt || diskRealm != auth.ResolveRealm(stored, a.Domain) ||
-		(auth.ResolveRealm("", disk.Domain) == "global" && diskRealm != "global") {
-		return false
-	}
-	a.AccessToken, a.RefreshToken, a.ExpiresAt = disk.AccessToken, disk.RefreshToken, disk.ExpiresAt
-	*expected = refreshTokens{a.AccessToken, a.RefreshToken}
-	return true
+	c.refreshWait[key] = until
 }
 
-// refreshTokenOnce 是单次刷新本体（调用方已保证同账号串行）：
-// 第 1 步换发新令牌后立即写内存并 SaveAtomic；第 2 步拉取账号资料遇瞬时错最多只读重试 1 次，
-// 失败或身份漂移仅打 WARN，绝不回滚或丢弃新 RT。
-func (c *Client) refreshTokenOnce(a *auth.Auth, expected *refreshTokens) error {
-	// 只发送登记单飞或安全采纳磁盘凭据时的快照。
+func refreshBlocked(err error) *Error {
+	var wait *auth.RefreshWait
+	if errors.As(err, &wait) {
+		return &Error{Status: 429, Kind: ErrSoftRate, LocalStop: true, NoRetry: true, RetryAfter: max(0, time.Until(wait.Until)), Msg: "refresh wait active", err: err}
+	}
+	msg := "refresh unavailable; verify login before retrying"
+	if errors.Is(err, auth.ErrRefreshBusy) {
+		msg = "refresh already in progress"
+	}
+	return &Error{Status: 409, Kind: ErrClient, LocalStop: true, NoRetry: true, Msg: msg, err: err}
+}
+
+// refreshTokenOnce exchanges the registered snapshot at most once. An
+// uncertain result survives process exit, including a crash during I/O.
+func (c *Client) refreshTokenOnce(parent context.Context, a *auth.Auth, expected *refreshTokens, source string) (result error) {
+	var attempt authAttempt
+	var status int
+	var exchanged bool
+	defer func() {
+		if !exchanged && result != nil {
+			c.recordAuth(a, attempt, OpRefresh, source, status, result)
+		}
+	}()
 	rtSnapshot, atBefore := expected.rt, expected.at
-	if c.uncertainRefreshBlocked(rtSnapshot) {
-		return &Error{Status: 409, Kind: ErrClient, LocalStop: true, NoRetry: true, Msg: "refresh outcome uncertain; new credentials required"}
+	if rtSnapshot == "" || strings.TrimSpace(rtSnapshot) != rtSnapshot {
+		return refreshBlocked(auth.ErrRefreshSpent)
 	}
-	if strings.TrimSpace(rtSnapshot) == "" {
-		return fmt.Errorf("no refreshToken")
+	digest := sha256.Sum256([]byte(rtSnapshot))
+	if _, busy := refreshingTokens.LoadOrStore(digest, struct{}{}); busy {
+		return refreshBlocked(auth.ErrRefreshBusy)
+	}
+	defer refreshingTokens.Delete(digest)
+	if err := c.pendingRefreshWait(digest); err != nil {
+		return refreshBlocked(err)
+	}
+	if c.uncertainRefreshBlocked(rtSnapshot) {
+		return refreshBlocked(auth.ErrRefreshSpent)
+	}
+	if err := a.CheckRefreshSource(); err != nil {
+		return refreshBlocked(err)
 	}
 
 	timeout := refreshTimeoutCN
@@ -1655,90 +1709,145 @@ func (c *Client) refreshTokenOnce(a *auth.Auth, expected *refreshTokens) error {
 	a.Unlock()
 	c.RefreshHeaders(req, &hdrSnapshot)
 
-	// 第 1 步网络 I/O（锁外）：启用写包前后追踪，区分未发包可重试与已发包不可重试。
+	if stop := c.beforeSend(a, OpRefresh); stop != nil {
+		return stop
+	}
+	lease, err := auth.BeginRefresh(a, rtSnapshot)
+	if err != nil {
+		return refreshBlocked(err)
+	}
+	reusable := true
+	defer func() {
+		// A panic in transport or parsing must also leave the digest spent.
+		if finishErr := lease.Finish(reusable); finishErr != nil {
+			reusable = false
+			if result == nil {
+				result = refreshBlocked(finishErr)
+			}
+		}
+		if !reusable {
+			c.recordUncertainRefresh(rtSnapshot)
+		}
+	}()
+	if err := a.CheckRefreshSource(); err != nil {
+		return refreshBlocked(err)
+	}
 	if stop := c.beforeSend(a, OpRefresh); stop != nil {
 		return stop
 	}
 	if currentTokens(a) != *expected {
 		return credentialChanged()
 	}
-	data, err := c.doJSONAttempt(req, true)
+	if err := parent.Err(); err != nil {
+		return err
+	}
+	reusable = false
+	attempt = c.beginAttempt()
+	data, err := c.doJSONAttempt(req, &status)
+	c.endAttempt()
 	if err != nil {
+		reusable = IsSafeRefreshRetry(err)
+		if reusable && a.CheckRefreshSource() != nil {
+			reusable = false
+		}
+		var limit *Error
+		if reusable && errors.As(err, &limit) && limit.Status == http.StatusTooManyRequests {
+			wait := limit.RetryAfter
+			if wait <= 0 {
+				wait = time.Minute
+			}
+			until := time.Now().Add(wait)
+			c.rememberRefreshWait(digest, until)
+			if waitErr := lease.SaveWait(until); waitErr != nil {
+				reusable = false
+			}
+		}
 		if IsRevokedRefresh(err) && currentTokens(a) == *expected {
 			if guard, ok := c.Maintenance.(dispatchPolicy); ok {
 				guard.RevokeRefresh(a, rtSnapshot)
 			}
 		}
-		var ps *preSendRefreshError
-		var ue *Error
-		deterministicResp := errors.As(err, &ue) && (ue.Status >= 200 && ue.Status < 300 || ue.Status >= 400 && ue.Status < 500)
-		if !errors.As(err, &ps) && !IsSafeRefreshRetry(err) && !deterministicResp {
-			c.recordUncertainRefresh(rtSnapshot)
-		}
 		return err
 	}
 
 	var tok struct {
+		UID          string `json:"uid"`
 		AccessToken  string `json:"accessToken"`
 		RefreshToken string `json:"refreshToken"`
 		ExpiresIn    int64  `json:"expiresIn"`
 		Domain       string `json:"domain"`
 	}
 	if err := json.Unmarshal(data, &tok); err != nil || strings.TrimSpace(tok.AccessToken) == "" ||
+		tok.ExpiresIn <= 0 || tok.ExpiresIn >= int64(refreshTokenExpiresInMax/time.Second) ||
+		tok.UID != "" && tok.UID != a.UID ||
 		tok.AccessToken != strings.TrimSpace(tok.AccessToken) ||
 		tok.RefreshToken != strings.TrimSpace(tok.RefreshToken) ||
 		tok.Domain != "" && auth.ResolveRealm("", tok.Domain) != auth.ResolveRealm(a.RealmStored(), a.DomainValue()) ||
 		tok.AccessToken == atBefore && (tok.RefreshToken == "" || tok.RefreshToken == rtSnapshot) {
-		c.recordUncertainRefresh(rtSnapshot)
 		return fmt.Errorf("refresh_failed: invalid token or region in response — re-login required")
 	}
 
-	// AT 或 RT 任一改变均说明快照已过时，不得覆盖新授权。
-	a.Lock()
-	if a.AccessToken != atBefore || a.RefreshToken != rtSnapshot {
-		a.Unlock()
-		c.recordUncertainRefresh(rtSnapshot)
-		return credentialChanged()
+	savedRT := tok.RefreshToken
+	if savedRT == "" {
+		savedRT = rtSnapshot
 	}
-	a.AccessToken = tok.AccessToken
-	if tok.RefreshToken != "" {
-		a.RefreshToken = tok.RefreshToken
+	if savedRT != rtSnapshot && c.uncertainRefreshBlocked(savedRT) {
+		return refreshBlocked(auth.ErrRefreshSpent)
 	}
-	if tok.Domain != "" {
-		a.Domain = tok.Domain
+	rotation := auth.Rotation{Access: tok.AccessToken, Refresh: savedRT, Domain: tok.Domain, IssuedAt: attempt.started.Unix(), ExpiresAt: attempt.started.Unix() + tok.ExpiresIn}
+	if err := a.CommitRotation(atBefore, rtSnapshot, rotation); err != nil {
+		c.clearSavedRefresh(a)
+		return refreshBlocked(err)
 	}
-	if tok.ExpiresIn > 0 && tok.ExpiresIn < int64(refreshTokenExpiresInMax/time.Second) {
-		a.ExpiresAt = time.Now().Add(time.Duration(tok.ExpiresIn) * time.Second).Unix()
-	}
-	*expected = refreshTokens{a.AccessToken, a.RefreshToken}
-	savedRT := a.RefreshToken
+	*expected = refreshTokens{tok.AccessToken, savedRT}
 	hasFile := a.FilePath != ""
-	uid, nickname := a.UID, a.Nickname
-	a.Unlock()
-
+	nickname := a.NicknameValue()
 	if hasFile {
-		if serr := a.SaveAtomic(); serr != nil {
-			c.clearSavedRefresh(a)
-			log.Printf("WARN: [refresh] 新令牌原子落盘失败 (acct=%s): %v", logfmt.Label(uid, nickname), serr)
-		} else {
-			c.markSavedRefresh(a, savedRT)
-		}
+		c.markSavedRefresh(a, savedRT)
+	}
+	// A successful, non-rotating exchange leaves the current RT usable.
+	// Release the OS lock before optional profile I/O.
+	reusable = savedRT == rtSnapshot
+	if err := lease.Finish(reusable); err != nil {
+		return refreshBlocked(err)
 	}
 
-	// 第 2 步：只读拉取账号资料（遇瞬时错最多重试 1 次），失败或身份漂移仅 WARN，绝不回滚新 RT。
+	exchanged = true
+	c.recordAuth(a, attempt, OpRefresh, source, status, nil)
+	// Profile failure never rolls back an already saved exchange.
 	var nick string
 	var perr error
 	for attempt := 0; attempt < 2; attempt++ {
 		if currentTokens(a) != *expected {
 			return credentialChanged()
 		}
+		if parent.Err() != nil {
+			return nil
+		}
 		nick, perr = c.fetchAccountProfileWithTimeout(a, refreshAccountTimeout)
+		if errors.Is(perr, errProfileIdentity) {
+			c.recordAuth(a, authAttempt{}, "profile", "identity", 200, perr)
+			if err := a.QuarantineIdentity(expected.at, expected.rt); err != nil {
+				return refreshBlocked(err)
+			}
+			return perr
+		}
+		if IsAuthRejected(perr) || MaintenanceStopped(perr) || Refusal(perr) != nil {
+			// The profile is a separate call. Never attribute its rejection to
+			// the already completed token exchange or proceed to a chat.
+			status := http.StatusServiceUnavailable
+			var detail *Error
+			if errors.As(perr, &detail) && (detail.AccountRestricted() || detail.Status == 403 || detail.Code == 403) {
+				status = http.StatusForbidden
+			}
+			return &Error{Status: status, Kind: ErrClient, NoRetry: true, LocalStop: true, Msg: "account profile unavailable after refresh"}
+		}
 		if perr == nil || !isTransientBillingErr(perr) {
 			break
 		}
 	}
 	if perr != nil {
-		log.Printf("WARN: [refresh] 刷新后拉取账号资料失败（保留新令牌，不回滚）acct=%s: %v", logfmt.Label(uid, nickname), perr)
+		log.Print("WARN: [refresh] profile unavailable, rotated credentials preserved")
 		return nil
 	}
 	if nick != "" && nick != nickname {
@@ -1751,7 +1860,7 @@ func (c *Client) refreshTokenOnce(a *auth.Auth, expected *refreshTokens) error {
 		a.Unlock()
 		if hasFile {
 			if serr := a.SaveAtomic(); serr != nil {
-				log.Printf("WARN: [refresh] 更新昵称落盘失败 acct=%s: %v", logfmt.Label(uid, nick), serr)
+				log.Print("WARN: [refresh] could not persist nickname")
 			}
 		}
 	}
@@ -1832,11 +1941,10 @@ func (c *Client) ChatStreamContextWithRedact(ctx context.Context, a *auth.Auth, 
 	if meta.ConversationRequestID == "" {
 		meta.ConversationRequestID = session.NewMessageID()
 	}
-	var uid, realm, nickname string
+	var uid, realm string
 	if a != nil {
 		uid = a.UID
 		realm = a.Realm()
-		nickname = nicknameOf(a)
 	}
 	prepared, redactScope := c.prepareBodyWithRedact(body, realm, uid, cacheKeySource(meta))
 	if tid := effectiveTraceID(uid, meta); tid != "" {
@@ -1859,6 +1967,15 @@ func (c *Client) ChatStreamContextWithRedact(ctx context.Context, a *auth.Auth, 
 	}
 	hdrTimeout := c.HeaderTimeoutFor(realm, reqModel)
 	chatCl := c.chatClientFor(uid)
+	var attempt authAttempt
+	defer func() {
+		if attempt.number != 0 {
+			c.endAttempt()
+			if err != nil {
+				c.recordAuth(a, attempt, "chat", "http", status, err)
+			}
+		}
+	}()
 	// reqCtx 的 cancel 在每个出口显式调用（Do 失败 / ≥400 / 成功分支移交 monitorBody），
 	// 循环本身各分支必 return——无循环尾兜底代码（此前外层 var cancel 从未赋值 +
 	// 尾部不可达 cancel() 是潜伏 nil-panic，已删；chatPaths 恒非空由构造保证）。
@@ -1900,7 +2017,8 @@ func (c *Client) ChatStreamContextWithRedact(ctx context.Context, a *auth.Auth, 
 			}
 			hdrMu.Unlock()
 		})
-		resp, err := chatCl.Do(req)
+		attempt = c.beginAttempt()
+		resp, err := sendCredential(chatCl, req)
 		hdrMu.Lock()
 		hdrDone = true
 		timedOut := hdrTimedOut
@@ -1915,7 +2033,7 @@ func (c *Client) ChatStreamContextWithRedact(ctx context.Context, a *auth.Auth, 
 		}
 		if err != nil {
 			cancel()
-			log.Printf("ERR: [upstream] chat_stream acct=%s: transport error: %v", logfmt.Label(uid, nickname), err)
+			log.Printf("ERR: [upstream] chat transport failure realm=%s", realm)
 			// 传输层失败 → 清空该账号连接池的空闲连接（连接层加固）：失败连接可能仍
 			// 留在空闲池里，下一个请求会继续捡到它——仅靠 IdleConnTimeout 等过期
 			// 不够，主动清池才断根，且不误伤其他账号的健康连接。
@@ -1926,32 +2044,32 @@ func (c *Client) ChatStreamContextWithRedact(ctx context.Context, a *auth.Auth, 
 			}
 			return nil, 0, nil, nil, err
 		}
+		if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+			cancel()
+			resp.Body.Close()
+			return nil, resp.StatusCode, nil, nil, &Error{Kind: ErrClient, Status: 403, NoRetry: true, Msg: "upstream redirect refused"}
+		}
 		if resp.StatusCode >= 400 {
 			// An error response can stall after its headers. Bound the whole
 			// diagnostic read, including a peer that only trickles bytes.
 			raw, rerr := readChatError(resp.Body, c.IdleTimeout, cancel)
 			// An incomplete error body is not trustworthy enough to penalize
 			// an account. The status and retry headers are still authoritative.
+			// Protect on the received status even if cancellation interrupted
+			// reading the body. Never classify partial bytes.
+			env, _, _ := decodeMaintenanceEnvelope(raw)
+			problem := rpcFailure(resp, raw, rerr, env)
 			if rerr != nil {
-				if ctx.Err() != nil {
-					return nil, 0, nil, nil, ctx.Err()
+				raw = nil
+			}
+			var ue *Error
+			if errors.As(problem, &ue) {
+				log.Printf("WARN: [upstream] chat realm=%s status=%d kind=%s", realm, resp.StatusCode, ue.Kind)
+				if resp.StatusCode >= 500 && ue.NoRetry {
+					raw = nil
 				}
-				ue := &Error{Kind: ErrClient, Status: resp.StatusCode, NoRetry: true, Msg: "incomplete upstream error response"}
-				ue.readChatPolicy(resp.Header, nil)
-				return nil, resp.StatusCode, nil, nil, ue
 			}
-			kind := Classify(resp.StatusCode, string(raw))
-			log.Printf("WARN: [upstream] chat_stream acct=%s: upstream %d %s body=%s",
-				logfmt.Label(uid, nickname), resp.StatusCode, kind, truncate(string(raw), 512))
-			// ≥400 直接返回（#119 后 global 单路径 /v2，chat 层无 fallback 链）。
-			// 分类一次、随 Kind 信封返回（含 Retry-After 头解析）：
-			// ErrNone 是防御分支（≥400 不应产生 None），返回原文让 handler 兜底。
-			if kind == ErrNone {
-				return nil, resp.StatusCode, raw, nil, nil
-			}
-			ue := &Error{Kind: kind, Status: resp.StatusCode, Msg: truncate(string(raw), 200)}
-			ue.readChatPolicy(resp.Header, raw)
-			return nil, resp.StatusCode, raw, nil, ue
+			return nil, resp.StatusCode, raw, nil, problem
 		}
 		// Always release the child request context, even with idle monitoring disabled.
 		if c.IdleTimeout <= 0 {
@@ -2115,28 +2233,15 @@ const codeBuddyCLIUA = "CLI/2.191.3 CodeBuddy/2.191.3"
 
 // FetchModels 调上游动态模型接口（CN 侧；global 账号见 global_models.go 家族）。
 //
-// v3-config-merge：动态目录 = /v3/config（主，IDE UA 完整能力版）+ 企业端点
-// （/console，cli 面过滤，补缺）的并集，两路**并发**探测。合并去重 key = 模型 id，
-// v3 条目优先（credits 等字段以 v3 为准），企业端点只补 v3 缺失的模型。
-// /v3 失败（400/网络错/解析失败）不拖累企业端点结果——降级为仅企业端点，warn 日志；
-// 反之亦然（两路独立容错）。
+// 先取 /v3/config，再用企业目录补缺。首路明确拒绝时不启动第二次请求。
+// 404、网络错误或解析失败仍可降级，合并时保留 v3 的同名模型字段。
 func (c *Client) FetchModels(a *auth.Auth) ([]ModelInfo, error) {
-	type probeResult struct {
-		infos []ModelInfo
-		err   error
+	var v3, enterprise probeResult
+	v3.infos, v3.err = c.fetchV3Models(a)
+	if MaintenanceStopped(v3.err) || IsAuthRejected(v3.err) {
+		return nil, v3.err
 	}
-	enterpriseCh := make(chan probeResult, 1)
-	v3Ch := make(chan probeResult, 1)
-	go func() {
-		infos, err := c.fetchEnterpriseModels(a)
-		enterpriseCh <- probeResult{infos, err}
-	}()
-	go func() {
-		infos, err := c.fetchV3Models(a)
-		v3Ch <- probeResult{infos, err}
-	}()
-	enterprise := <-enterpriseCh
-	v3 := <-v3Ch
+	enterprise.infos, enterprise.err = c.fetchEnterpriseModels(a)
 	if enterprise.err != nil && v3.err != nil {
 		return nil, enterprise.err // 两路全失败：返回企业端点错误（既有调用方语义零漂移）
 	}
@@ -2840,7 +2945,7 @@ func (c *Client) CreditPackages(a *auth.Auth) ([]CreditPackage, int64, int64, er
 	if a != nil && !a.IsEnterprise() && c.globalOn(a) {
 		if packs, left, total, err := c.globalCreditPackages(a, now); err == nil {
 			return packs, left, total, nil
-		} else if MaintenanceStopped(err) {
+		} else if MaintenanceStopped(err) || IsAuthRejected(err) {
 			return nil, 0, 0, err
 		}
 	}
@@ -3121,12 +3226,11 @@ func (c *Client) UserResourceSnapshot(a *auth.Auth, soon time.Duration) (remain,
 		if gerr == nil {
 			return rm, tt, ex, ea, er, bk, nil
 		}
-		if MaintenanceStopped(gerr) {
+		if MaintenanceStopped(gerr) || IsAuthRejected(gerr) {
 			err = gerr
 			return
 		}
-		log.Printf("WARN: billing %s: global summary 失败，回落个人资源包路径: %v",
-			logfmt.Label(a.UID, nicknameOf(a)), gerr)
+		log.Print("WARN: [billing] global summary unavailable, checking resource packages")
 	}
 	now := time.Now()
 	body := map[string]any{
@@ -3386,11 +3490,14 @@ func (c *Client) DailyCheckin(a *auth.Auth) error {
 // 仅命中本地活动状态已签哨兵 errAlreadyCheckedIn，或 Code ∈ {0, 10001, 14001} 且
 // businessMsg（空退 Msg）符合句首前缀 + 结尾/标点/了啦边界（排除 "已签到 失败"）。
 func IsAlreadyCheckin(err error) bool {
+	if StopFollowups(err) {
+		return false
+	}
 	if errors.Is(err, errAlreadyCheckedIn) {
 		return true
 	}
 	var ue *Error
-	if !errors.As(err, &ue) {
+	if !errors.As(err, &ue) || ue.nestedFailure || ue.Status >= 500 {
 		return false
 	}
 	switch ue.Code {

@@ -172,7 +172,7 @@ func (p *Pool) ClearSessionDead(uid string) {
 func (p *Pool) ReviveDisabled(uid string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if e, ok := p.byUID[uid]; ok && e.disabled && !e.protected() {
+	if e, ok := p.byUID[uid]; ok && e.disabled && !e.protected() && !e.credentialPaused() {
 		e.disabled = false
 		e.reason = ""
 		e.sessionDeadFails = 0
@@ -187,7 +187,7 @@ func (p *Pool) Revive(uid string) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	e, ok := p.byUID[uid]
-	if !ok || e.protected() {
+	if !ok || e.protected() || e.credentialPaused() {
 		return false
 	}
 	e.disabled, e.paused = false, false
@@ -276,19 +276,37 @@ func (p *Pool) NoteError(uid string) {
 func (p *Pool) NoteSuccess(uid string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if e, ok := p.byUID[uid]; ok {
-		e.successCount++
-		e.lastSuccess = time.Now()
-		e.balanceObservedAt = time.Time{}
-		e.fails = 0
-		e.retryCount = 0
-		e.breakerUntil = time.Time{}
-		e.softStreak = 0
-		e.sessionDeadFails = 0
-		e.consecutiveFails = 0
-		e.degradeUntil = time.Time{}
-		p.dirty.Store(true)
+	if e := p.byUID[uid]; e != nil {
+		p.noteSuccessLocked(e)
 	}
+}
+
+// A successful request started before an auth failure is not proof that
+// the current login has recovered. Never clear a newer failure or stop.
+func (p *Pool) NoteLoginSuccess(login LoginAttempt) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e := p.byUID[login.UID]
+	if !e.matchesLogin(login) || login.started.Before(e.gateway401Until) || e.disabled || e.credentialPaused() {
+		return false
+	}
+	p.noteSuccessLocked(e)
+	return true
+}
+
+func (p *Pool) noteSuccessLocked(e *entry) {
+	delete(e.operationHolds, renewalProbeKey)
+	e.successCount++
+	e.lastSuccess = time.Now()
+	e.balanceObservedAt = time.Time{}
+	e.fails = 0
+	e.retryCount = 0
+	e.breakerUntil = time.Time{}
+	e.softStreak = 0
+	e.sessionDeadFails = 0
+	e.consecutiveFails = 0
+	e.degradeUntil = time.Time{}
+	p.dirty.Store(true)
 }
 
 // NoteModelCost 记录一次实测扣费观测，更新该 (账号, 模型) 的成本账本，并顺带
@@ -624,7 +642,7 @@ func (p *Pool) countsDetailedForRealm(realm string) (total, healthy, cooling, di
 		switch {
 		case e.disabled:
 			disabled++
-		case e.paused || e.regionDisabled():
+		case e.paused || e.regionDisabled() || e.credentialPaused():
 			// 暂停选号：退出选号候选，但照常签到 / 活跃上报 / 保活 / 刷新余额。
 			// 它与「禁用」是两种运维状态，这里分开计；要不要合并由调用方决定。
 			paused++
@@ -799,14 +817,21 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 	if st.Disabled {
 		// 禁用账号透出禁用原因（运维看不到为什么死）。
 		st.DisabledReason = e.reason
+	} else if e.credentialPaused() {
+		st.LoginVerificationRequired = true
+		st.Paused = true
+		st.Reason = "credential needs verification; sign in again"
+	}
+	if until := e.loginUntil(); !st.Disabled && now.Before(until) && until.After(st.Until) && until.After(st.BreakerUntil) {
+		st.Cooling, st.CoolKind, st.Until, st.Reason = true, "auth", until, "upstream authentication rejected (401)"
 	}
 	if st.Cooling {
 		// 冷却剩余秒数（向上取整，避免 0 显示为已到期）。
 		// 常规冷却（until）与熔断期（breakerUntil）可能只有其一在生效，
 		// 取仍在未来且更晚截止的那个，避免仅熔断期时误报 0 / unknown。
 		remaining := int64(0)
-		if now.Before(e.until) {
-			if r := int64(time.Until(e.until).Seconds() + 0.999); r > remaining {
+		if now.Before(st.Until) {
+			if r := int64(time.Until(st.Until).Seconds() + 0.999); r > remaining {
 				remaining = r
 			}
 		}

@@ -42,7 +42,9 @@ func TestConcurrentMaintenanceOneSessionStrike(t *testing.T) {
 				for range 6 {
 					wg.Go(s.RunKeepaliveNow)
 				}
-				wg.Go(func() { s.noteBalanceAuthFailure(a, a.UID, &upstream.Error{Status: 401, Kind: upstream.ErrClient}) })
+				wg.Go(func() {
+					s.noteBalanceAuthFailure(a, p.LoginAttempt(a), &upstream.Error{Status: 401, Kind: upstream.ErrClient})
+				})
 				synctest.Wait()
 				close(hold)
 				wg.Wait()
@@ -50,12 +52,12 @@ func TestConcurrentMaintenanceOneSessionStrike(t *testing.T) {
 				if calls.Load() != 1 || st.SessionDeadFails != 1 || st.Disabled {
 					t.Fatalf("single refresh counted multiple times: calls=%d fails=%d disabled=%v", calls.Load(), st.SessionDeadFails, st.Disabled)
 				}
-				// Separate failed exchanges must still enforce the session limit.
+				// New ticks are not new evidence. The same RT must not be sent again.
 				for i := 1; i < pool.SessionDeadThreshold(); i++ {
 					s.RunKeepaliveNow()
 				}
-				if st, _ := p.Status(a.UID); !st.Disabled {
-					t.Fatal("independent session failures lost")
+				if st, _ := p.Status(a.UID); st.Disabled || !st.Paused || st.SessionDeadFails != 1 || calls.Load() != 1 {
+					t.Fatal("a repeated job replayed the failed renewal")
 				}
 			})
 		})

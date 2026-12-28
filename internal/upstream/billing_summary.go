@@ -268,7 +268,7 @@ func (c *Client) globalPackageDetails(a *auth.Auth, codes []string) []packageDet
 		{billingFreePath, freeBody},
 	} {
 		raw, err := c.billingJSON(a, "POST", req.path, req.body)
-		if MaintenanceStopped(err) {
+		if MaintenanceStopped(err) || IsAuthRejected(err) {
 			break
 		}
 		if err != nil {

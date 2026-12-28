@@ -245,13 +245,13 @@ func TestRefreshSuccess(t *testing.T) {
 	}
 }
 
-func TestRefreshPreservesExpiryWhenOmitted(t *testing.T) {
+func TestRefreshMissingExpiryDoesNotReplaceLogin(t *testing.T) {
 	c := testClient(func(r *http.Request) (*http.Response, error) {
 		return jsonResp(200, `{"code":0,"data":{"accessToken":"newat"}}`), nil
 	})
 	a := &auth.Auth{AccessToken: "at", RefreshToken: "rt", ExpiresAt: 1753600000}
-	if err := c.RefreshToken(a); err != nil {
-		t.Fatalf("refresh: %v", err)
+	if err := c.RefreshToken(a); err == nil || a.AccessToken != "at" || !c.RefreshUnavailable(a, err) {
+		t.Fatal("missing expiry must not trigger a new login or reuse")
 	}
 	if a.ExpiresAt != 1753600000 {
 		t.Errorf("expiresAt should be preserved, got %d", a.ExpiresAt)

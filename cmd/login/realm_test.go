@@ -117,7 +117,7 @@ func TestPromptRealm(t *testing.T) {
 	}
 }
 
-// TestRealmSubcommandSelection 通过命令形式验证 realm 子命令（login.sh 交互分支调用）：
+// TestRealmSubcommandSelection 通过命令形式验证 realm 子命令：
 // 子命令剥离 --realm，剩余参数为首个 "realm"。
 func TestRealmSubcommandSelection(t *testing.T) {
 	realm, rest, err := parseRealmArgs([]string{"realm"})
@@ -132,7 +132,7 @@ func TestRealmSubcommandSelection(t *testing.T) {
 	}
 }
 
-// TestBuildLoginOutputRealmAlwaysSet 登录产物（login.sh 据此落盘 auth 文件）恒含 realm 键：
+// TestBuildLoginOutputRealmAlwaysSet 登录产物（兼容 poll JSON）恒含 realm 键：
 // 显式 --realm 优先，缺省时按 domain 推断（echo 出的 global 账号即便未显式指定也带 global）。
 // 这是「登录落盘永远带 realm 标识」契约的测试载体。
 func TestBuildLoginOutputRealmAlwaysSet(t *testing.T) {
@@ -192,6 +192,9 @@ func TestParseSiteArgs(t *testing.T) {
 }
 
 func TestRunURLAndPollDesktopHeaders(t *testing.T) {
+	t.Setenv("CODEBUDDY_LOGIN_DEVICE_TOKEN_FILE", "")
+	t.Setenv("CODEBUDDY_LOGIN_DEVICE_TOKEN", "")
+	t.Setenv("CODEBUDDY_LOGIN_DEVICE_NONCE", "")
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Origin") != "" || r.Header.Get("Referer") != "" || r.Header.Get("X-Requested-With") != "" {
 			t.Errorf("%s unexpected browser headers: %+v", r.URL.Path, r.Header)

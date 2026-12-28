@@ -33,7 +33,8 @@ func TestChatRegionSchedulingAndStickyPriority(t *testing.T) {
 		return 200, sseOK, true
 	})
 	sess := session.New(session.Config{TTL: time.Minute, Available: p.AvailableUIDs})
-	h := NewHandler(Config{Pool: p, Upstream: up, Session: sess})
+	up.GlobalEnabled = true
+	h := NewHandler(Config{GlobalEnabled: true, Pool: p, Upstream: up, Session: sess})
 	for _, tc := range []struct{ model, conv, want string }{
 		{"cn:m", "cn-one", "a"},
 		{"cn:m", "cn-two", "b"},

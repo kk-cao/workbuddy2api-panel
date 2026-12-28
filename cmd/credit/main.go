@@ -15,15 +15,16 @@
 package main
 
 import (
-	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
-	"path/filepath"
-	"sort"
 	"strings"
 	"time"
+
+	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/loginsite"
 )
 
 const billingBaseCN = "https://www.codebuddy.cn"
@@ -31,35 +32,6 @@ const billingBaseCN = "https://www.codebuddy.cn"
 // billingBaseGlobal 国际版计费域。global 账号打 CN 域会得到 401：
 // www.codebuddy.cn 不认 workbuddy.ai 的 token（实测 401，workbuddy.ai 同 token 为 code=0）。
 const billingBaseGlobal = "https://www.workbuddy.ai"
-
-// billingBaseFor 按账号 realm 选择计费域。
-//
-// 判定口径与 internal/auth.Realm() 一致：显式 realm=global 或 domain 落在
-// workbuddy.ai 家族，都按国际版处理。cmd/credit 早先对所有账号硬编码 CN 域，
-// 导致 global 账号余额查询恒返回 401（面板显示的是池内缓存值，不是实时的）。
-func billingBaseFor(af *authFile) string {
-	if strings.EqualFold(strings.TrimSpace(af.Auth.Realm), "global") {
-		return billingBaseGlobal
-	}
-	d := strings.ToLower(strings.TrimSpace(af.Auth.Domain))
-	if d == "workbuddy.ai" || strings.HasSuffix(d, ".workbuddy.ai") {
-		return billingBaseGlobal
-	}
-	return billingBaseCN
-}
-
-type authFile struct {
-	Auth struct {
-		AccessToken string `json:"accessToken"`
-		Domain      string `json:"domain"`
-		Realm       string `json:"realm"`
-	} `json:"auth"`
-	Account struct {
-		UID          string `json:"uid"`
-		EnterpriseID string `json:"enterpriseId"`
-		Nickname     string `json:"nickname"`
-	} `json:"account"`
-}
 
 type accountResult struct {
 	UID      string `json:"uid"`
@@ -120,7 +92,7 @@ func packageRemainUsed(a resourcePackage) (remain, used, size int64) {
 	return remain, used, size
 }
 
-func fetchUserResource(af *authFile) (remain, used, size int64, packs int, err error) {
+func fetchUserResource(a *auth.Auth) (remain, used, size int64, packs int, err error) {
 	now := time.Now()
 	body, _ := json.Marshal(map[string]any{
 		"PageNumber":               1,
@@ -130,57 +102,45 @@ func fetchUserResource(af *authFile) (remain, used, size int64, packs int, err e
 		"PackageEndTimeRangeBegin": now.Format("2006-01-02 15:04:05"),
 		"PackageEndTimeRangeEnd":   now.Add(365 * 101 * 24 * time.Hour).Format("2006-01-02 15:04:05"),
 	})
-	base := billingBaseFor(af)
+	base := billingBaseCN
+	if a.IsGlobal() {
+		base = billingBaseGlobal
+	}
 	// global 域无 /v2 前缀（与 internal/upstream 的 billingMeterPaths 同口径）。
 	path := "/v2/billing/meter/get-user-resource"
 	if base == billingBaseGlobal {
 		path = "/billing/meter/get-user-resource"
 	}
-	req, err := http.NewRequest(http.MethodPost, base+path, bytes.NewReader(body))
+	headers := map[string]string{
+		"Authorization":   "Bearer " + a.AccessToken,
+		"Accept":          "application/json",
+		"Content-Type":    "application/json",
+		"X-User-Id":       a.UID,
+		"X-Enterprise-Id": a.EnterpriseID,
+		"X-Tenant-Id":     a.EnterpriseID,
+		"X-Domain":        a.Domain,
+	}
+	blocked, checkErr := auth.RefreshBlocked(a, a.RefreshToken)
+	if blocked || checkErr != nil || a.CheckRefreshSource() != nil || a.Realm() != auth.ResolveRealm(a.RealmStored(), a.Domain) {
+		return 0, 0, 0, 0, errors.New("credential unavailable")
+	}
+	// 复用单次 JSON 请求的拒绝、等待和禁止重定向处理，不输出响应原文。
+	raw, _, err := loginsite.DoJSON(&http.Client{Timeout: 20 * time.Second}, http.MethodPost, base+path, headers, body)
 	if err != nil {
-		return 0, 0, 0, 0, err
+		return 0, 0, 0, 0, errors.New("balance request failed")
 	}
-	req.Header.Set("Authorization", "Bearer "+af.Auth.AccessToken)
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("Content-Type", "application/json")
-	if af.Account.UID != "" {
-		req.Header.Set("X-User-Id", af.Account.UID)
+	var data struct {
+		Response struct {
+			Data struct {
+				TotalDosage int64             `json:"TotalDosage"`
+				Accounts    []resourcePackage `json:"Accounts"`
+			} `json:"Data"`
+		} `json:"Response"`
 	}
-	if af.Account.EnterpriseID != "" {
-		req.Header.Set("X-Enterprise-Id", af.Account.EnterpriseID)
-		req.Header.Set("X-Tenant-Id", af.Account.EnterpriseID)
+	if err := json.Unmarshal(raw, &data); err != nil || string(raw) == "null" {
+		return 0, 0, 0, 0, errors.New("invalid balance response")
 	}
-	if af.Auth.Domain != "" {
-		req.Header.Set("X-Domain", af.Auth.Domain)
-	}
-	client := &http.Client{Timeout: 20 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		return 0, 0, 0, 0, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 400 {
-		return 0, 0, 0, 0, fmt.Errorf("http %d", resp.StatusCode)
-	}
-	var env struct {
-		Code int    `json:"code"`
-		Msg  string `json:"msg"`
-		Data struct {
-			Response struct {
-				Data struct {
-					TotalDosage int64             `json:"TotalDosage"`
-					Accounts    []resourcePackage `json:"Accounts"`
-				} `json:"Data"`
-			} `json:"Response"`
-		} `json:"data"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&env); err != nil {
-		return 0, 0, 0, 0, err
-	}
-	if env.Code != 0 {
-		return 0, 0, 0, 0, fmt.Errorf("code=%d %s", env.Code, env.Msg)
-	}
-	remain, used, size, packs = aggregateResourceAccounts(env.Data.Response.Data.TotalDosage, env.Data.Response.Data.Accounts)
+	remain, used, size, packs = aggregateResourceAccounts(data.Response.Data.TotalDosage, data.Response.Data.Accounts)
 	return remain, used, size, packs, nil
 }
 
@@ -219,32 +179,39 @@ func main() {
 	if v := os.Getenv("WB2A_AUTH_DIR"); v != "" {
 		authDir = v
 	}
-	files, _ := filepath.Glob(filepath.Join(authDir, "workbuddy-*.json"))
-	sort.Strings(files)
+	files, err := auth.CredentialFiles(authDir)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "credential directory unavailable")
+		os.Exit(1)
+	}
 
 	accounts := make([]accountResult, 0, len(files))
+	set, loadErr := auth.LoadBatch(files)
 	for _, f := range files {
-		var af authFile
-		raw, err := os.ReadFile(f)
-		if err != nil || json.Unmarshal(raw, &af) != nil {
+		if !auth.BatchAccountFile(f) {
 			continue
 		}
-		res := accountResult{UID: af.Account.UID, Nickname: af.Account.Nickname}
-		if af.Auth.AccessToken == "" {
-			res.Error = "no accessToken"
-			accounts = append(accounts, res)
+
+		a := set[f]
+		if loadErr != nil || a == nil || a.LoginBlocked() {
+			accounts = append(accounts, accountResult{Error: "invalid credential"})
+			if loadErr != nil {
+				break
+			}
 			continue
 		}
-		remain, used, size, packs, err := fetchUserResource(&af)
+		res := accountResult{UID: a.UID, Nickname: a.Nickname}
+		remain, used, size, packs, err := fetchUserResource(a)
 		if err != nil {
 			res.Error = err.Error()
-		} else {
-			res.Remain = &remain
-			res.Used = &used
-			res.Size = &size
-			res.Packages = packs
-			res.OK = true
+			accounts = append(accounts, res)
+			break
 		}
+		res.Remain = &remain
+		res.Used = &used
+		res.Size = &size
+		res.Packages = packs
+		res.OK = true
 		accounts = append(accounts, res)
 		time.Sleep(200 * time.Millisecond)
 	}

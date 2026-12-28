@@ -75,16 +75,16 @@ func (c *Client) globalRegisterReq(method, url, token string, body any) (*http.R
 
 // globalRegisterJSON 发注册链路请求并解外层信封（code/msg）。
 func (c *Client) globalRegisterJSON(a *auth.Auth, req *http.Request) (code int, msg string, raw json.RawMessage, err error) {
-	resp, err := c.maintenanceRequest(a, req)
+	resp, attempt, err := c.maintenanceRequest(a, req)
 	if err != nil {
 		return 0, "", nil, err
 	}
 	defer resp.Body.Close()
 	data, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	parsed, failed, _ := decodeMaintenanceEnvelope(data)
-	if readErr != nil || resp.StatusCode >= 400 || failed {
-		problem := c.maintenanceError(a, req, resp, data, readErr, parsed)
-		if readErr != nil || resp.StatusCode >= 400 || MaintenanceStopped(problem) {
+	if readErr != nil || resp.StatusCode >= 300 || failed {
+		problem := c.maintenanceError(a, attempt, req, resp, data, readErr, parsed)
+		if readErr != nil || resp.StatusCode >= 300 || MaintenanceStopped(problem) || IsAuthRejected(problem) {
 			return 0, "", nil, problem
 		}
 	}

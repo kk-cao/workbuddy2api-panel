@@ -102,7 +102,7 @@ func TestUserAgentOverrideAllOutbound(t *testing.T) {
 		if got := r.Header.Get("User-Agent"); got != ua {
 			t.Errorf("Refresh UA = %q want %q", got, ua)
 		}
-		return jsonResp(200, `{"code":0,"data":{"accessToken":"nat","refreshToken":"nrt"}}`), nil
+		return jsonResp(200, `{"code":0,"data":{"accessToken":"nat","refreshToken":"nrt","expiresIn":3600}}`), nil
 	})
 	if err := c.RefreshToken(a); err != nil {
 		t.Errorf("refresh: %v", err)
@@ -206,7 +206,7 @@ func TestUserAgentExplicitOverride(t *testing.T) {
 			if got := r.Header.Get("User-Agent"); got != explicitString {
 				t.Errorf("UA = %q want %q (path=%s)", got, explicitString, r.URL.Path)
 			}
-			return jsonResp(200, `{"code":0,"data":{"accessToken":"nat","refreshToken":"nrt"}}`), nil
+			return jsonResp(200, `{"code":0,"data":{"accessToken":"nat","refreshToken":"nrt","expiresIn":3600}}`), nil
 		})},
 		ChatHTTP:      &http.Client{Transport: uaCaptureTransport{ua: new(string)}},
 		ChatBaseCN:    "https://chat.example",

@@ -27,6 +27,7 @@ func TestRestriction11140StopsRotationAndIsolatesByRealm(t *testing.T) {
 	p.SetCredits("cn1", 3000, 0)
 	p.SetCredits("cn2", 2000, 0)
 	p.SetCredits("gl1", 1000, 0)
+	up.GlobalEnabled = true
 
 	h := NewHandler(Config{Pool: p, Upstream: up, GlobalEnabled: true})
 
@@ -210,7 +211,8 @@ func Test11102SameRealmFailsFastAndCrossDomainSkipsRemainingCN(t *testing.T) {
 		p.SetCredits("gl1", 1000, 0)
 		p.SetCrossDomainFallback(true)
 
-		h := NewHandler(Config{Pool: p, Upstream: up})
+		up.GlobalEnabled = true
+		h := NewHandler(Config{GlobalEnabled: true, Pool: p, Upstream: up})
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
 			strings.NewReader(`{"model":"only-global","messages":[{"role":"user","content":"hi"}]}`)))

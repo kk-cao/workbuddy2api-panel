@@ -8,6 +8,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/loginsite"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/safefile"
 	"io/fs"
 	"log"
 	"os"
@@ -16,22 +18,22 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"github.com/linguo2625469/workbuddy2api-panel/internal/logfmt"
-	"github.com/linguo2625469/workbuddy2api-panel/internal/loginsite"
-	"github.com/linguo2625469/workbuddy2api-panel/internal/safefile"
 )
 
 // Auth 是归一化后的账号凭证（来源可以是插件 OAuth 嵌套形或手写扁平形）。
 type Auth struct {
 	// mu 串行化 RefreshToken 写与 SaveAtomic 读，防止并发写回半更新 token。
-	mu      sync.Mutex
-	seenRT  map[[sha256.Size]byte]struct{} // 仅保留本次账号生命周期内见过的 RT 摘要，防止旧导入回退。
-	retired bool                           // 已被新登录替换或移除，禁止在途刷新再次落盘。
+	mu        sync.Mutex
+	blocked   atomic.Bool
+	duplicate bool
+	version   credentialVersion
+	seenRT    map[[sha256.Size]byte]struct{} // 仅保留本次账号生命周期内见过的 RT 摘要，防止旧导入回退。
+	retired   bool                           // 已被新登录替换或移除，禁止在途刷新再次落盘。
 
 	AccessToken  string
 	RefreshToken string
 	ExpiresAt    int64 // Unix 秒
+	issuedAt     int64 // conservative start of a known lifetime, never a substitute for expiry
 	Domain       string
 	// realm 账号域（"cn" / "global"），落盘于 auth.realm（嵌套形）或顶层 realm（扁平形）。
 	// 空 = 缺省：Realm() 按 domain 后缀回落，最终恒非空。
@@ -312,8 +314,10 @@ func isGlobalDomain(d string) bool {
 func (a *Auth) ActiveLogin() bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return !a.retired && a.ExpiresAt > time.Now().Unix()
+	return !a.LoginBlocked() && a.ExpiresAt > time.Now().Unix()
 }
+
+const DefaultRefreshSkew = 10 * time.Minute
 
 // NeedsRefresh 报告 token 是否将在 within 内过期（或已过期/无 expiry）。
 func (a *Auth) NeedsRefresh(within time.Duration) bool {
@@ -322,7 +326,16 @@ func (a *Auth) NeedsRefresh(within time.Duration) bool {
 	if a.ExpiresAt <= 0 {
 		return true
 	}
-	return time.Now().Add(within).Unix() >= a.ExpiresAt
+	now := time.Now()
+	// A fixed ten-minute skew would immediately renew a two-minute login.
+	// For known lifetimes, use at most the last fifth as the lead time.
+	if within > 0 && a.issuedAt > 0 && a.issuedAt <= now.Unix() && a.issuedAt < a.ExpiresAt {
+		leadSeconds := (a.ExpiresAt - a.issuedAt) / 5
+		if leadSeconds < int64(within/time.Second) {
+			within = time.Duration(leadSeconds) * time.Second
+		}
+	}
+	return now.Add(within).Unix() >= a.ExpiresAt
 }
 
 // Parse 兼容两种磁盘形态：
@@ -333,6 +346,7 @@ func Parse(raw []byte) (*Auth, error) {
 	if len(raw) == 0 {
 		return nil, fmt.Errorf("empty auth storage")
 	}
+	digest := sha256.Sum256(raw)
 	dec, sealed, wbDoc, err := decryptWBEncrypted(raw)
 	if err != nil {
 		return nil, err
@@ -409,6 +423,8 @@ func Parse(raw []byte) (*Auth, error) {
 	if len(sealed) > 0 {
 		a.wbSealed, a.wbDoc, a.expiresAtMillis = sealed, wbDoc, a.ExpiresAt != rawExpires
 	}
+	_ = json.Unmarshal(probe["wb_issued_at"], &a.issuedAt)
+	a.version.digest = digest
 	a.rememberRefreshLocked()
 	return &a, nil
 }
@@ -445,7 +461,7 @@ func (a *Auth) ReplaceWith(next *Auth) error {
 	if a.retired {
 		return ErrRetired
 	}
-	if next == nil || next == a || next.UID != a.UID || strings.TrimSpace(next.RefreshToken) == "" {
+	if a.duplicate || next == nil || next == a || next.LoginBlocked() || next.UID != a.UID || strings.TrimSpace(next.RefreshToken) == "" || !next.validCredentialRealm() {
 		return errors.New("invalid replacement credential")
 	}
 	if ResolveRealm(a.realm, a.Domain) != ResolveRealm(next.realm, next.Domain) {
@@ -453,31 +469,40 @@ func (a *Auth) ReplaceWith(next *Auth) error {
 	}
 	// 必须与刷新修改令牌共用锁。相同登录保留池中对象，让在途换发继续写回。
 	if a.RefreshToken == next.RefreshToken {
-		next.retired = true
+		next.retireLocked()
 		if a.AccessToken == next.AccessToken {
 			return ErrSameCredential
 		}
 		return errors.New("different access token for active refresh token")
 	}
 	if _, seen := a.seenRT[sha256.Sum256([]byte(next.RefreshToken))]; seen {
-		next.retired = true
+		next.retireLocked()
 		return ErrSuperseded
 	}
 	if a.FilePath != "" {
 		next.FilePath = a.FilePath
 	}
+	if a.LoginBlocked() && next.ExpiresAt <= time.Now().Unix() {
+		return errors.New("replacement login expired")
+	}
 	if next.DeviceToken == "" {
-		next.DeviceToken = a.DeviceToken
+		next.DeviceToken = a.savedDeviceLocked()
 	}
 	// wbOverlayLocked 在副本上更新管理字段，原始底稿和封装路径只读。
 	next.wbDoc, next.wbSealed, next.expiresAtMillis = a.wbDoc, a.wbSealed, a.expiresAtMillis
-	if err := next.SaveAtomic(); err != nil {
+	marker, err := a.reserveRetirementLocked()
+	if err != nil {
 		return err
 	}
+	if err := next.saveCredentialLocked(a); err != nil {
+		return errors.Join(err, marker.Finish(true))
+	}
+	// The marker was synced before replacing the file.
+	_ = marker.Finish(false)
 	a.rememberRefreshLocked()
 	next.seenRT, a.seenRT = a.seenRT, nil
 	next.rememberRefreshLocked()
-	a.retired = true
+	a.retireLocked()
 	return nil
 }
 
@@ -488,7 +513,23 @@ func (a *Auth) RemoveFile() error {
 	if a.retired {
 		return ErrRetired
 	}
+	if a.duplicate {
+		return ErrCredentialChanged
+	}
 	if a.FilePath != "" {
+		unlock, err := a.lockCredentialWrite()
+		if err != nil {
+			return err
+		}
+		defer unlock()
+		if err = a.verifyCredentialLocked(false); err != nil {
+			return err
+		}
+		marker, err := a.reserveRetirementLocked()
+		if err != nil {
+			return err
+		}
+		defer func() { _ = marker.Finish(!a.retired) }()
 		for _, path := range []string{safefile.Bak(a.FilePath), a.FilePath} {
 			info, err := os.Lstat(path)
 			if errors.Is(err, fs.ErrNotExist) {
@@ -505,7 +546,7 @@ func (a *Auth) RemoveFile() error {
 			}
 		}
 	}
-	a.retired = true
+	a.retireLocked()
 	return nil
 }
 
@@ -515,9 +556,14 @@ func (a *Auth) RemoveFile() error {
 func (a *Auth) SaveAtomic() error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.retired {
+	if a.LoginBlocked() {
 		return ErrRetired
 	}
+	return a.saveCredentialLocked(a)
+}
+
+// owner 持锁，a 为 owner 或未发布的替换对象。
+func (a *Auth) saveCredentialLocked(owner *Auth) error {
 	a.rememberRefreshLocked()
 	if strings.TrimSpace(a.AccessToken) == "" {
 		return fmt.Errorf("save refused: empty accessToken (uid=%s)", a.UID)
@@ -548,25 +594,22 @@ func (a *Auth) SaveAtomic() error {
 		}
 		// DeviceToken 非空才写回顶层 device_token：避免在无该字段的旧文件里引入空键
 		// （保持与插件 OAuth 输出形状一致，插件读取忽略未知键）。
-		if a.DeviceToken != "" {
-			doc["device_token"] = a.DeviceToken
+		if device := a.savedDeviceLocked(); device != "" {
+			doc["device_token"] = device
 		}
+	}
+	if a.issuedAt > 0 {
+		doc["wb_issued_at"] = a.issuedAt
 	}
 	raw, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
 		return err
 	}
-	if err := safefile.WriteKeep(a.FilePath, raw, 0o600); err != nil {
-		// Docker bind-mount 权限问题的典型现场：容器内 app 用户（uid 10001）
-		// 对宿主机挂载目录无写权限。给出可操作指引而不是裸 syscall 错误。
-		msg := fmt.Sprintf("写入 %s 失败: %v", a.FilePath, err)
+	if err := a.writeCredentialLocked(owner, raw); err != nil {
 		if errors.Is(err, fs.ErrPermission) {
-			msg += "\n（Docker 部署：容器内用户对宿主机挂载目录无写权限。解法任选：" +
-				"1) 以本机 uid 运行容器：PUID=$(id -u) PGID=$(id -g) docker compose up -d；" +
-				"2) sudo chown -R 10001:10001 ./auths ./data ./config.json；" +
-				"3) compose 设 user: \"0:0\" 以 root 运行）"
+			return fmt.Errorf("凭据目录不可写。请核对容器运行用户与挂载目录所有者（默认 UID 10001），确认需要时由管理员用 chown 修正对应目录的所有权: %w", err)
 		}
-		return errors.New(msg)
+		return err
 	}
 	return nil
 }
@@ -601,7 +644,8 @@ func (a *Auth) wbOverlayLocked() map[string]any {
 	set(accObj, "uid", a.UID, a.UID == "")
 	set(accObj, "enterpriseId", a.EnterpriseID, a.EnterpriseID == "")
 	set(accObj, "nickname", a.Nickname, a.Nickname == "")
-	set(doc, "device_token", a.DeviceToken, a.DeviceToken == "")
+	device := a.savedDeviceLocked()
+	set(doc, "device_token", device, device == "")
 	return doc
 }
 
@@ -623,47 +667,107 @@ func cloneJSON(v any) any {
 	return v
 }
 
-// LoadDir 扫描并解析 dir 下 workbuddy*.json；坏文件优先回退 .bak。
-// 顺带做 realm 标识存量迁移：对空 realm 的 auth 自动 backfill（原始 domain 推断）并 SaveAtomic
-// 落盘，一次性把旧文件补上 realm 键。单个文件写失败不阻断启动（log WARN 继续），
-// 避免历史 auth 目录个别文件不可写时整个服务起不来。
-func LoadDir(dir string) ([]*Auth, error) {
-	files, err := filepath.Glob(filepath.Join(dir, "workbuddy*.json"))
+// CredentialFiles reads a literal directory and returns entries in lexical
+// order. The CLI processes only workbuddy-*.json, matching its existing scope.
+func CredentialFiles(dir string) ([]string, error) {
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}
-	// seenUID 重复 UID 检测：同 UID 出现在多个文件时（双 realm 同名 UID 概率近零）
-	// 打 WARN 告警含两文件路径，由「后载入者胜出」保持现状行为（不改变加载结果）。
-	seenUID := make(map[string]string, len(files))
-	var out []*Auth
-	for _, f := range files {
-		raw, err := safefile.Read(f, func(b []byte) bool {
-			_, perr := Parse(b)
-			return perr == nil
-		})
-		if err != nil {
+	var files []string
+	for _, entry := range entries {
+		name := entry.Name()
+		if !entry.IsDir() && strings.HasPrefix(name, "workbuddy") && strings.HasSuffix(name, ".json") {
+			files = append(files, filepath.Join(dir, name))
+		}
+	}
+	return files, nil
+}
+
+// LoadBatch performs the same ownership and quarantine checks as the server.
+// No migration, network or credential update may precede this complete scan.
+func LoadBatch(files []string) (map[string]*Auth, error) {
+	seen := make(map[string]*Auth)
+	access, refresh := make(map[string]*Auth), make(map[string]*Auth)
+	mark := func(index map[string]*Auth, token string, a *Auth) {
+		token = strings.TrimSpace(token)
+		if token == "" {
+			return
+		}
+		if prev := index[token]; prev != nil {
+			prev.duplicate, a.duplicate = true, true
+			log.Print("WARN: credential token duplicated，全部隔离")
+		}
+		index[token] = a
+	}
+	out := make(map[string]*Auth, len(files))
+	for _, path := range files {
+		a := loadCredential(path)
+		if a == nil {
 			continue
 		}
-		a, err := Parse(raw)
-		if err != nil {
-			continue
+		uid := strings.TrimSpace(a.UID)
+		if prev := seen[uid]; prev != nil {
+			log.Print("WARN: uid duplicated，全部隔离")
+			prev.duplicate, a.duplicate = true, true
 		}
-		a.FilePath = f
-		if prev, ok := seenUID[a.UID]; ok {
-			log.Printf("WARN: uid %s duplicated across %s and %s — 后者覆盖（不同 realm 同名 UID？）",
-				logfmt.Label(a.UID, a.Nickname), prev, f)
-		}
-		seenUID[a.UID] = f
-		if a.RealmStored() == "" {
-			if changed, r := a.BackfillRealm(); changed {
-				if err := a.SaveAtomic(); err != nil {
-					log.Printf("WARN: auth %s realm backfill save: %v", logfmt.Label(a.UID, a.Nickname), err)
-				} else if r == "global" {
-					log.Printf("auth %s 存量迁移: 补 realm=global（domain=%s）", logfmt.Label(a.UID, a.Nickname), a.Domain)
-				}
+		seen[uid] = a
+		out[path] = a
+		// 已拒绝的主文件也可能与另一 UID 共用令牌。只复核同一版本，
+		// 不从备份恢复令牌，也不把令牌写回已隔离对象。
+		source := a
+		if a.LoginBlocked() && a.version.backup == [sha256.Size]byte{} {
+			raw, err := regularCredential(path)
+			if err != nil || sha256.Sum256(raw) != a.version.digest {
+				return nil, ErrCredentialChanged
+			}
+			source, err = Parse(raw)
+			if err != nil {
+				return nil, ErrCredentialChanged
 			}
 		}
+		mark(access, source.AccessToken, a)
+		mark(refresh, source.RefreshToken, a)
+	}
+	for _, a := range out {
+		if a.duplicate {
+			a.quarantine()
+		}
+	}
+	return out, nil
+}
+
+// LoadDir only migrates credentials after all identity conflicts are known.
+func LoadDir(dir string) ([]*Auth, error) {
+	files, err := CredentialFiles(dir)
+	if err != nil {
+		return nil, err
+	}
+	set, err := LoadBatch(files)
+	if err != nil {
+		return nil, err
+	}
+	var out []*Auth
+	for _, path := range files {
+		a := set[path]
+		if a == nil {
+			continue
+		}
 		out = append(out, a)
+		if a.LoginBlocked() {
+			continue
+		}
+		if changed, _ := a.BackfillRealm(); changed {
+			if err := a.SaveAtomic(); err != nil {
+				if errors.Is(err, ErrCredentialChanged) {
+					a.quarantine()
+				}
+				log.Print("WARN: auth realm backfill save failed")
+			}
+		}
 	}
 	return out, nil
 }

@@ -4,7 +4,6 @@ package scheduler
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"hash/fnv"
 	"log"
@@ -575,6 +574,7 @@ func (s *Scheduler) RunCheckinNow() {
 // runCheckin 签到遍历。spread=true（排程路径）时按账号级偏移错开，CN 与 global 均参与错峰。
 func (s *Scheduler) runCheckin(ctx context.Context, spread bool) {
 	plan := s.spreadPlan(taskCheckin, spread, time.Now())
+	refused := make(map[string]bool)
 	for _, st := range plan.order(s.cfg.Pool.List()) {
 		if st.Disabled || st.Paused {
 			continue
@@ -586,42 +586,53 @@ func (s *Scheduler) runCheckin(ctx context.Context, spread bool) {
 		if !plan.wait(ctx, st.UID) {
 			return
 		}
-		s.checkinAccount(ctx, a)
+		if err := s.checkinAccount(ctx, a); err != nil {
+			refused[st.UID] = true
+		}
 	}
-	s.runStreakBonus(ctx, spread)
+	s.runStreakBonus(ctx, spread, refused)
 }
 
 // A check-in changes the balance. Serialize it with polling, and let any
 // concurrent poll join the new snapshot instead of overwriting it.
-func (s *Scheduler) checkinAccount(ctx context.Context, a *auth.Auth) {
+// Only explicit refusals propagate to the follow-up streak pass.
+func (s *Scheduler) checkinAccount(ctx context.Context, a *auth.Auth) error {
 	release := s.beginBalance(ctx, a, true)
 	if release == nil {
-		return
+		return nil
 	}
 	defer release()
 	if !s.canMaintain(a) || ctx.Err() != nil {
-		return
+		return nil
 	}
 	st, ok := s.cfg.Pool.Status(a.UID)
 	if !ok {
-		return
+		return nil
 	}
+	login := s.cfg.Pool.LoginAttempt(a)
 	if !st.CheckinDone && !a.IsEnterprise() {
 		if a.IsGlobal() {
-			s.checkinGlobal(a)
+			if err := s.checkinGlobal(a); streakStopped(err) {
+				return err
+			}
 		} else if err := s.cfg.Upstream.DailyCheckin(a); err == nil || upstream.IsAlreadyCheckin(err) {
-			s.cfg.Pool.NoteCheckinDone(a.UID)
+			if !s.cfg.Pool.NoteLoginCheckin(login) {
+				return upstream.ErrMaintenancePaused
+			}
 			log.Printf("checkin %s: 今日已签到", logfmt.Label(a.UID, a.NicknameValue()))
 		} else {
 			log.Printf("checkin %s: %v", logfmt.Label(a.UID, a.NicknameValue()), err)
-			if upstream.MaintenanceStopped(err) {
-				return
+			if streakStopped(err) {
+				return err
 			}
 		}
 	}
 	if ctx.Err() == nil && s.canMaintain(a) {
-		s.readBalance(a, false)
+		if _, err := s.readBalance(a, false); upstream.StopFollowups(err) {
+			return err
+		}
 	}
+	return nil
 }
 
 // RunActivityNow 立即对池内所有可用账号执行一次对话活跃上报。
@@ -748,46 +759,16 @@ func (s *Scheduler) keepaliveAccount(a *auth.Auth, st pool.Status) {
 		return
 	}
 	defer release()
-	if !s.canMaintain(a) || s.cfg.Upstream.OperationWait(a, upstream.OpRefresh) > 0 {
+	if !s.canMaintain(a) || s.cfg.Pool.RenewalProbeDeferred(a) || s.cfg.Upstream.OperationWait(a, upstream.OpRefresh) > 0 {
 		return
 	}
-	credGen := s.cfg.Pool.CredGenFor(a)
-	rt := a.RefreshTokenValue()
-	if err := s.cfg.Upstream.RefreshToken(a); err != nil {
-		if upstream.IsRevokedRefresh(err) {
-			s.cfg.Pool.RevokeRefresh(a, rt)
-			return
-		}
-		s.cfg.Upstream.ObserveRefreshError(a, err)
-		var ue *upstream.Error
-		// 错峰等待期间账号状态可能已变化（如 chat 确认 401 记了 SessionDeadFails），重读最新快照。
-		curSt, ok := s.cfg.Pool.Status(st.UID)
-		if !ok {
-			curSt = st
-		}
-		// refresh token 失效 ≠ 账号不可用：AT 未过期且尚未确认 401 时只标不可续期，不计死（#296）。
-		if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead && !curSt.Disabled && upstream.SessionDeadButUsable(a) && curSt.SessionDeadFails == 0 {
-			kind := upstream.RefreshDeadKind(err)
-			if s.cfg.Pool.MarkRenewDeadForGen(st.UID, credGen, kind) {
-				log.Printf("INFO: keepalive %s: refresh token 已失效（kind=%s）但 access token 仍有效，本轮跳过（对话仍可用）", logfmt.Label(st.UID, st.Nickname), kind)
-			}
-			return
-		}
-		log.Printf("keepalive %s: %v", logfmt.Label(st.UID, st.Nickname), err)
-		if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead && !curSt.Disabled {
-			if _, disabled := s.cfg.Pool.NoteSessionDeadForGen(st.UID, credGen); disabled {
-				log.Printf("keepalive %s: 连续 %d 次 12153 session dead — 禁用", logfmt.Label(st.UID, st.Nickname), pool.SessionDeadThreshold())
-			}
-		}
+	login := s.cfg.Pool.LoginAttempt(a)
+	if err := s.cfg.Upstream.RefreshForKeepalive(a); err != nil {
+		s.renewalFailure(a, login, err, false)
 		return
 	}
-	if s.cfg.Pool.ClearSessionDeadForGen(st.UID, credGen) {
-		s.clearAuthHeal(st.UID, credGen)
-		if !s.cfg.Upstream.HasSavedRefresh(a) {
-			if err := a.SaveAtomic(); err != nil {
-				log.Printf("keepalive %s save: %v", logfmt.Label(st.UID, st.Nickname), err)
-			}
-		}
+	if s.cfg.Pool.ClearSessionDeadForGen(st.UID, login.Gen) {
+		s.clearAuthHeal(st.UID, login.Gen)
 	}
 }
 
@@ -850,7 +831,7 @@ func (s *Scheduler) refreshBalances(ctx context.Context, background bool) {
 			if background && !s.cfg.Pool.NeedsBalancePoll(a, 5*time.Minute) {
 				return
 			}
-			if s.readBalance(a, true) {
+			if ok, _ := s.readBalance(a, true); ok {
 				queried.Store(true)
 			}
 		}(a, st.UID, delay)
@@ -882,30 +863,33 @@ func (s *Scheduler) beginBalance(ctx context.Context, a *auth.Auth, write bool) 
 	return nil
 }
 
-func (s *Scheduler) readBalance(a *auth.Auth, heal bool) bool {
+func (s *Scheduler) readBalance(a *auth.Auth, heal bool) (bool, error) {
 	if s.cfg.Upstream.OperationWait(a, upstream.OpBalance) > 0 {
-		return false
+		return false, upstream.ErrMaintenancePaused
 	}
+	login := s.cfg.Pool.LoginAttempt(a)
 	remain, total, expiring, at, earliest, buckets, err := s.cfg.Upstream.UserResourceSnapshot(a, s.ExpiringSoonWindow())
+	if !s.cfg.Pool.LoginCurrent(login) {
+		return false, upstream.ErrMaintenancePaused
+	}
 	if err != nil {
-		log.Printf("balance %s: %v", logfmt.Label(a.UID, a.NicknameValue()), err)
+		log.Printf("balance realm=%s: request failed kind=%s", a.Realm(), upstream.RefreshDeadKind(err))
 		if heal && !upstream.MaintenanceStopped(err) {
-			s.noteBalanceAuthFailure(a, a.UID, err)
+			s.noteBalanceAuthFailure(a, login, err)
 		}
-		return false
+		return false, err
 	}
 	if !s.canMaintain(a) {
-		return false
+		return false, upstream.ErrMaintenancePaused
 	}
-	gen := s.cfg.Pool.CredGenFor(a)
-	if !s.cfg.Pool.ApplyBalance(a, pool.CreditsSnapshot{
+	if !s.cfg.Pool.RecordBalance(login, pool.CreditsSnapshot{
 		Remain: remain, Total: total, Expiring: expiring, EarliestAt: at,
 		EarliestRemaining: earliest, ExpiryBuckets: poolExpiryBuckets(buckets),
-	}) {
-		return false
+	}, true) {
+		return false, upstream.ErrMaintenancePaused
 	}
-	s.clearAuthHeal(a.UID, gen)
-	return true
+	s.clearAuthHeal(a.UID, login.Gen)
+	return true, nil
 }
 
 // StartBalanceRefresh keeps the timer available for hot reloads even when initially disabled.

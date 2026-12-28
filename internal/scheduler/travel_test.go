@@ -323,8 +323,8 @@ func TestRunTravelAdoptTriedExpiresNextDay(t *testing.T) {
 	}
 }
 
-// TestRunTravelSkipsDisabledAndFailedAccounts 禁用账号不查；单账号出错不影响后续账号。
-func TestRunTravelSkipsDisabledAndFailedAccounts(t *testing.T) {
+// A refusal ends the batch without changing other accounts.
+func TestRunTravelStopsAfterSessionRefusal(t *testing.T) {
 	fastTravel(t)
 	var deadCalls, okDepart, disabledCalls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -360,9 +360,8 @@ func TestRunTravelSkipsDisabledAndFailedAccounts(t *testing.T) {
 	if n := disabledCalls.Load(); n != 0 {
 		t.Errorf("disabled account calls=%d want 0", n)
 	}
-	// 前列账号失败不应中断遍历：末位 ok 账号照常完成派出。
-	if n := okDepart.Load(); n != 1 {
-		t.Errorf("ok account depart calls=%d want 1（失败账号不影响后续遍历）", n)
+	if n := okDepart.Load(); n != 0 {
+		t.Errorf("continued after session refusal: %d departures", n)
 	}
 	st, ok := p.Status("ok")
 	if !ok {

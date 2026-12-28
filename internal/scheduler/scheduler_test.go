@@ -305,7 +305,7 @@ func TestRunKeepaliveRefreshesTokens(t *testing.T) {
 	}
 }
 
-func TestRunKeepaliveSessionDeadDisables(t *testing.T) {
+func TestRunKeepaliveSessionDeadPausesOnlyFailedCredential(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(401)
 		w.Write([]byte(`{"code":12153,"msg":"Offline user session not found"}`))
@@ -323,28 +323,14 @@ func TestRunKeepaliveSessionDeadDisables(t *testing.T) {
 		WebBaseCN:     srv.URL,
 	}
 	s := New(Config{Pool: p, Upstream: up})
-	// P0-1：12153 连续 N 次才禁用。前 2 次刷新失败不应杀号（误判防护）。
-	s.RunKeepaliveNow()
-	if st, _ := p.Status("u1"); st.Disabled {
-		t.Fatalf("第 1 次 12153 不应禁用: %+v", st)
+	for range 4 {
+		s.RunKeepaliveNow()
 	}
-	s.RunKeepaliveNow()
-	if st, _ := p.Status("u1"); st.Disabled {
-		t.Fatalf("第 2 次 12153 不应禁用: %+v", st)
-	}
-	// 第 3 次连续 12153 → 禁用。
-	s.RunKeepaliveNow()
 	st, _ := p.Status("u1")
-	if !st.Disabled {
-		t.Errorf("第 3 次连续 12153 应禁用: %+v", st)
-	}
-	if st.DisabledReason != "12153 session dead" {
-		t.Errorf("disabled_reason=%q want 12153 session dead", st.DisabledReason)
+	if st.Disabled || !st.Paused || st.SessionDeadFails != 1 || st.RenewDeadKind != "12153" || p.DispatchStillAllowed(a) {
+		t.Fatalf("expected paused login, not a ban: %+v", st)
 	}
 }
-
-// TestRunKeepaliveSessionDeadResetBySuccess 两次 12153 后刷新成功 → 计数清零，
-// 再来的 12153 从第 1 次重新计（不会因历史失败被继续追杀）。
 func TestRunKeepaliveSessionDeadResetBySuccess(t *testing.T) {
 	var fails atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -352,7 +338,7 @@ func TestRunKeepaliveSessionDeadResetBySuccess(t *testing.T) {
 			w.Write([]byte(`{"code":0,"data":{"uid":"u1"}}`))
 			return
 		}
-		if fails.Add(1) == 3 { // 第 3 次（本次调度循环的第二轮）刷新成功
+		if fails.Add(1) == 2 { // A replacement login can renew.
 			w.Write([]byte(`{"code":0,"data":{"accessToken":"new","expiresIn":3600}}`))
 			return
 		}
@@ -372,22 +358,22 @@ func TestRunKeepaliveSessionDeadResetBySuccess(t *testing.T) {
 		WebBaseCN:     srv.URL,
 	}
 	s := New(Config{Pool: p, Upstream: up})
-	s.RunKeepaliveNow() // 12153 #1
-	s.RunKeepaliveNow() // 12153 #2
-	if st, _ := p.Status("u1"); st.Disabled {
-		t.Fatalf("precondition: 前 2 次不应禁用: %+v", st)
+	s.RunKeepaliveNow()
+	s.RunKeepaliveNow()
+	if st, _ := p.Status(a.UID); !st.Paused || st.SessionDeadFails != 1 || fails.Load() != 1 {
+		t.Fatal("replayed a rejected token")
 	}
-	s.RunKeepaliveNow() // 刷新成功 → 清计数
-	a.ExpiresAt = 1     // 模拟新 token 再次到期（AT 未过期时按 #296 标不可续期不误杀）
-	// 接下来连续 2 次 12153：从新计数重新算，仍不应禁用（历史计数已清）。
-	s.RunKeepaliveNow() // 12153 #1（新计数）
-	s.RunKeepaliveNow() // 12153 #2（新计数）
-	if st, _ := p.Status("u1"); st.Disabled {
-		t.Fatalf("刷新成功清计数后连续 2 次 12153 不应禁用: %+v", st)
+	fresh := &auth.Auth{UID: "u1", AccessToken: "fresh", RefreshToken: "rt-next", ExpiresAt: 1}
+	p.AddLogin(fresh)
+	s.RunKeepaliveNow()
+	if st, _ := p.Status(a.UID); st.Paused || st.Disabled || st.SessionDeadFails != 0 || fresh.AccessTokenValue() != "new" {
+		t.Fatalf("new login could not recover: %+v", st)
 	}
-	s.RunKeepaliveNow() // 12153 #3（新计数）→ 禁用
-	if st, _ := p.Status("u1"); !st.Disabled {
-		t.Fatalf("新计数第 3 次 12153 应禁用: %+v", st)
+	fresh.ExpiresAt = 1
+	s.RunKeepaliveNow()
+	s.RunKeepaliveNow()
+	if st, _ := p.Status(a.UID); st.Disabled || !st.Paused || st.SessionDeadFails != 1 || fails.Load() != 3 {
+		t.Fatal("new login was penalized by stale evidence or replayed")
 	}
 }
 

@@ -27,6 +27,9 @@ func RefreshDeadKind(err error) string {
 	hasUE := errors.As(err, &ue)
 	raw, msg := "", ""
 	if hasUE {
+		if ue.Status >= 500 {
+			return "unknown"
+		}
 		raw, msg = ue.Msg, refreshErrorText(ue)
 	} else {
 		raw = err.Error()
@@ -81,27 +84,47 @@ func hasRefresh12153(msg, lower string) bool {
 	return strings.Contains(lower, offline) || reRefresh12153.MatchString(msg)
 }
 
-// Extract only error fields from complete JSON. Scanning raw JSON would
-// interpret field names (e.g. "revoked":false), metadata and partial strings
-// as evidence that a credential was revoked.
+// Keep error messages separate so a token reference in one field cannot
+// turn an unrelated revocation in another field into a credential decision.
 func refreshEnvelopeText(raw []byte) string {
+	type detail struct {
+		Msg, Message string
+		Description  string `json:"error_description"`
+		Revoked      *bool
+	}
 	var wire struct {
-		Msg         string
-		Message     string
-		Error       json.RawMessage
-		Description string `json:"error_description"`
+		detail
+		Error json.RawMessage
+		Data  json.RawMessage
 	}
 	if json.Unmarshal(raw, &wire) != nil {
 		return ""
 	}
-	var name string
-	if len(wire.Error) > 0 && json.Unmarshal(wire.Error, &name) != nil {
-		var detail struct{ Msg, Message string }
-		if json.Unmarshal(wire.Error, &detail) == nil {
-			name = detail.Msg + " " + detail.Message
+	var data struct{ Error json.RawMessage }
+	if len(wire.Data) > 0 && wire.Data[0] == '{' {
+		_ = json.Unmarshal(wire.Data, &data)
+	}
+	fields := []string{wire.Msg, wire.Message, wire.Description}
+	denied := wire.Revoked != nil && !*wire.Revoked
+	for _, value := range []json.RawMessage{wire.Error, data.Error} {
+		if !hasErrorField(value) {
+			continue
+		}
+		var name string
+		var d detail
+		if json.Unmarshal(value, &name) == nil {
+			fields = append(fields, name)
+		} else if json.Unmarshal(value, &d) == nil {
+			fields = append(fields, d.Msg, d.Message, d.Description)
+			denied = denied || d.Revoked != nil && !*d.Revoked
 		}
 	}
-	return strings.TrimSpace(strings.Join([]string{wire.Msg, wire.Message, name, wire.Description}, " "))
+	text := strings.TrimSpace(strings.Join(fields, "\n"))
+	if denied && reRevocation.MatchString(text) {
+		// Conflicting evidence is never confirmation.
+		return "revoked=false"
+	}
+	return text
 }
 
 func refreshErrorText(ue *Error) string {
@@ -115,11 +138,20 @@ func refreshErrorText(ue *Error) string {
 	return msg
 }
 
+// Accept affirmative statements only. In particular, expired-or-revoked,
+// negative statements and unrelated access-token errors are ambiguous.
+var reRevocation = regexp.MustCompile(`(?im)^[ \t]*(?:code=\d+ msg=)?(?:12153:[ \t]*)?` +
+	`(?:refresh token failed:[ \t]*idsvc token:[ \t]*)?(?:invalid_grant:[ \t]*)?(?:the[ \t]+)?` +
+	`(?:(refresh[ _])?token[ \t]+(?:(?:has been|is|was)[ \t]+)?revoked|(刷新令牌)已(?:吊销|撤销))` +
+	`(?:[ \t]*\(http 401\))?[ \t]*[.!。！]?[ \t]*$`)
+
 // IsRevokedRefresh is shared by enforcement and the diagnostic label.
 // Only a complete token exchange error can quarantine a credential.
 func IsRevokedRefresh(err error) bool {
 	var ue *Error
-	if !errors.As(err, &ue) || ue.LocalStop || ue.restricted || ue.Kind == ErrWafBlock {
+	if !errors.As(err, &ue) || ue.LocalStop || ue.restricted || ue.Kind == ErrWafBlock ||
+		ue.Kind == ErrSoftRate || ue.Kind == ErrAccountFault || ue.Kind == ErrChannelRefused ||
+		ue.Code == 429 || ue.Code == 11140 || ue.Code == 11128 {
 		return false
 	}
 	if ue.Status >= 500 || ue.Status == 429 || (ue.Status >= 300 && ue.Status < 400) {
@@ -127,9 +159,16 @@ func IsRevokedRefresh(err error) bool {
 	}
 	msg := refreshErrorText(ue)
 	s := strings.ToLower(msg)
-	if isRefreshHTMLPage(strings.ToLower(ue.Msg)) || isRefreshHTMLPage(s) || strings.Contains(s, "not revoked") || strings.Contains(s, "not been revoked") || strings.Contains(s, "未吊销") || strings.Contains(s, "未撤销") {
+	if isRefreshHTMLPage(strings.ToLower(ue.Msg)) || isRefreshHTMLPage(s) {
 		return false
 	}
-	return (ue.Kind == ErrSessionDead || ue.Code == 12153 || hasRefresh12153(ue.Msg, strings.ToLower(ue.Msg)) || strings.Contains(s, "refresh token") || strings.Contains(s, "refresh_token") || strings.Contains(s, "invalid_grant") || strings.Contains(s, "刷新令牌")) &&
-		(strings.Contains(s, "revoked") || strings.Contains(s, "已吊销") || strings.Contains(s, "已撤销"))
+	// A bare "token" needs independent session or OAuth evidence.
+	session := ue.Kind == ErrSessionDead || ue.Code == 12153 || hasRefresh12153(ue.Msg, strings.ToLower(ue.Msg)) ||
+		strings.Contains(s, "invalid_grant")
+	for _, match := range reRevocation.FindAllStringSubmatch(msg, -1) {
+		if match[1] != "" || match[2] != "" || session {
+			return true
+		}
+	}
+	return false
 }

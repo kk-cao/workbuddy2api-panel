@@ -74,7 +74,7 @@ func TestRestrictedPanelLoginImportAndRevive(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			fmt.Fprintf(f, `[{"uid":"restricted","access_token":"other","refresh_token":"imported","domain":%q}]`, domain)
+			fmt.Fprintf(f, `[{"uid":"restricted","expires_at":1950000000000,"access_token":"other","refresh_token":"imported","domain":%q}]`, domain)
 			if err := form.Close(); err != nil {
 				t.Fatal(err)
 			}
@@ -293,7 +293,7 @@ func TestImportDuringTokenRotation(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				fmt.Fprintf(f, `[{"uid":"u","access_token":"at","refresh_token":"same","domain":%q}]`, domain)
+				fmt.Fprintf(f, `[{"uid":"u","expires_at":1950000000000,"access_token":"at","refresh_token":"same","domain":%q}]`, domain)
 				if err := form.Close(); err != nil {
 					t.Fatal(err)
 				}

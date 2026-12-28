@@ -22,8 +22,6 @@ package main
 import (
 	"fmt"
 	"os"
-	"path/filepath"
-	"sort"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/upstream"
@@ -34,7 +32,7 @@ import (
 func classifyTrial(claimed bool, err error) (trialStatus, string) {
 	switch {
 	case err != nil:
-		return trialFailed, err.Error()
+		return trialFailed, "trial request failed"
 	case claimed:
 		return trialOK, "trial granted"
 	default:
@@ -64,46 +62,59 @@ func main() {
 	if len(os.Args) > 1 {
 		authDir = os.Args[1]
 	}
-	files, err := filepath.Glob(filepath.Join(authDir, "workbuddy-*.json"))
+	files, err := auth.CredentialFiles(authDir)
 	if err != nil || len(files) == 0 {
 		fmt.Fprintf(os.Stderr, "no auth files in %s\n", authDir)
 		os.Exit(1)
 	}
-	sort.Strings(files)
 
 	up := upstream.New()
-	// trial 是 global 专属端点：必须开启 global realm 路由，否则 upstream.New() 的
-	// GlobalEnabled 零值 false 会把请求路由到 CN base（codebuddy.cn）而必然失败。
-	up.GlobalEnabled = true
+	reportTrial(trialBatch(up, files))
+}
+
+func trialBatch(up *upstream.Client, files []string) []trialRow {
 	var rows []trialRow
+	set, loadErr := auth.LoadBatch(files)
 	for _, f := range files {
-		r := trialRow{uid: filepath.Base(f)}
-		raw, err := os.ReadFile(f)
-		if err != nil {
-			r.status, r.detail = trialFailed, "load: "+err.Error()
-			rows = append(rows, r)
+		if !auth.BatchAccountFile(f) {
 			continue
 		}
-		a, err := auth.Parse(raw)
-		if err != nil {
-			r.status, r.detail = trialFailed, "parse: "+err.Error()
+		var r trialRow
+		a := set[f]
+		if loadErr != nil || a == nil || a.LoginBlocked() {
+			r.status, r.detail = trialFailed, "credential unavailable"
 			rows = append(rows, r)
+			if loadErr != nil {
+				break
+			}
 			continue
 		}
-		a.FilePath = f
 		r.uid, r.nick = a.UID, a.Nickname
 
 		// 仅 global 账号适用：CN 明确提示不适用，不发任何请求。
-		if !a.IsGlobal() {
+		if auth.ResolveRealm(a.RealmStored(), a.Domain) == "cn" && !a.IsGlobal() {
 			r.status, r.detail = trialNotApp, "CN account not applicable"
 			rows = append(rows, r)
 			continue
 		}
 
-		r.status, r.detail = classifyTrial(up.ClaimTrial(a))
+		blocked, checkErr := auth.RefreshBlocked(a, a.RefreshTokenValue())
+		if !up.GlobalEnabled || !a.IsGlobal() || blocked || checkErr != nil || a.CheckRefreshSource() != nil {
+			r.status, r.detail = trialFailed, "credential unavailable"
+			rows = append(rows, r)
+			break
+		}
+		claimed, err := up.ClaimTrial(a)
+		r.status, r.detail = classifyTrial(claimed, err)
 		rows = append(rows, r)
+		if upstream.StopFollowups(err) {
+			break
+		}
 	}
+	return rows
+}
 
+func reportTrial(rows []trialRow) {
 	var okN, alreadyN, notAppN, failN int
 	fmt.Printf("uid                                  | nick        | status  | detail\n")
 	fmt.Printf("-------------------------------------+-------------+---------+------------------------------\n")

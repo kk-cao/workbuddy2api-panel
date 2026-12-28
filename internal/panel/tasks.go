@@ -109,6 +109,9 @@ func (p *Panel) taskAcceptAll(w http.ResponseWriter, r *http.Request) {
 	const batch = 20
 	accepted := 0
 	var failed []string
+	stop := func() {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "accepted": accepted, "failed": failed, "error": "上游拒绝，本轮停止"})
+	}
 	for i := 0; i < len(codes); i += batch {
 		end := i + batch
 		if end > len(codes) {
@@ -117,6 +120,10 @@ func (p *Panel) taskAcceptAll(w http.ResponseWriter, r *http.Request) {
 		if err := p.cfg.Upstream.AcceptTasks(a, codes[i:end]); err != nil {
 			log.Printf("panel: 批量接受失败 uid=%s codes=%v err=%v", uid, codes[i:end], err)
 			failed = append(failed, codes[i:end]...)
+			if taskStopped(err) {
+				stop()
+				return
+			}
 			continue
 		}
 		accepted += end - i
@@ -135,11 +142,18 @@ func (p *Panel) taskAcceptAll(w http.ResponseWriter, r *http.Request) {
 			if err := p.cfg.Upstream.AcceptTasksMP(a, mpCodes); err != nil {
 				log.Printf("panel: mp 批量接受失败 uid=%s err=%v", uid, err)
 				failed = append(failed, mpCodes...)
+				if taskStopped(err) {
+					stop()
+					return
+				}
 			} else {
 				accepted += len(mpCodes)
 				time.Sleep(acceptBatchGap)
 			}
 		}
+	} else if taskStopped(mpErr) {
+		stop()
+		return
 	}
 	log.Printf("panel: 全部接受 uid=%s 接受=%d 失败=%d", uid, accepted, len(failed))
 	resp := map[string]any{"ok": true, "accepted": accepted, "failed": failed}

@@ -36,7 +36,11 @@ func (p *Pool) DispatchStillAllowed(a *auth.Auth) bool {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	e := p.byUID[a.UID]
-	return e != nil && e.a == a && !e.disabled && !e.paused && !e.regionDisabled()
+	return e != nil && e.a == a && !e.disabled && !e.paused && !e.regionDisabled() && !e.credentialPaused() && !time.Now().Before(e.loginUntil())
+}
+
+func (p *Pool) LoginWait(a *auth.Auth) time.Duration {
+	return p.OperationWait(a, loginHoldKey)
 }
 
 // NeedsBalancePoll reuses a recently reconciled snapshot in place. Never
@@ -61,7 +65,7 @@ func (p *Pool) CanMaintain(a *auth.Auth) bool {
 	defer p.mu.RUnlock()
 	e := p.byUID[a.UID]
 	now := time.Now()
-	if e == nil || e.a != a || e.disabled || e.paused || e.regionDisabled() || now.Before(e.maintenanceUntil) || now.Before(e.upstreamUntil) ||
+	if e == nil || e.a != a || e.disabled || e.paused || e.regionDisabled() || e.credentialPaused() || e.renewDead || now.Before(e.loginUntil()) || now.Before(e.maintenanceUntil) || now.Before(e.upstreamUntil) ||
 		now.Before(e.breakerUntil) || now.Before(e.degradeUntil) ||
 		(e.coolKind != CoolHard && now.Before(e.until)) {
 		return false
@@ -124,11 +128,11 @@ func (p *Pool) RetryAfter(realm, model string) time.Duration {
 	now := time.Now()
 	var earliest time.Time
 	for _, e := range p.byUID {
-		if e.disabled || e.paused || e.regionDisabled() || realm != "" && e.a.Realm() != realm {
+		if e.disabled || e.paused || e.regionDisabled() || e.credentialPaused() || realm != "" && e.a.Realm() != realm {
 			continue
 		}
 		until := e.until
-		for _, t := range []time.Time{e.upstreamUntil, e.breakerUntil, e.degradeUntil} {
+		for _, t := range []time.Time{e.upstreamUntil, e.breakerUntil, e.degradeUntil, e.loginUntil()} {
 			if t.After(until) {
 				until = t
 			}

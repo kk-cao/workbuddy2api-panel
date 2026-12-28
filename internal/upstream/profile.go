@@ -12,12 +12,15 @@ package upstream
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"time"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
 )
+
+var errProfileIdentity = errors.New("profile uid mismatch")
 
 // FetchAccountProfile 拉取账号资料并返回最新昵称。uid 与凭证不一致时报错
 // （防串号）；业务/网络错误原样返回，调用方静默跳过即可。
@@ -57,7 +60,7 @@ func (c *Client) fetchAccountProfileWithTimeout(a *auth.Auth, timeout time.Durat
 		return "", fmt.Errorf("profile parse: %w", err)
 	}
 	if resp.UID != "" && a.UID != "" && resp.UID != a.UID {
-		return "", fmt.Errorf("profile uid mismatch: resp=%s auth=%s", resp.UID, a.UID)
+		return "", &Error{Kind: ErrClient, Status: 409, LocalStop: true, NoRetry: true, Msg: "profile identity mismatch", err: errProfileIdentity}
 	}
 	return resp.Nickname, nil
 }

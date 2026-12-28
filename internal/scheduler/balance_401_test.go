@@ -76,21 +76,12 @@ func TestBalanceProbe401RefreshSaysSessionDead(t *testing.T) {
 	a := &auth.Auth{UID: "u1", AccessToken: "at-old", RefreshToken: "rt-1", ExpiresAt: 1}
 	s := healScheduler(t, srv.URL, a)
 
-	thresh := pool.SessionDeadThreshold()
-	for i := 1; i < thresh; i++ {
+	for range pool.SessionDeadThreshold() {
 		s.RunBalanceRefreshNow()
-		st, _ := s.cfg.Pool.Status("u1")
-		if st.Disabled {
-			t.Fatalf("第 %d/%d 次不应提前禁用", i, thresh)
-		}
 	}
-	s.RunBalanceRefreshNow()
 	st, _ := s.cfg.Pool.Status("u1")
-	if !st.Disabled {
-		t.Fatalf("第 %d 次 401+12153 应触发禁用: %+v", thresh, st)
-	}
-	if f.refresh != thresh {
-		t.Fatalf("refresh 调用=%d want %d", f.refresh, thresh)
+	if !st.Paused || st.Disabled || st.SessionDeadFails != 1 || !st.RenewDead || st.RenewDeadKind != "12153" || f.refresh != 1 || f.probe != 1 {
+		t.Fatalf("one rejection must pause this login without replays: attempts=%d probes=%d status=%+v", f.refresh, f.probe, st)
 	}
 }
 
@@ -132,20 +123,13 @@ func TestBalanceProbeNonAuthDoesNotRefresh(t *testing.T) {
 		&upstream.Error{Kind: upstream.ErrSoftRate, Status: http.StatusTooManyRequests, Msg: "429 rate limit"},
 		&upstream.Error{Kind: upstream.ErrClient, Status: http.StatusForbidden, Msg: "forbidden"},
 	} {
-		s.noteBalanceAuthFailure(a, "u1", err)
+		s.noteBalanceAuthFailure(a, s.cfg.Pool.LoginAttempt(a), err)
 	}
 	if f.refresh != 0 {
 		t.Fatalf("非 401 不该触发 refresh 求证，实际 %d 次", f.refresh)
 	}
-	// 确认此前未累积任何 session dead：需要完整走满 thresh 轮 401+12153 才会禁用。
-	f.mu.Lock()
-	f.sessionDie = true
-	f.mu.Unlock()
-	for i := 1; i < pool.SessionDeadThreshold(); i++ {
-		s.RunBalanceRefreshNow()
-		if st, _ := s.cfg.Pool.Status("u1"); st.Disabled {
-			t.Fatalf("非 401 不应提前消耗 session dead 计数（第 %d 轮禁用）", i)
-		}
+	if st, _ := s.cfg.Pool.Status("u1"); st.SessionDeadFails != 0 || st.Paused || st.Disabled || st.RenewDead {
+		t.Fatal("non-auth error changed login state")
 	}
 }
 
@@ -187,8 +171,8 @@ func TestBalanceProbe401SessionDeadLocalizedMessage(t *testing.T) {
 	for i := 0; i < pool.SessionDeadThreshold(); i++ {
 		s.RunBalanceRefreshNow()
 	}
-	if st, _ := s.cfg.Pool.Status("u1"); !st.Disabled {
-		t.Fatalf("本地化 12153 文案连败达阈应禁用: %+v", st)
+	if st, _ := s.cfg.Pool.Status("u1"); st.Disabled || !st.Paused || st.SessionDeadFails != 1 || f.refresh != 1 {
+		t.Fatalf("localized 12153 must not be replayed or treated as revoked: %+v", st)
 	}
 }
 
@@ -223,7 +207,7 @@ func captureLogs(t *testing.T) *lockedBuffer {
 	return &lb
 }
 
-func TestBalanceProbe401SessionDeadButUsableBackoffAndLogOnce(t *testing.T) {
+func TestBalanceProbe401RejectedAccessAndExpiredRenewal(t *testing.T) {
 	logs := captureLogs(t)
 	f := &healFake{sessionDie: true, dieMsg: "refresh token expired"}
 	srv := f.server(t)
@@ -235,60 +219,33 @@ func TestBalanceProbe401SessionDeadButUsableBackoffAndLogOnce(t *testing.T) {
 	}
 	s := healScheduler(t, srv.URL, a)
 
-	// 第 1 轮：SessionDeadButUsable 命中，标 RenewDead、进退避窗口、日志带 kind=expired。
+	// Actual 401 outweighs the local expiration timestamp. Repeating the
+	// maintenance timer cannot turn this into three server failures.
 	s.RunBalanceRefreshNow()
-	st, _ := s.cfg.Pool.Status("u1")
-	if !st.RenewDead || st.Disabled || st.SessionDeadFails != 0 {
-		t.Fatalf("首次 RT 失效但 AT 有效应只标 RenewDead: %+v", st)
-	}
-	if f.refresh != 1 {
-		t.Fatalf("首次 refresh=%d want 1", f.refresh)
-	}
-	if !strings.Contains(logs.String(), "kind=expired") {
-		t.Fatalf("RT 失效日志缺少 kind=expired: %s", logs.String())
-	}
-
-	// 第 2~4 轮（退避窗口内）：不重复调 RefreshToken，跳过日志仅打印 1 条。
-	for i := 0; i < 3; i++ {
+	for range 4 {
 		s.RunBalanceRefreshNow()
+		s.RunKeepaliveNow()
 	}
-	if f.refresh != 1 {
-		t.Fatalf("退避窗口内不应重复 refresh，实际=%d want 1", f.refresh)
+	st, _ := s.cfg.Pool.Status("u1")
+	if !st.RenewDead || st.RenewDeadKind != "expired" || st.Disabled || !st.Paused || st.SessionDeadFails != 1 ||
+		f.refresh != 1 || f.probe != 1 || !strings.Contains(logs.String(), "kind=expired") {
+		t.Fatalf("unexpected login state: probes=%d exchanges=%d status=%+v", f.probe, f.refresh, st)
 	}
-	if got := strings.Count(logs.String(), "本轮跳过 refresh"); got != 1 {
-		t.Fatalf("单退避窗口跳过日志应仅打印 1 次，实际=%d\n%s", got, logs.String())
-	}
-
-	// 窗口过期后：可再次探测 RefreshToken，并开启新一轮退避窗口（跳过日志允许再打 1 条）。
 	s.authHealMu.Lock()
-	s.authHealAt["u1"] = authHealStamp{time.Now().Add(-authHealBackoff - time.Minute), 1}
+	s.authHealAt = map[string]authHealStamp{"u1": {time.Now().Add(-authHealBackoff - time.Minute), 1}}
 	s.authHealMu.Unlock()
-
 	s.RunBalanceRefreshNow()
-	if f.refresh != 2 {
-		t.Fatalf("窗口过期后应再次 refresh，实际=%d want 2", f.refresh)
+	if f.refresh != 1 || s.cfg.Pool.Revive("u1") {
+		t.Fatal("old credential became usable without a new login")
 	}
-	s.RunBalanceRefreshNow()
-	s.RunBalanceRefreshNow()
-	if f.refresh != 2 {
-		t.Fatalf("新退避窗口内不应重复 refresh，实际=%d want 2", f.refresh)
-	}
-	if got := strings.Count(logs.String(), "本轮跳过 refresh"); got != 2 {
-		t.Fatalf("新窗口跳过日志应累计 2 次，实际=%d\n%s", got, logs.String())
-	}
-
-	// 账号余额探测恢复成功：清理退避与跳过标记，再次 401 可立即探测。
 	f.mu.Lock()
 	f.probeOK = true
 	f.mu.Unlock()
+	fresh := &auth.Auth{UID: a.UID, AccessToken: "fresh", RefreshToken: "new", ExpiresAt: time.Now().Add(time.Hour).Unix()}
+	s.cfg.Pool.AddLogin(fresh)
 	s.RunBalanceRefreshNow()
-
-	f.mu.Lock()
-	f.probeOK = false
-	f.mu.Unlock()
-	s.RunBalanceRefreshNow()
-	if f.refresh != 3 {
-		t.Fatalf("账号恢复后再次 401 应立即探测 refresh，实际=%d want 3", f.refresh)
+	if f.probe != 2 || f.refresh != 1 || !s.cfg.Pool.DispatchStillAllowed(fresh) {
+		t.Fatal("verified new login did not recover")
 	}
 }
 
@@ -311,11 +268,8 @@ func TestBalanceProbe401TrueDeadNotDelayedByBackoff(t *testing.T) {
 		s.RunBalanceRefreshNow()
 	}
 	st, _ := s.cfg.Pool.Status("u1")
-	if !st.Disabled {
-		t.Fatalf("真死号不应被退避延迟，应连续达阈禁用: %+v", st)
-	}
-	if f.refresh != remain {
-		t.Fatalf("真死号每轮应继续求证 refresh=%d want %d", f.refresh, remain)
+	if st.Disabled || !st.Paused || st.SessionDeadFails != 2 || f.refresh != 1 {
+		t.Fatal("one existing strike and one new rejection should pause without retransmission")
 	}
 	if !strings.Contains(logs.String(), "kind=expired") {
 		t.Fatalf("真死日志缺少 kind=expired: %s", logs.String())
