@@ -375,6 +375,8 @@ func main() {
 	server.SetChatLogOutput(io.MultiWriter(os.Stdout, pn.Logs()))
 
 	h := server.NewHandler(server.Config{
+		LocalQueueWait: server.DefaultLocalQueueWait,
+
 		SessionTTL:   cfg.SessionTTL,
 		Pool:         p,
 		Upstream:     up,

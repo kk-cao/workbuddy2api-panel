@@ -468,8 +468,8 @@ func TestMixedBlockingReasonsStay503NoHealthyAccount(t *testing.T) {
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
 			strings.NewReader(`{"model":"glm-5.2","messages":[{"role":"user","content":"hi"}]}`)))
-		if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), `"no_healthy_account"`) {
-			t.Fatalf("status=%d body=%s want 503 no_healthy_account", rec.Code, rec.Body.String())
+		if rec.Code != http.StatusTooManyRequests || !strings.Contains(rec.Body.String(), `"pool_busy"`) {
+			t.Fatalf("status=%d body=%s want 429 pool_busy", rec.Code, rec.Body.String())
 		}
 	})
 
@@ -487,8 +487,8 @@ func TestMixedBlockingReasonsStay503NoHealthyAccount(t *testing.T) {
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
 			strings.NewReader(`{"model":"glm-5.2","messages":[{"role":"user","content":"hi"}]}`)))
-		if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), `"no_healthy_account"`) {
-			t.Fatalf("status=%d body=%s want 503 no_healthy_account", rec.Code, rec.Body.String())
+		if rec.Code != http.StatusTooManyRequests || !strings.Contains(rec.Body.String(), `"pool_busy"`) {
+			t.Fatalf("status=%d body=%s want 429 pool_busy", rec.Code, rec.Body.String())
 		}
 	})
 

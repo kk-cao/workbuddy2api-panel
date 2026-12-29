@@ -12,6 +12,8 @@ import (
 )
 
 type Pool struct {
+	cnWaiters, globalWaiters chatWaiters
+
 	stops       map[string]accountStop
 	routeHolds  map[string]RouteHold
 	mu          sync.RWMutex
@@ -353,13 +355,12 @@ func (p *Pool) SetStore(s StoreSnapshotter) {
 // （global 档 maxInFlightGlobal，P1-1；未设置回落 maxInFlight）。
 func (p *Pool) Acquire(uid string) bool {
 	p.mu.RLock()
+	defer p.mu.RUnlock()
 	e, ok := p.byUID[uid]
 	if !ok {
-		p.mu.RUnlock()
 		return false
 	}
 	limit := p.inFlightLimit(e)
-	p.mu.RUnlock()
 	if limit <= 0 {
 		// 不限：计数仍累加（供状态观测），但永不拒绝。
 		e.inFlight.Add(1)
@@ -378,21 +379,17 @@ func (p *Pool) Acquire(uid string) bool {
 
 // Release 释放一个在途名额。幂等减到 0 为止（防重复释放扣成负数）。
 func (p *Pool) Release(uid string) {
-	p.mu.RLock()
-	e, ok := p.byUID[uid]
-	p.mu.RUnlock()
-	if !ok {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.releaseLocked(p.byUID[uid])
+}
+
+func (p *Pool) releaseLocked(e *entry) {
+	if e == nil || e.inFlight.Load() <= 0 {
 		return
 	}
-	for {
-		cur := e.inFlight.Load()
-		if cur <= 0 {
-			return
-		}
-		if e.inFlight.CompareAndSwap(cur, cur-1) {
-			return
-		}
-	}
+	e.inFlight.Add(-1)
+	p.waitersLocked(e.a.Realm()).wake()
 }
 
 // SetRandomSource 仅供测试注入确定性随机源；生产代码不应调用。
@@ -442,6 +439,7 @@ func (p *Pool) Remove(uid string) *auth.Auth {
 	if !ok {
 		return nil
 	}
+	p.stopQueuedLocked(e)
 	delete(p.byUID, uid)
 	p.dirty.Store(true)
 	p.saveLocked()

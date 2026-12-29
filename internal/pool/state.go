@@ -550,6 +550,10 @@ func (p *Pool) PickByUIDForModel(uid, model string) *auth.Auth {
 func (p *Pool) PickByUIDForModelMode(uid, model string, sticky bool) *auth.Auth {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	return p.pickByUIDLocked(uid, model, sticky)
+}
+
+func (p *Pool) pickByUIDLocked(uid, model string, sticky bool) *auth.Auth {
 	e, ok := p.byUID[uid]
 	if !ok {
 		return nil
@@ -707,33 +711,31 @@ func (p *Pool) List() []Status {
 }
 
 // IsPureInFlightFull 在单次读锁内原子判定指定 realm 是否纯粹因在途并发占满而无可用号
-// （无禁用/暂停/冷却/降权/熔断/模型冷却/积分硬软线拦截，且至少 1 个活跃号全部占满）。
+// 已禁用和手动暂停的账号不参与容量计算。活跃账号存在冷却等限制时仍按混合故障处理。
 func (p *Pool) IsPureInFlightFull(realm, model string, now time.Time) (bool, int) {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	active, full := 0, 0
+	active, full := p.capacityLocked(realm, model, now)
+	if active == 0 || full != active {
+		return false, 0
+	}
+	return true, full
+}
+
+func (p *Pool) capacityLocked(realm, model string, now time.Time) (active, full int) {
 	for _, e := range p.byUID {
-		if realm != "" && e.a.Realm() != realm {
+		if e.disabled || e.paused || (realm != "" && e.a.Realm() != realm) {
 			continue
 		}
-		if e.disabled || e.paused || !e.healthy(now) {
-			return false, 0
-		}
-		if model != "" && e.modelCooled(now, model) {
-			return false, 0
-		}
-		if p.floorBlockedFor(e, model, e.a.Realm(), now, false) {
-			return false, 0
+		if !e.healthyForModel(now, model) || p.floorBlockedFor(e, model, e.a.Realm(), now, false) {
+			return 0, 0
 		}
 		active++
 		if p.inFlightFull(e) {
 			full++
 		}
 	}
-	if active == 0 || full != active {
-		return false, 0
-	}
-	return true, full
+	return active, full
 }
 
 // stickyFloorLogWindow 粘性保底解绑 WARN 的去重窗口与触发过期清理的容量阈值。

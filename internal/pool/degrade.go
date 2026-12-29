@@ -19,7 +19,9 @@ type LoginAttempt struct {
 }
 
 func (p *Pool) LoginAttempt(a *auth.Auth) LoginAttempt {
-	gen := p.CredGenFor(a)
+	return snapshotLogin(a, p.CredGenFor(a))
+}
+func snapshotLogin(a *auth.Auth, gen uint64) LoginAttempt {
 	a.Lock()
 	defer a.Unlock()
 	return LoginAttempt{a.UID, gen, a.AccessToken, a.RefreshToken, time.Now()}
@@ -105,6 +107,7 @@ func (p *Pool) HoldUnauthorized(login LoginAttempt, wait time.Duration) time.Dur
 	// Compare when the attempt began with the first observed denial. An
 	// already-running request can finish long after both clocks expire.
 	// Its server-specified deadline above remains authoritative.
+	p.stopQueuedLocked(e)
 	if !e.disabled && !e.paused && !login.started.Before(e.gateway401Until) {
 		if !now.Before(e.loginUntil()) {
 			if e.operationHolds == nil {

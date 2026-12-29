@@ -29,6 +29,7 @@ func (p *Pool) disableLocked(e *entry, reason string) {
 	} else if e.disabled && e.reason == manualReason && reason != manualReason {
 		return
 	}
+	p.stopQueuedLocked(e)
 	e.clearCoolingLocked()
 	e.disabled = true
 	e.paused = false // 禁用是比暂停更强的终态，二者不叠加（禁用后须 revive 才能复用）
@@ -38,6 +39,7 @@ func (p *Pool) disableLocked(e *entry, reason string) {
 
 // Pause keeps existing waits and stops both routing and background work.
 func (p *Pool) pauseLocked(e *entry) {
+	p.stopQueuedLocked(e)
 	e.paused = true
 	p.dirty.Store(true)
 }

@@ -45,6 +45,10 @@ func (p *Pool) PickExcludingForRealm(tried map[string]bool, reqModel, realm stri
 func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	return p.pickLocked(tried, reqModel, realm)
+}
+
+func (p *Pool) pickLocked(tried map[string]bool, reqModel, realm string) *auth.Auth {
 	now := time.Now()
 	realmOK := func(e *entry) bool { return realm == "" || e.a.Realm() == realm }
 	healthyOf := func(e *entry) bool { return realmOK(e) && e.healthy(now) }

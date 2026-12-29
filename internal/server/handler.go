@@ -29,14 +29,18 @@ import (
 	"github.com/linguo2625469/workbuddy2api-panel/internal/usage"
 )
 
+// DefaultLocalQueueWait limits time spent waiting for a local slot only.
+const DefaultLocalQueueWait = 30 * time.Second
+
 // Config handler 依赖。
 type Config struct {
-	SessionTTL time.Duration // 仅用于解释缓存未命中的上下文，不改变调度
-	Pool       *pool.Pool
-	Upstream   *upstream.Client
-	AdminKey   string // 独立的管理权限，仅用于 /status
-	APIKey     string // 空 = 不鉴权（静态值；与 Live 同时给出时 Live 优先）
-	MaxRotate  int    // 单请求最多换号次数，默认 3
+	LocalQueueWait time.Duration // 仅首轮同域聊天等待本地空位，0 表示不等待。
+	SessionTTL     time.Duration // 仅用于解释缓存未命中的上下文，不改变调度
+	Pool           *pool.Pool
+	Upstream       *upstream.Client
+	AdminKey       string // 独立的管理权限，仅用于 /status
+	APIKey         string // 空 = 不鉴权（静态值；与 Live 同时给出时 Live 优先）
+	MaxRotate      int    // 单请求最多换号次数，默认 3
 	// Session 会话粘性路由器（可选；nil = 关闭粘性，纯 Pick 轮换）。
 	Session *session.Router
 	// StickyCount 返回当前粘性会话绑定数（供 /status）；nil 时报告 0。
@@ -252,7 +256,7 @@ func (h *Handler) withAuth(next http.HandlerFunc) http.HandlerFunc {
 
 func (h *Handler) healthz(w http.ResponseWriter, r *http.Request) {
 	total, healthy, _, _, _ := h.cfg.Pool.CountsDetailed()
-	// 用 ServableNow 判定：healthy>0 但全占满在途时 chat 会 503，探活必须同口径，
+	// 用 ServableNow 判定即时可服务性，排队等待中的请求不代表当前有可用名额，
 	// 否则负载均衡器会把流量持续打进无法受理的实例。
 	status := http.StatusOK
 	if !h.cfg.Pool.ServableNow() {
@@ -680,18 +684,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	reqHasImage := peek.HasImage
 
 	// 在途租约：成功选中即占名额；函数出口（含成功 return 与 panic）统一释放。
-	var heldUID string
-	defer func() {
-		if heldUID != "" {
-			h.cfg.Pool.Release(heldUID)
-		}
-	}()
+	var held pool.ChatLease
 	releaseHeld := func() {
-		if heldUID != "" {
-			h.cfg.Pool.Release(heldUID)
-			heldUID = ""
-		}
+		held.Release()
+		held = pool.ChatLease{}
 	}
+	defer releaseHeld()
 	// unbindSticky 解绑当前会话粘性号（stickyUID 非空时）。供「粘性号不可用/被抢」与 fail 共用。
 	// 幂等：stickyUID 已空则空操作；不会误解绑其他轮的绑定。仅当 Session != nil 时 stickyUID 才会非空。
 	unbindSticky := func() {
@@ -923,7 +921,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			}
 			isPinnedAttempt = true
 		}
-		if acct == nil && stickyUID != "" {
+		localAdmission := i == 0 && st.attempts == 0 && ticket.used == 0 && !crossRealm && h.cfg.LocalQueueWait > 0
+		if acct == nil && stickyUID != "" && !localAdmission {
 			acct = h.cfg.Pool.PickByUIDForModel(stickyUID, bareModel)
 			stickyPaused := false
 			if acct != nil {
@@ -965,7 +964,27 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				st.outcome = reqlog.OutcomeHTTPError
 				return
 			}
-			acct = h.cfg.Pool.PickExcludingForRealm(tried, bareModel, pickRealm)
+			if localAdmission {
+				held = h.cfg.Pool.AcquireChat(r.Context(), pickRealm, bareModel, stickyUID, h.cfg.LocalQueueWait)
+				acct = held.Account
+				if r.Context().Err() != nil {
+					break
+				}
+				if held.Interrupted {
+					dispatchRefusal{http.StatusConflict, "dispatch_changed", "Account state changed while waiting. Check the session before submitting a new turn.", 0}.reply(w, st)
+					return
+				}
+				// Only a successful new selection should replace a concurrent binding.
+				if acct != nil && stickyUID != acct.UID {
+					stickyUID = ""
+				}
+				if stop := h.firewallStop(); stop != nil {
+					stop.reply(w, st)
+					return
+				}
+			} else {
+				acct = h.cfg.Pool.PickExcludingForRealm(tried, bareModel, pickRealm)
+			}
 			if acct == nil && crossRealm && skipRealm == "" {
 				// 该域选不到（并发抢名额/轮换耗尽/另一域刚冷却完）→ 另一域再试一次，
 				// 保持尽力而为语义；tried 已记录失败号，轮转仍由 MaxRotate 封顶。
@@ -1012,8 +1031,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 		tried[acct.UID] = true
 
-		// 占用在途名额：Pick 已跳过满额账号，此处 CAS 兜底并发抢名额的竞态。
-		if !h.cfg.Pool.Acquire(acct.UID) {
+		// 首次同域选号已持有名额，跨域及重试在这里核实并预留。
+		if held.Account == nil {
+			held = h.cfg.Pool.ReserveChat(acct)
+		}
+		if held.Account == nil {
 			if isPinnedAttempt {
 				// 11133 重入抢不到租约：直接透传原始 400，绝不换号、不报 503、不解绑粘性。
 				writeModelParamInvalid(savedPinnedBody, savedPinnedErr)
@@ -1030,7 +1052,6 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			}
 			continue // 最后一个名额被并发抢走 → 换号
 		}
-		heldUID = acct.UID
 
 		login, denied := h.prepareDispatch(r.Context(), acct)
 		if denied != nil {
