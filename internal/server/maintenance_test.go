@@ -129,7 +129,7 @@ func TestMaintenanceRealmAndDisabledUS(t *testing.T) {
 		fmt.Fprint(w, `{"code":11140,"msg":"request illegal"}`)
 	})
 	for _, uid := range []string{"a", "b", "c"} {
-		a := &auth.Auth{UID: uid, AccessToken: "test"}
+		a := &auth.Auth{UID: uid, AccessToken: "test", ExpiresAt: 9999999999}
 		h.cfg.Pool.Add(a)
 		_, _ = h.cfg.Upstream.ListTasks(a)
 	}

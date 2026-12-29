@@ -43,6 +43,18 @@ func (p *Pool) LoginWait(a *auth.Auth) time.Duration {
 	return p.OperationWait(a, loginHoldKey)
 }
 
+// MaintenanceIdle is a last check after the scheduler's stagger. Do not
+// rotate a credential under an active chat or search.
+func (p *Pool) MaintenanceIdle(a *auth.Auth) bool {
+	if a == nil {
+		return false
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	e := p.byUID[a.UID]
+	return e != nil && e.a == a && e.inFlight.Load() == 0
+}
+
 // NeedsBalancePoll reuses a recently reconciled snapshot in place. Never
 // replay stored totals over local chat deductions or a new login.
 func (p *Pool) NeedsBalancePoll(a *auth.Auth, freshness time.Duration) bool {

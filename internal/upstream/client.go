@@ -1490,15 +1490,46 @@ func (c *Client) RefreshToken(a *auth.Auth) error {
 	return err
 }
 
+// RefreshInProgress includes the profile check after rotation. A foreground
+// caller must not use either the outgoing bearer or an unverified replacement.
+func (c *Client) RefreshInProgress(a *auth.Auth) bool {
+	key := refreshKey(a)
+	c.refreshMu.Lock()
+	f := c.refreshInFlight[key]
+	c.refreshMu.Unlock()
+	if f == nil || f.origin != a {
+		return false
+	}
+	select {
+	case <-f.done:
+		return false
+	default:
+		return true
+	}
+}
+
 // RefreshForDispatch keeps a cancellation local until the exchange is sent.
 // Once sent, finish saving the result even if a waiting user disconnects.
 func (c *Client) RefreshForDispatch(ctx context.Context, a *auth.Auth, within time.Duration) (bool, error) {
 	return c.refreshSingleFlight(ctx, a, &within, "dispatch")
 }
 
-func (c *Client) RefreshForBalance(a *auth.Auth) error {
-	_, err := c.refreshSingleFlight(context.Background(), a, nil, "balance")
+// Unlike a recovery after a real rejection, a preflight may exchange
+// only a credential that is already expired or lacks a known lifetime.
+func (c *Client) RefreshExpiredForBalance(ctx context.Context, a *auth.Auth) (bool, error) {
+	var expired time.Duration
+	return c.refreshSingleFlight(ctx, a, &expired, "balance")
+}
+
+func (c *Client) RefreshForBalance(ctx context.Context, a *auth.Auth) error {
+	_, err := c.refreshSingleFlight(ctx, a, nil, "balance")
 	return err
+}
+
+// RefreshScheduled rechecks the time window inside the existing single
+// flight. A queued task must not rotate a login another caller just renewed.
+func (c *Client) RefreshScheduled(ctx context.Context, a *auth.Auth, window time.Duration) (bool, error) {
+	return c.refreshSingleFlight(ctx, a, &window, "keepalive")
 }
 
 func (c *Client) RefreshForKeepalive(a *auth.Auth) error {
@@ -1826,7 +1857,7 @@ func (c *Client) refreshTokenOnce(parent context.Context, a *auth.Auth, expected
 		if parent.Err() != nil {
 			return nil
 		}
-		nick, perr = c.fetchAccountProfileWithTimeout(a, refreshAccountTimeout)
+		nick, perr = c.fetchRenewedProfile(a)
 		if errors.Is(perr, errProfileIdentity) {
 			c.recordAuth(a, authAttempt{}, "profile", "identity", 200, perr)
 			if err := a.QuarantineIdentity(expected.at, expected.rt); err != nil {
@@ -2009,6 +2040,9 @@ func (c *Client) ChatStreamContextWithRedact(ctx context.Context, a *auth.Auth, 
 		// 首字节阶段由 hdrTimer 独立约束，拿到响应头后立即停表不截断后续流式读取，
 		// 同时 monitorBody.Close 仍能独立 cancel 本分支（空闲掐流）。
 		if stop := c.beforeSend(a, ""); stop != nil {
+			return nil, stop.Status, nil, nil, stop
+		}
+		if stop := c.checkAccessRequest(a, req); stop != nil {
 			return nil, stop.Status, nil, nil, stop
 		}
 		reqCtx, cancel := context.WithCancel(ctx)

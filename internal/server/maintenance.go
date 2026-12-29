@@ -136,8 +136,10 @@ func (h *Handler) prepareDispatch(ctx context.Context, a *auth.Auth) (pool.Login
 	if stop := h.BeforeSend(a, ""); stop != nil {
 		return login, stop
 	}
-	if !a.NeedsRefresh(h.cfg.RefreshSkew) {
-		return login, nil
+	// Even a long-lived bearer can be rotating during manual keepalive.
+	// Join that exchange before building the request, including its profile check.
+	if !a.NeedsRefresh(h.cfg.RefreshSkew) && !h.cfg.Upstream.RefreshInProgress(a) {
+		return h.cfg.Pool.LoginAttempt(a), nil
 	}
 	if wait := h.OperationWait(a, upstream.OpRefresh); wait > 0 {
 		return login, &upstream.Error{Status: 429, Kind: upstream.ErrSoftRate, Msg: "credential refresh is temporarily paused", RetryAfter: wait, NoRetry: true}
@@ -193,9 +195,9 @@ func (h *Handler) prepareDispatch(ctx context.Context, a *auth.Auth) (pool.Login
 				return login, &upstream.Error{Status: 503, NoRetry: true, LocalStop: true, Msg: "could not persist refreshed credentials"}
 			}
 		}
-		login = h.cfg.Pool.LoginAttempt(a)
 	}
-	return login, nil
+	// The leader may have finished between the time check and the join.
+	return h.cfg.Pool.LoginAttempt(a), nil
 }
 
 func cancelledDispatch() *upstream.Error {

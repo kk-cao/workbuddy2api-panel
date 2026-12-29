@@ -39,6 +39,21 @@ func (c *Client) beforeSend(a *auth.Auth, op string) *Error {
 	return nil
 }
 
+// Never record a locally stale request as a remote denial or silently
+// reissue it using another credential. Public requests have no account.
+func (c *Client) checkAccessRequest(a *auth.Auth, req *http.Request) *Error {
+	if a == nil {
+		return nil
+	}
+	if c.RefreshInProgress(a) && req.Context().Value(renewalProfileKey{}) != true {
+		return credentialChanged()
+	}
+	if !a.MatchesAccess(req.Header.Get("Authorization"), c.Maintenance != nil) {
+		return &Error{Status: http.StatusConflict, Kind: ErrClient, LocalStop: true, NoRetry: true, Msg: "access credential unavailable or changed before dispatch"}
+	}
+	return nil
+}
+
 // Store only stable endpoint families. User-controlled path components never
 // become state keys. A v2 alias must not bypass the original endpoint's wait.
 const (
@@ -303,9 +318,9 @@ func (c *Client) maintenanceRequest(a *auth.Auth, req *http.Request) (*http.Resp
 	var guard maintenanceAuthGuard
 	if a != nil && req.Header.Get("Authorization") != "" {
 		guard = c.maintenanceGuard(a, maintenanceOperation(req.URL.Path))
-		if guard != nil && req.Header.Get("Authorization") != "Bearer "+a.AccessTokenValue() {
-			return nil, authAttempt{}, credentialChanged()
-		}
+	}
+	if stop := c.checkAccessRequest(a, req); stop != nil {
+		return nil, authAttempt{}, stop
 	}
 	attempt := c.beginAttempt()
 	attempt.guard = guard

@@ -85,7 +85,7 @@ type Scheduler struct {
 	// 刷新成功与 RT 失效但 AT 仍有效两类无需高频重刷场景）及单窗口跳过日志去重标记。
 	authHealMu     sync.Mutex
 	authHealAt     map[string]authHealStamp
-	renewals       sync.Map // *auth.Auth → chan struct{}，包含刷新后的计数与保存。
+	renewals       sync.Map // *auth.Auth → *renewalJob，包含刷新后的计数与保存。
 	authSkipLogged map[string]bool
 
 	// schedMu 保护排程参数（时点/开关）；Reconfigure 可在运行期热改（面板保存配置时调用）。
@@ -177,6 +177,11 @@ func (s *Scheduler) SetGrowthHook(fn func()) {
 // the upstream client also checks the realm and account before each RPC.
 func (s *Scheduler) canMaintain(a *auth.Auth) bool {
 	return s.cfg.Pool.CanMaintain(a) && s.cfg.Upstream.AllowMaintenance(a)
+}
+
+// The standalone scheduler may have a pool but no server policy.
+func (s *Scheduler) operationHeld(a *auth.Auth, op string) bool {
+	return s.cfg.Pool.OperationWait(a, op) > 0 || s.cfg.Upstream.OperationWait(a, op) > 0
 }
 
 // SetJitterAndSpread 热更新整点抖动与账号摊开参数；jitter 变更时立即重算下一次唤醒。
@@ -519,7 +524,7 @@ func (s *Scheduler) runBatch(ctx context.Context, kinds []taskKind) {
 			case taskActivity:
 				s.runActivity(ctx, spread)
 			case taskKeepalive:
-				s.runKeepalive(ctx, spread)
+				s.runKeepaliveBatch(ctx, spread, true)
 			case taskBlackcat:
 				s.runBlackcat(ctx, spread)
 			case taskGrowth:
@@ -635,7 +640,7 @@ func (s *Scheduler) checkinAccount(ctx context.Context, a *auth.Auth) error {
 		}
 	}
 	if ctx.Err() == nil && s.canMaintain(a) {
-		if _, err := s.readBalance(a, false); upstream.StopFollowups(err) {
+		if _, err := s.readBalance(ctx, a, false); upstream.StopFollowups(err) {
 			return err
 		}
 	}
@@ -730,6 +735,14 @@ func (s *Scheduler) RunKeepaliveNow() {
 }
 
 func (s *Scheduler) runKeepalive(ctx context.Context, spread bool) {
+	s.runKeepaliveBatch(ctx, spread, false)
+}
+
+// Applies to automatic keepalive only. NeedsRefresh caps this window at
+// one fifth of a known lifetime, so fresh short-lived tokens are not churned.
+const scheduledKeepaliveWindow = 7 * 24 * time.Hour
+
+func (s *Scheduler) runKeepaliveBatch(ctx context.Context, spread, scheduled bool) {
 	plan := s.spreadPlan(taskKeepalive, spread, time.Now())
 	for _, st := range plan.order(s.cfg.Pool.List()) {
 		if st.Disabled || st.Paused {
@@ -742,40 +755,72 @@ func (s *Scheduler) runKeepalive(ctx context.Context, spread bool) {
 		if !plan.wait(ctx, st.UID) {
 			return
 		}
-		if ctx.Err() != nil || !s.canMaintain(a) || s.cfg.Upstream.OperationWait(a, upstream.OpRefresh) > 0 {
+		if ctx.Err() != nil || !s.canMaintain(a) || s.operationHeld(a, upstream.OpRefresh) {
 			continue
 		}
-		s.keepaliveAccount(a, st)
+		s.keepaliveAccount(ctx, a, st, scheduled)
 	}
 }
 
-// Keep the single-flight boundary around the state update too. Otherwise
-// each waiter counts the same failed token exchange as a separate failure.
-func (s *Scheduler) beginRenewal(a *auth.Auth) func() {
-	done := make(chan struct{})
-	if running, loaded := s.renewals.LoadOrStore(a, done); loaded {
-		<-running.(chan struct{})
-		return nil
-	}
-	return func() { s.renewals.Delete(a); close(done) }
+type renewalJob struct {
+	done    chan struct{}
+	renewed bool // published by closing done, including the account checks
 }
 
-func (s *Scheduler) keepaliveAccount(a *auth.Auth, st pool.Status) {
-	release := s.beginRenewal(a)
-	if release == nil {
+// Waiters share the outcome, never the responsibility for counting a failure.
+func (s *Scheduler) beginRenewal(ctx context.Context, a *auth.Auth) (*renewalJob, bool) {
+	if ctx.Err() != nil {
+		return nil, false
+	}
+	job := &renewalJob{done: make(chan struct{})}
+	running, loaded := s.renewals.LoadOrStore(a, job)
+	if !loaded {
+		return job, true
+	}
+	job = running.(*renewalJob)
+	select {
+	case <-ctx.Done():
+		return nil, false
+	case <-job.done:
+		return job, false
+	}
+}
+
+func (s *Scheduler) endRenewal(a *auth.Auth, job *renewalJob) {
+	s.renewals.Delete(a)
+	close(job.done)
+}
+
+func (s *Scheduler) keepaliveAccount(ctx context.Context, a *auth.Auth, st pool.Status, scheduled bool) {
+	job, leader := s.beginRenewal(ctx, a)
+	if !leader {
 		return
 	}
-	defer release()
-	if !s.canMaintain(a) || s.cfg.Pool.RenewalProbeDeferred(a) || s.cfg.Upstream.OperationWait(a, upstream.OpRefresh) > 0 {
+	defer s.endRenewal(a, job)
+	if ctx.Err() != nil || !s.canMaintain(a) || s.cfg.Pool.RenewalProbeDeferred(a) || s.operationHeld(a, upstream.OpRefresh) {
+		return
+	}
+	if scheduled && (!s.taskEnabled(taskKeepalive) || !a.NeedsRefresh(scheduledKeepaliveWindow) || !s.cfg.Pool.MaintenanceIdle(a)) {
 		return
 	}
 	login := s.cfg.Pool.LoginAttempt(a)
-	if err := s.cfg.Upstream.RefreshForKeepalive(a); err != nil {
+	var err error
+	if scheduled {
+		var did bool
+		did, err = s.cfg.Upstream.RefreshScheduled(ctx, a, scheduledKeepaliveWindow)
+		if err == nil && !did {
+			return
+		}
+	} else {
+		err = s.cfg.Upstream.RefreshForKeepalive(a)
+	}
+	if err != nil {
 		s.renewalFailure(a, login, err, false)
 		return
 	}
 	if s.cfg.Pool.ClearSessionDeadForGen(st.UID, login.Gen) {
 		s.clearAuthHeal(st.UID, login.Gen)
+		job.renewed = true
 	}
 }
 
@@ -838,13 +883,13 @@ func (s *Scheduler) refreshBalances(ctx context.Context, background bool) {
 			if background && !s.cfg.Pool.NeedsBalancePoll(a, 5*time.Minute) {
 				return
 			}
-			if ok, _ := s.readBalance(a, true); ok {
+			if ok, _ := s.readBalance(ctx, a, true); ok {
 				queried.Store(true)
 			}
 		}(a, st.UID, delay)
 	}
 	wg.Wait()
-	if !background || queried.Load() {
+	if queried.Load() {
 		s.lastBalanceRefresh.Store(time.Now().UnixNano())
 	}
 }
@@ -870,8 +915,15 @@ func (s *Scheduler) beginBalance(ctx context.Context, a *auth.Auth, write bool) 
 	return nil
 }
 
-func (s *Scheduler) readBalance(a *auth.Auth, heal bool) (bool, error) {
-	if s.cfg.Upstream.OperationWait(a, upstream.OpBalance) > 0 {
+func (s *Scheduler) readBalance(ctx context.Context, a *auth.Auth, heal bool) (bool, error) {
+	if heal {
+		renewed, err := s.PrepareBalance(ctx, a)
+		if err != nil {
+			return false, err
+		}
+		heal = !renewed
+	} else if ctx.Err() != nil || !a.ActiveLogin() || s.cfg.Upstream.RefreshInProgress(a) || s.operationHeld(a, upstream.OpBalance) {
+		// A follow-up to a check-in never starts a new renewal.
 		return false, upstream.ErrMaintenancePaused
 	}
 	login := s.cfg.Pool.LoginAttempt(a)
@@ -881,9 +933,7 @@ func (s *Scheduler) readBalance(a *auth.Auth, heal bool) (bool, error) {
 	}
 	if err != nil {
 		log.Printf("balance realm=%s: request failed kind=%s", a.Realm(), upstream.RefreshDeadKind(err))
-		if heal && !upstream.MaintenanceStopped(err) {
-			s.noteBalanceAuthFailure(a, login, err)
-		}
+		s.noteBalanceAuthFailure(ctx, a, login, err, heal)
 		return false, err
 	}
 	if !s.canMaintain(a) {

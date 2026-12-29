@@ -41,7 +41,7 @@ func TestCNPackageSummaryMatchesOverview(t *testing.T) {
 					return nil, nil
 				}
 			})
-			a := &auth.Auth{UID: "test-cn"}
+			a := &auth.Auth{UID: "test-cn", AccessToken: "fixture", ExpiresAt: 9999999999}
 			packs, left, _, err := c.CreditPackages(a)
 			if err != nil || left != tc.want {
 				t.Fatalf("detail %d %v", left, err)

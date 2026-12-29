@@ -150,6 +150,9 @@ func (c *Client) Search(ctx context.Context, a *auth.Auth, query string, maxResu
 	if stop := c.beforeSend(a, OpSearch); stop != nil {
 		return nil, stop
 	}
+	if stop := c.checkAccessRequest(a, req); stop != nil {
+		return nil, stop
+	}
 	attempt := c.beginAttempt()
 	defer c.endAttempt()
 	out, err := c.doSearch(req)

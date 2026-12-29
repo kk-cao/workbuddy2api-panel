@@ -70,7 +70,7 @@ func TestBillingFallbackRefusal(t *testing.T) {
 					})
 					c.GlobalEnabled = true
 					c.BillingBaseGlobal = "https://global.example"
-					a := &auth.Auth{UID: "test", Domain: route.domain}
+					a := &auth.Auth{UID: "test", Domain: route.domain, AccessToken: "fixture", ExpiresAt: 9999999999}
 					var left, total int64
 					var err error
 					if op == "overview" {

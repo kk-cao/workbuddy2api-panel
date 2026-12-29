@@ -711,6 +711,12 @@ func (p *Panel) accountBalance(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "account not found")
 		return
 	}
+	if p.cfg.Scheduler != nil {
+		if _, err := p.cfg.Scheduler.PrepareBalance(r.Context(), a); err != nil {
+			writeErr(w, http.StatusConflict, "登录不可用或暂缓刷新，请检查账号状态")
+			return
+		}
+	}
 	login := p.cfg.Pool.LoginAttempt(a)
 	remain, total, expiring, earliestAt, earliestRemaining, buckets, err := p.cfg.Upstream.UserResourceSnapshot(a, p.expiringSoonWindow())
 	if err != nil {

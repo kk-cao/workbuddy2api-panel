@@ -2,14 +2,17 @@ package panel
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/scheduler"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/upstream"
 )
 
 // TestOverviewIncludesExpiryBuckets 钉住面板接线：池内写入的按日到期批次必须原样
@@ -17,12 +20,20 @@ import (
 // 同时钉住余额刷新节奏/时刻两个字段——前端据此标注「每 5 分钟刷新，x 分钟前更新」。
 func TestOverviewIncludesExpiryBuckets(t *testing.T) {
 	pl := pool.New("")
-	sch := scheduler.New(scheduler.Config{Pool: pl})
+	defer pl.Close()
+	cl := &http.Client{Transport: rotationTransport(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(first401BalanceSnapshot))}, nil
+	})}
+	sch := scheduler.New(scheduler.Config{Pool: pl, Upstream: &upstream.Client{HTTP: cl, BillingBaseCN: "https://example.invalid"}})
+	sch.RunBalanceRefreshNow()
+	if !sch.BalanceRefreshedAt().IsZero() {
+		t.Fatal("empty pool reported a fresh balance")
+	}
+	pl.Add(&auth.Auth{UID: "u1", Nickname: "n1", AccessToken: "fixture", ExpiresAt: time.Now().Add(time.Hour).Unix()})
+	sch.RunBalanceRefreshNow()
 	sch.SetBalanceInterval(5 * time.Minute)
-	sch.RunBalanceRefreshNow() // 空池 → 不打上游，只落完成时刻
 
 	p := New(Config{Version: "test", AdminKey: "fixture", Pool: pl, Scheduler: sch})
-	pl.Add(&auth.Auth{UID: "u1", Nickname: "n1"})
 	now := time.Now()
 	at1 := now.Add(24 * time.Hour)
 	at2 := now.Add(48 * time.Hour)

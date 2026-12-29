@@ -4,6 +4,7 @@ package scheduler
 // 不确定的换发结果都不能通过再次发送旧 RT 来确认。
 
 import (
+	"context"
 	"errors"
 	"log"
 	"time"
@@ -20,10 +21,67 @@ type authHealStamp struct {
 	gen uint64
 }
 
-func (s *Scheduler) noteBalanceAuthFailure(a *auth.Auth, login pool.LoginAttempt, probeErr error) {
+// PrepareBalance is shared by a balance sweep and the single-account button.
+// The result is true when the caller used its one opportunity to renew.
+func (s *Scheduler) PrepareBalance(ctx context.Context, a *auth.Auth) (bool, error) {
+	if ctx.Err() != nil || !s.canMaintain(a) || s.operationHeld(a, upstream.OpBalance) {
+		return false, upstream.ErrMaintenancePaused
+	}
+	if a.ActiveLogin() && !s.cfg.Upstream.RefreshInProgress(a) {
+		return false, nil
+	}
+	if err := s.renewExpiredForBalance(ctx, a); err != nil {
+		return false, err
+	}
+	if ctx.Err() != nil || !a.ActiveLogin() || !s.canMaintain(a) || s.operationHeld(a, upstream.OpBalance) {
+		return false, upstream.ErrMaintenancePaused
+	}
+	return true, nil
+}
+
+// An already expired bearer cannot validate the login.
+func (s *Scheduler) renewExpiredForBalance(ctx context.Context, a *auth.Auth) error {
+	if a.RefreshTokenValue() == "" || ctx.Err() != nil {
+		return upstream.ErrMaintenancePaused
+	}
+	job, leader := s.beginRenewal(ctx, a)
+	if !leader {
+		// A keepalive can finish while a manual balance read is waiting.
+		// Continue only after confirmed success and a fresh policy check by the caller.
+		if job != nil && job.renewed && ctx.Err() == nil {
+			return nil
+		}
+		return upstream.ErrMaintenancePaused
+	}
+	defer s.endRenewal(a, job)
+	if ctx.Err() != nil || !s.canMaintain(a) || !s.cfg.Pool.MaintenanceIdle(a) || s.operationHeld(a, upstream.OpRefresh) || s.operationHeld(a, upstream.OpBalance) {
+		return upstream.ErrMaintenancePaused
+	}
+	if a.ActiveLogin() && !s.cfg.Upstream.RefreshInProgress(a) {
+		return nil
+	}
+	login := s.cfg.Pool.LoginAttempt(a)
+	if !s.allowAuthHeal(login.UID, login.Gen) {
+		return upstream.ErrMaintenancePaused
+	}
+	did, err := s.cfg.Upstream.RefreshExpiredForBalance(ctx, a)
+	if err != nil {
+		if ctx.Err() == nil || !errors.Is(err, ctx.Err()) {
+			s.renewalFailure(a, login, err, false)
+		}
+		return err
+	}
+	if did && s.cfg.Pool.ClearSessionDeadForGen(login.UID, login.Gen) {
+		s.noteAuthHeal(login.UID, login.Gen)
+		job.renewed = true
+	}
+	return nil
+}
+
+func (s *Scheduler) noteBalanceAuthFailure(ctx context.Context, a *auth.Auth, login pool.LoginAttempt, probeErr error, allowRenewal bool) {
 	uid, credGen := login.UID, login.Gen
 	var ue *upstream.Error
-	if !errors.As(probeErr, &ue) || !upstream.IsAuthRejected(probeErr) {
+	if !errors.As(probeErr, &ue) || !upstream.IsAuthRejected(probeErr) || ue.SessionDenialHandled() {
 		return
 	}
 	if ue.Kind == upstream.ErrSessionDead || ue.Code == 12153 {
@@ -34,14 +92,20 @@ func (s *Scheduler) noteBalanceAuthFailure(a *auth.Auth, login pool.LoginAttempt
 	if ue.UnverifiedSession() && s.cfg.Pool.CheckDeniedSession(login, "", ue.RetryAfter) {
 		return
 	}
+	// A rejection is still evidence when the job has been cancelled or
+	// already exchanged credentials. Do not trigger a second renewal.
+	if !allowRenewal || ctx.Err() != nil || upstream.MaintenanceStopped(probeErr) {
+		s.cfg.Pool.HoldUnauthorized(login, ue.RetryAfter)
+		return
+	}
 	if a.RefreshTokenValue() == "" {
 		return
 	}
-	release := s.beginRenewal(a)
-	if release == nil {
+	job, leader := s.beginRenewal(ctx, a)
+	if !leader {
 		return
 	}
-	defer release()
+	defer s.endRenewal(a, job)
 	if !s.cfg.Pool.LoginCurrent(login) {
 		return
 	}
@@ -59,19 +123,20 @@ func (s *Scheduler) noteBalanceAuthFailure(a *auth.Auth, login pool.LoginAttempt
 		s.logAuthSkipOnce(uid, label)
 		return
 	}
-	if !s.canMaintain(a) || upstream.MaintenanceStopped(probeErr) || s.cfg.Upstream.OperationWait(a, upstream.OpRefresh) > 0 {
+	if ctx.Err() != nil || !s.canMaintain(a) || s.operationHeld(a, upstream.OpRefresh) {
 		return
 	}
 	if !s.cfg.Pool.LoginCurrent(login) {
 		return
 	}
-	rerr := s.cfg.Upstream.RefreshForBalance(a)
+	rerr := s.cfg.Upstream.RefreshForBalance(ctx, a)
 	if rerr != nil {
 		s.renewalFailure(a, login, rerr, true)
 		return
 	}
 	if s.cfg.Pool.ClearSessionDeadForGen(uid, credGen) {
 		s.noteAuthHeal(uid, credGen)
+		job.renewed = true
 		log.Printf("balance realm=%s: access renewed after authentication failure", label)
 	}
 }

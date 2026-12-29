@@ -43,7 +43,7 @@ func TestConcurrentMaintenanceOneSessionStrike(t *testing.T) {
 					wg.Go(s.RunKeepaliveNow)
 				}
 				wg.Go(func() {
-					s.noteBalanceAuthFailure(a, p.LoginAttempt(a), &upstream.Error{Status: 401, Kind: upstream.ErrClient})
+					s.noteBalanceAuthFailure(t.Context(), a, p.LoginAttempt(a), &upstream.Error{Status: 401, Kind: upstream.ErrClient}, true)
 				})
 				synctest.Wait()
 				close(hold)

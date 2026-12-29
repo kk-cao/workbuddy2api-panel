@@ -15,7 +15,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"time"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
 )
@@ -25,16 +24,20 @@ var errProfileIdentity = errors.New("profile uid mismatch")
 // FetchAccountProfile 拉取账号资料并返回最新昵称。uid 与凭证不一致时报错
 // （防串号）；业务/网络错误原样返回，调用方静默跳过即可。
 func (c *Client) FetchAccountProfile(a *auth.Auth) (string, error) {
-	return c.fetchAccountProfileWithTimeout(a, 0)
+	return c.fetchAccountProfile(context.Background(), a)
 }
 
-func (c *Client) fetchAccountProfileWithTimeout(a *auth.Auth, timeout time.Duration) (string, error) {
-	ctx := context.Background()
-	var cancel context.CancelFunc
-	if timeout > 0 {
-		ctx, cancel = context.WithTimeout(ctx, timeout)
-		defer cancel()
-	}
+// Only the exchange itself can check the new identity before the flight
+// completes. A simultaneous manual profile read is ordinary maintenance.
+type renewalProfileKey struct{}
+
+func (c *Client) fetchRenewedProfile(a *auth.Auth) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), refreshAccountTimeout)
+	defer cancel()
+	return c.fetchAccountProfile(context.WithValue(ctx, renewalProfileKey{}, true), a)
+}
+
+func (c *Client) fetchAccountProfile(ctx context.Context, a *auth.Auth) (string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.webBase(a)+"/console/account", nil)
 	if err != nil {
 		return "", err

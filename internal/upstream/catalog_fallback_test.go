@@ -29,7 +29,7 @@ func TestCatalogFallbackRefusal(t *testing.T) {
 				})
 				c.GlobalEnabled = true
 				c.ChatBaseGlobal = "https://global.example"
-				a := &auth.Auth{UID: "test", Domain: route.domain}
+				a := &auth.Auth{UID: "test", Domain: route.domain, AccessToken: "fixture", ExpiresAt: 9999999999}
 				if route.name == "global-enterprise" {
 					a.EnterpriseID = "test-org"
 				}
@@ -62,7 +62,7 @@ func TestCatalogCompatibilityFallback(t *testing.T) {
 			})
 			c.GlobalEnabled = true
 			c.ChatBaseGlobal = "https://global.example"
-			a := &auth.Auth{UID: "test", Domain: domain}
+			a := &auth.Auth{UID: "test", Domain: domain, AccessToken: "fixture", ExpiresAt: 9999999999}
 			var infos []ModelInfo
 			var err error
 			if a.Realm() == "cn" {

@@ -73,7 +73,7 @@ func healScheduler(t *testing.T, srvURL string, a *auth.Auth) *Scheduler {
 func TestBalanceProbe401RefreshSaysSessionDead(t *testing.T) {
 	f := &healFake{sessionDie: true}
 	srv := f.server(t)
-	a := &auth.Auth{UID: "u1", AccessToken: "at-old", RefreshToken: "rt-1", ExpiresAt: 1}
+	a := &auth.Auth{UID: "u1", AccessToken: "at-old", RefreshToken: "rt-1", ExpiresAt: time.Now().Add(2 * time.Minute).Unix()}
 	s := healScheduler(t, srv.URL, a)
 
 	for range pool.SessionDeadThreshold() {
@@ -88,7 +88,7 @@ func TestBalanceProbe401RefreshSaysSessionDead(t *testing.T) {
 func TestBalanceProbe401RefreshOKIsDegradedToken(t *testing.T) {
 	f := &healFake{}
 	srv := f.server(t)
-	a := &auth.Auth{UID: "u1", AccessToken: "at-old", RefreshToken: "rt-1", ExpiresAt: 1}
+	a := &auth.Auth{UID: "u1", AccessToken: "at-old", RefreshToken: "rt-1", ExpiresAt: time.Now().Add(2 * time.Minute).Unix()}
 	s := healScheduler(t, srv.URL, a)
 
 	s.RunBalanceRefreshNow()
@@ -123,7 +123,7 @@ func TestBalanceProbeNonAuthDoesNotRefresh(t *testing.T) {
 		&upstream.Error{Kind: upstream.ErrSoftRate, Status: http.StatusTooManyRequests, Msg: "429 rate limit"},
 		&upstream.Error{Kind: upstream.ErrClient, Status: http.StatusForbidden, Msg: "forbidden"},
 	} {
-		s.noteBalanceAuthFailure(a, s.cfg.Pool.LoginAttempt(a), err)
+		s.noteBalanceAuthFailure(t.Context(), a, s.cfg.Pool.LoginAttempt(a), err, true)
 	}
 	if f.refresh != 0 {
 		t.Fatalf("非 401 不该触发 refresh 求证，实际 %d 次", f.refresh)
@@ -165,7 +165,7 @@ func TestAuthHealBackoffOnlyOnSuccess(t *testing.T) {
 func TestBalanceProbe401SessionDeadLocalizedMessage(t *testing.T) {
 	f := &healFake{sessionDie: true, dieMsg: "会话已失效，请重新登录"}
 	srv := f.server(t)
-	a := &auth.Auth{UID: "u1", AccessToken: "at-old", RefreshToken: "rt-1", ExpiresAt: 1}
+	a := &auth.Auth{UID: "u1", AccessToken: "at-old", RefreshToken: "rt-1", ExpiresAt: time.Now().Add(2 * time.Minute).Unix()}
 	s := healScheduler(t, srv.URL, a)
 
 	for i := 0; i < pool.SessionDeadThreshold(); i++ {

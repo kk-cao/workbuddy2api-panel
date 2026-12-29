@@ -5,12 +5,30 @@ import (
 	"errors"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // BatchAccountFile keeps the original selection scope after scanning the
 // full directory for conflicting credentials.
 func BatchAccountFile(path string) bool {
 	return strings.HasPrefix(filepath.Base(path), "workbuddy-") && strings.HasSuffix(path, ".json")
+}
+
+// MatchesAccess checks the credential used to build an outgoing request
+// under the same lock as rotation. This is separate from refresh, which can
+// legitimately use an expired access token to obtain a fresh one.
+func (a *Auth) MatchesAccess(bearer string, requireExpiry bool) bool {
+	if a == nil {
+		return false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.LoginBlocked() || a.AccessToken == "" || strings.TrimSpace(a.AccessToken) != a.AccessToken || bearer != "Bearer "+a.AccessToken {
+		return false
+	}
+	// Standalone callers can supply an in-memory token without a lifetime.
+	// Managed logins and credentials backed by a file always need a known expiry.
+	return a.ExpiresAt > time.Now().Unix() || (a.ExpiresAt == 0 && !requireExpiry && a.FilePath == "")
 }
 
 // CheckDispatchSource is only for access-token requests. Refresh operations
