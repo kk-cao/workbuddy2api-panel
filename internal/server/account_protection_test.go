@@ -224,6 +224,9 @@ func TestRevocationAcrossServices(t *testing.T) {
 						t.Fatal("revoked refresh allowed search")
 					}
 				case "balance":
+					// An ordinary balance rejection can only initiate renewal
+					// near expiry, never against an otherwise long-lived login.
+					a.ExpiresAt = time.Now().Add(90 * time.Second).Unix()
 					s.RunBalanceRefreshNow()
 				}
 				st, _ := h.cfg.Pool.Status(a.UID)

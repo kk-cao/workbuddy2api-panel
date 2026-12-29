@@ -86,6 +86,12 @@ func TestMaintenanceRefusalStopsFollowups(t *testing.T) {
 					t.Fatalf("requests=%d allowed=%t", hits.Load(), h.AllowMaintenance(a))
 				}
 				st, _ := h.cfg.Pool.Status(a.UID)
+				if tc.name == "stop-auth" {
+					if !st.Cooling || st.Paused || st.Disabled || st.ConsecutiveFails != 1 || h.cfg.Pool.PickByUID(a.UID) != nil {
+						t.Fatal("401 did not put the active login on its first hold")
+					}
+					return
+				}
 				if st.Disabled != tc.disable || st.Cooling || st.CheckinDone || st.SessionDeadFails != 0 {
 					t.Fatalf("disabled=%t cooling=%t checked-in=%t session-dead=%d", st.Disabled, st.Cooling, st.CheckinDone, st.SessionDeadFails)
 				}

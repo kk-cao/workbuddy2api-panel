@@ -268,6 +268,31 @@ func sendCredential(client *http.Client, req *http.Request) (*http.Response, err
 	return local.Do(req)
 }
 
+// Bind background failures to the login that initiated the request. Never
+// reconstruct the login or its start time from the state at response time.
+type maintenanceAuthGuard func(*Error) bool
+
+func (c *Client) maintenanceGuard(a *auth.Auth, op string) maintenanceAuthGuard {
+	if a == nil {
+		return nil
+	}
+	if g, ok := c.Maintenance.(interface {
+		MaintenanceAuthGuard(*auth.Auth, string) func(*Error) bool
+	}); ok {
+		return g.MaintenanceAuthGuard(a, op)
+	}
+	return nil
+}
+
+func (g maintenanceAuthGuard) handle(err error) bool {
+	var ue *Error
+	if g == nil || !IsAuthRejected(err) || !errors.As(err, &ue) || ue.denialHandled || !g(ue) {
+		return false
+	}
+	ue.denialHandled, ue.NoRetry = true, true
+	return true
+}
+
 func (c *Client) maintenanceRequest(a *auth.Auth, req *http.Request) (*http.Response, authAttempt, error) {
 	if a != nil && a.CheckDispatchSource() != nil {
 		return nil, authAttempt{}, credentialChanged()
@@ -275,7 +300,15 @@ func (c *Client) maintenanceRequest(a *auth.Auth, req *http.Request) (*http.Resp
 	if !c.AllowMaintenance(a) || c.OperationWait(a, maintenanceOperation(req.URL.Path)) > 0 {
 		return nil, authAttempt{}, maintenancePaused()
 	}
+	var guard maintenanceAuthGuard
+	if a != nil && req.Header.Get("Authorization") != "" {
+		guard = c.maintenanceGuard(a, maintenanceOperation(req.URL.Path))
+		if guard != nil && req.Header.Get("Authorization") != "Bearer "+a.AccessTokenValue() {
+			return nil, authAttempt{}, credentialChanged()
+		}
+	}
 	attempt := c.beginAttempt()
+	attempt.guard = guard
 	defer c.endAttempt()
 	resp, err := sendCredential(c.httpClientFor(authUID(a)), req)
 	return resp, attempt, err
@@ -319,7 +352,21 @@ func sessionDenial(raw []byte) bool {
 	default:
 		return false
 	}
-	for _, k := range []string{"data", "accesstoken", "access_token", "refreshtoken", "refresh_token", "revoked", "success"} {
+	// A localized display string can accompany the two protocol fields.
+	// Reject conflicting success data, nested errors and duplicate fields.
+	if data := fields["data"]; len(data) != 0 && string(data) != "null" {
+		display, ok := loginsite.ProtocolObject(data)
+		var message string
+		if !ok || len(display) != 1 || json.Unmarshal(display["msg"], &message) != nil {
+			return false
+		}
+		switch strings.ToLower(strings.TrimRight(strings.TrimSpace(message), "。.")) {
+		case "登录态已失效，请重新登录", "会话已失效，请重新登录", "session expired or invalid":
+		default:
+			return false
+		}
+	}
+	for _, k := range []string{"accesstoken", "access_token", "refreshtoken", "refresh_token", "revoked", "success", "choices"} {
 		if v, ok := fields[k]; ok && string(v) != "null" {
 			return false
 		}
@@ -396,7 +443,7 @@ func (c *Client) maintenanceError(a *auth.Auth, attempt authAttempt, req *http.R
 	err := rpcFailure(resp, raw, readErr, env)
 	op := maintenanceOperation(req.URL.Path)
 	c.recordAuth(a, attempt, op, "http", resp.StatusCode, err)
-	if c.guardSessionDenial(a, req, err) {
+	if attempt.guard.handle(err) || c.guardSessionDenial(a, req, err) {
 		return err
 	}
 	ue := Refusal(err)

@@ -14,15 +14,22 @@ func TestGateway401FixedWindows(t *testing.T) {
 		defer p.Close()
 		a := &auth.Auth{UID: "test", AccessToken: "a", RefreshToken: "r"}
 		p.Add(a)
-		for i := 1; i <= defaultDegradeThreshold; i++ {
-			login := p.LoginAttempt(a)
-			p.NoteGateway401(login)
+		login := p.LoginAttempt(a)
+		p.NoteGateway401(login)
+		for i := 0; i < 12; i++ {
 			time.Sleep(4999 * time.Millisecond)
 			p.NoteGateway401(login)
-			if st, _ := p.Status(a.UID); st.ConsecutiveFails != i%defaultDegradeThreshold || st.DegradeUntil.After(time.Now()) != (i == defaultDegradeThreshold) {
-				t.Fatalf("window %d strikes=%d degraded=%v", i, st.ConsecutiveFails, st.DegradeUntil)
+			// Repeated observers during the *same* hold are not evidence
+			// of a second independently dispatched request.
+			p.NoteGateway401(p.LoginAttempt(a))
+			if st, _ := p.Status(a.UID); st.ConsecutiveFails != 1 || st.Paused || st.DegradeUntil.After(time.Now()) {
+				t.Fatalf("duplicate strike during hold %d", i)
 			}
 			time.Sleep(time.Millisecond)
+		}
+		p.NoteGateway401(p.LoginAttempt(a))
+		if st, _ := p.Status(a.UID); st.ConsecutiveFails != 2 || !st.LoginVerificationRequired || !st.Paused || st.Disabled {
+			t.Fatal("second independent refusal did not isolate this login")
 		}
 	})
 }

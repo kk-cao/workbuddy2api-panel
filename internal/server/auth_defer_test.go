@@ -52,13 +52,14 @@ func TestGatewayPageWithLongLivedLogin(t *testing.T) {
 				s.RunBalanceRefreshNow()
 				time.Sleep(2 * time.Hour)
 				s.RunKeepaliveNow()
-				if chat != 1 || balance != 1 || refresh != 0 || !p.RenewalProbeDeferred(a) {
+				// The first 401 cannot be tested by a background balance request.
+				if chat != 1 || balance != 0 || refresh != 0 || !p.RenewalProbeDeferred(a) {
 					t.Fatalf("chat=%d balance=%d forced=%d", chat, balance, refresh)
 				}
 				if st, _ := p.Status(a.UID); st.Paused || st.Disabled || st.RenewDead || st.UpstreamRestricted {
 					t.Error("gateway page was treated as conclusive")
 				}
-				if w := protectedChat(h, realm+":glm-5.2", "fresh-request", false, ""); w.Code != 200 || p.RenewalProbeDeferred(a) {
+				if w := protectedChat(h, realm+":glm-5.2", "fresh-request", false, ""); w.Code != 200 || p.RenewalProbeDeferred(a) || !p.CanMaintain(a) {
 					t.Error("independent success did not recover")
 				}
 			})

@@ -46,6 +46,8 @@ type authHistory struct {
 }
 
 type authAttempt struct {
+	// In-memory only. Only maintenance calls need a request-bound observer.
+	guard    maintenanceAuthGuard
 	started  time.Time
 	number   uint64
 	inFlight int64
@@ -54,7 +56,7 @@ type authAttempt struct {
 // Number actual transport invocations, including successes. A zero attempt
 // represents a local decision or an observation within an existing stream.
 func (c *Client) beginAttempt() authAttempt {
-	return authAttempt{time.Now().UTC(), c.history.attempts.Add(1), c.history.active.Add(1)}
+	return authAttempt{started: time.Now().UTC(), number: c.history.attempts.Add(1), inFlight: c.history.active.Add(1)}
 }
 
 func (c *Client) endAttempt() { c.history.active.Add(-1) }

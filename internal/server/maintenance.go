@@ -47,6 +47,22 @@ func (h *Handler) CheckDeniedSession(a *auth.Auth, bearer string, wait time.Dura
 	return p.CheckDeniedSession(login, bearer, wait) || !p.LoginCurrent(login)
 }
 
+// One response, one decision. Keep the ordinary near-expiry balance
+// renewal path, but never exchange a credential after a session denial.
+func (h *Handler) MaintenanceAuthGuard(a *auth.Auth, op string) func(*upstream.Error) bool {
+	login := h.cfg.Pool.LoginAttempt(a)
+	return func(e *upstream.Error) bool {
+		if !h.cfg.Pool.LoginCurrent(login) {
+			return true
+		}
+		if op == upstream.OpBalance && a.NeedsRefresh(auth.DefaultRefreshSkew) && !e.UnverifiedSession() && e.Kind != upstream.ErrSessionDead && e.Code != 12153 && !upstream.MaintenanceStopped(e) {
+			return false
+		}
+		h.stopAuth(login, e)
+		return true
+	}
+}
+
 func (h *Handler) MaintenanceRefused(a *auth.Auth, e *upstream.Error, restricted bool) {
 	if e != nil && e.Kind == upstream.ErrWafBlock {
 		h.wafIP.noteWaf(a.UID)
@@ -206,7 +222,7 @@ func (h *Handler) stopAuth(login pool.LoginAttempt, ue *upstream.Error) *upstrea
 		if upstream.IsGatewayPage401(ue) {
 			h.cfg.Pool.DeferRenewalProbe(login)
 		}
-		stop.Msg = "upstream authentication failed; dispatch temporarily paused"
+		stop.Msg = "upstream authentication failed; check login status before sending another request"
 	}
 	return &stop
 }

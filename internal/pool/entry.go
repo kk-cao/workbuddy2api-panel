@@ -274,7 +274,9 @@ type entry struct {
 	// credGen 凭证代次：新建或 RefreshToken/AccessToken 变更时自增，防旧凭证刷新结果跨代次污染新凭证。
 	credGen uint64
 	// 在同一代凭据上合并短时并发的网关 401。仅运行态，独立于明确的会话撤销。
-	gateway401Until time.Time
+	gateway401Until  time.Time
+	gateway401Access string               // digest separates in-place rotations during the merge window
+	firstDenials     map[string]time.Time // access digest -> first local 401 deadline
 	// renewDead 不可续期标记。已撤销凭据通过独立的 account_stops 恢复。
 	renewDead     bool
 	renewDeadKind string

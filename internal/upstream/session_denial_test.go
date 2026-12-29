@@ -17,6 +17,13 @@ func TestSessionDenialEnvelope(t *testing.T) {
 		incomplete, want bool
 	}{
 		{"exact", 401, exact, false, true},
+		{"localized", 401, `{"error":"invalid_token","data":{"msg":"登录态已失效，请重新登录"},"error_description":"session expired or invalid"}`, false, true},
+		{"english", 401, `{"error":"invalid_token","data":{"msg":"Session expired or invalid."},"error_description":"session expired or invalid"}`, false, true},
+		{"data-success", 401, `{"error":"invalid_token","data":{"msg":"success"},"error_description":"session expired or invalid"}`, false, false},
+		{"data-with-token", 401, `{"error":"invalid_token","data":{"msg":"登录态已失效，请重新登录","accessToken":"fixture"},"error_description":"session expired or invalid"}`, false, false},
+		{"duplicate-data-msg", 401, `{"error":"invalid_token","data":{"msg":"登录态已失效，请重新登录","MSG":"登录态已失效，请重新登录"},"error_description":"session expired or invalid"}`, false, false},
+		{"data-only", 401, `{"data":{"msg":"登录态已失效，请重新登录"}}`, false, false},
+		{"conflict-choices", 401, `{"error":"invalid_token","error_description":"session expired or invalid","choices":[]}`, false, false},
 		{"code", 401, `{"code":"401","error":"invalid_token","error_description":"Session expired or invalid"}`, false, true},
 		{"long", 401, `{"requestId":"` + strings.Repeat("x", 1400) + `","error":"invalid_token","error_description":"Session expired or invalid"}`, false, true},
 		{"duplicated", 401, `{"error":"invalid_token","ERROR":"invalid_token","error_description":"Session expired or invalid"}`, false, false},

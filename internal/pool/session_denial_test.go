@@ -75,8 +75,11 @@ func TestSessionDenialLifetime(t *testing.T) {
 				newer.Lock()
 				newer.ExpiresAt = time.Now().Add(time.Minute).Unix()
 				newer.Unlock()
-				if q.CheckDeniedSession(q.LoginAttempt(newer), "", 0) || !q.CanMaintain(newer) {
-					t.Fatal("normal near-expiry handling lost")
+				if !q.CanMaintain(newer) {
+					t.Fatal("normal expiry alone stopped login")
+				}
+				if !q.CheckDeniedSession(q.LoginAttempt(newer), "", 0) || q.CanMaintain(newer) {
+					t.Fatal("explicit session denial lost just before expiry")
 				}
 			})
 		})

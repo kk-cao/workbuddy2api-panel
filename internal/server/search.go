@@ -80,7 +80,8 @@ func (h *Handler) runSearch(ctx context.Context, query string, maxResults int, m
 		}
 		// 在途租约：与 chat 共用同一名额池。搜索也是真实上游调用，不占名额会让
 		// 搜索流量绕过 MaxInFlight 限流。
-		if !h.cfg.Pool.Acquire(acct.UID) {
+		lease := h.cfg.Pool.ReserveChat(acct)
+		if lease.Account == nil {
 			if !rotateBackoff(i, ctx) {
 				break
 			}
@@ -88,7 +89,7 @@ func (h *Handler) runSearch(ctx context.Context, query string, maxResults int, m
 		}
 		login, denied := h.prepareDispatch(ctx, acct)
 		if denied != nil {
-			h.cfg.Pool.Release(acct.UID)
+			lease.Release()
 			return nil, &searchFailure{status: denied.Status, msg: denied.Msg, stop: denied}
 		}
 
@@ -99,21 +100,26 @@ func (h *Handler) runSearch(ctx context.Context, query string, maxResults int, m
 		// meta 在循环外构造（会话头透传 + 轮级聚合键），此处直接复用：
 		// 同一次搜索的换号重试属于同一请求，必须复用同一组会话 ID。
 		if stop := h.BeforeSend(acct, upstream.OpSearch); stop != nil {
-			h.cfg.Pool.Release(acct.UID)
+			lease.Release()
 			return nil, &searchFailure{status: stop.Status, msg: stop.Msg, stop: stop}
 		}
 		out, serr := h.cfg.Upstream.Search(ctx, acct, query, maxResults, meta)
-		h.cfg.Pool.Release(acct.UID)
 		if serr == nil {
+			if ctx.Err() == nil {
+				h.cfg.Pool.NoteSearchSuccess(login)
+			}
+			lease.Release()
 			return out, nil
 		}
 		if upstream.IsAuthRejected(serr) {
 			var rejected *upstream.Error
 			if errors.As(serr, &rejected) {
 				stop := h.stopAuth(login, rejected)
+				lease.Release()
 				return nil, &searchFailure{status: stop.Status, msg: stop.Msg, stop: stop}
 			}
 		}
+		lease.Release()
 		if stop := h.stopOnRefusal(acct, upstream.OpSearch, serr); stop != nil {
 			if stop.Kind == upstream.ErrWafBlock {
 				h.applyErrorPolicy(login, stop.Kind, stop.Msg, "", stop)

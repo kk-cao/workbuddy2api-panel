@@ -9,6 +9,11 @@ import (
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
 )
 
+type guardedAuxiliaryStream struct {
+	io.ReadCloser
+	guard maintenanceAuthGuard
+}
+
 // CheckAuxiliaryStream consumes a bounded task reply. A request ID is
 // provisional until the stream ends: later frames can still refuse the task.
 func (c *Client) CheckAuxiliaryStream(a *auth.Auth, r io.Reader) (string, error) {
@@ -41,6 +46,11 @@ func (c *Client) CheckAuxiliaryStream(a *auth.Auth, r io.Reader) (string, error)
 					}
 				}
 				if frame != nil {
+					if src, ok := r.(*guardedAuxiliaryStream); ok && src.guard.handle(frame) {
+						c.ObserveFrame(a, frame)
+						frame.Msg = "task authentication failed"
+						return "", frame
+					}
 					return "", c.auxiliaryFrameFailure(a, frame)
 				}
 				seen = true

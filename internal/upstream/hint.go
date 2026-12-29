@@ -206,6 +206,8 @@ func FrameError(payload string) *Error {
 	}
 	if ue.Kind == ErrSessionDead {
 		ue.Status, ue.NoRetry = http.StatusUnauthorized, true
+	} else if sessionDenial([]byte(payload)) {
+		ue.Status, ue.Kind, ue.NoRetry, ue.unverifiedSession = http.StatusUnauthorized, ErrClient, true, true
 	}
 	ue.readChatPolicy(nil, []byte(payload))
 	return ue

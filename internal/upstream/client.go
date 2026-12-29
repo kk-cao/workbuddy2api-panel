@@ -1881,7 +1881,14 @@ func (c *Client) ChatStream(a *auth.Auth, body []byte, clientIP string, meta Cha
 	if !c.AllowMaintenance(a) || c.OperationWait(a, "tasks") > 0 {
 		return nil, 0, nil, maintenancePaused()
 	}
+	guard := c.maintenanceGuard(a, "tasks")
 	rc, status, respBody, err = c.ChatStreamContext(context.Background(), a, body, clientIP, meta)
+	if rc != nil && guard != nil {
+		rc = &guardedAuxiliaryStream{ReadCloser: rc, guard: guard}
+	}
+	if guard.handle(err) {
+		return
+	}
 	if e := Refusal(err); e != nil && !e.denialHandled && c.Maintenance != nil {
 		e.Operation = "tasks"
 		c.Maintenance.MaintenanceRefused(a, e, e.restricted)

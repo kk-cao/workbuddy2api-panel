@@ -187,6 +187,16 @@ func (c *Client) doSearch(req *http.Request) (*SearchOutcome, error) {
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return nil, fmt.Errorf("search response: %w", err)
 	}
+	// Empty JSON and unrelated objects are not evidence of authenticated
+	// search. The upstream may omit the array for an explicit zero count.
+	if out.Results == nil {
+		var zero struct {
+			Total *int `json:"total_results"`
+		}
+		if strings.TrimSpace(out.Query) == "" || json.Unmarshal(raw, &zero) != nil || zero.Total == nil || *zero.Total != 0 {
+			return nil, &Error{Status: http.StatusBadGateway, Kind: ErrClient, NoRetry: true, LocalStop: true, Msg: "unconfirmed search response"}
+		}
+	}
 	// results 恒输出为数组（nil 会让 JSON 变成 null，调用方还要判空）。
 	if out.Results == nil {
 		out.Results = []SearchResult{}

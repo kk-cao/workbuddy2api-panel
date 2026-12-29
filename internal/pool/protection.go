@@ -18,9 +18,15 @@ const (
 // Retain only digests when credentials are removed. Re-importing the same
 // account or token is not evidence that an upstream decision has changed.
 type accountStop struct {
-	Restricted    bool            `json:"restricted,omitempty"`
-	Revoked       map[string]bool `json:"revoked,omitempty"`
-	SessionChecks map[string]bool `json:"session_checks,omitempty"`
+	// An explicit server deadline still applies if an account was absent
+	// during a rescan, even when a different credential is later supplied.
+	UpstreamUntil time.Time `json:"upstream_until,omitzero"`
+	// Keyed by access digest. A first rejection survives removal and restart,
+	// but never follows a different login. The time is the initial local hold.
+	FirstDenials  map[string]time.Time `json:"first_denials,omitempty"`
+	Restricted    bool                 `json:"restricted,omitempty"`
+	Revoked       map[string]bool      `json:"revoked,omitempty"`
+	SessionChecks map[string]bool      `json:"session_checks,omitempty"`
 }
 
 func stopKey(s string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(s))) }
@@ -41,6 +47,22 @@ func (p *Pool) setRestrictionLocked(uid string) {
 	p.stops[key] = stop
 }
 
+func (p *Pool) rememberWaitLocked(e *entry) {
+	if !e.upstreamUntil.After(time.Now()) {
+		return
+	}
+	if p.stops == nil {
+		p.stops = make(map[string]accountStop)
+	}
+	key := stopKey(e.a.UID)
+	stop := p.stops[key]
+	if e.upstreamUntil.After(stop.UpstreamUntil) {
+		stop.UpstreamUntil = e.upstreamUntil
+		p.stops[key] = stop
+		p.dirty.Store(true)
+	}
+}
+
 func (p *Pool) restoreStopLocked(a *auth.Auth) {
 	if len(p.stops) == 0 {
 		return
@@ -48,6 +70,13 @@ func (p *Pool) restoreStopLocked(a *auth.Auth) {
 	e := p.byUID[a.UID]
 	stop := p.stops[stopKey(a.UID)]
 	e.sessionChecks = stop.SessionChecks
+	e.firstDenials = stop.FirstDenials
+	if now := time.Now(); stop.UpstreamUntil.After(now) && stop.UpstreamUntil.After(e.upstreamUntil) {
+		e.upstreamUntil = stop.UpstreamUntil
+		e.enforceDeadline(now)
+		p.dirty.Store(true)
+	}
+
 	if stop.Restricted {
 		e.restricted, e.disabled, e.reason = true, true, restrictedReason
 	}
@@ -73,19 +102,23 @@ func (e *entry) credentialPaused() bool {
 		len(e.sessionChecks) > 0 && e.sessionChecks[stopKey(e.a.AccessTokenValue())]
 }
 
-// CheckDeniedSession pauses just this access credential if the upstream
-// explicitly rejects it well before normal renewal. Late replies cannot block
-// a replacement. A normal near-expiry exchange keeps its existing rules.
+// CheckDeniedSession stops a confirmed session refusal even near expiry.
+// An ordinary access-token expiry is not this signal.
 func (p *Pool) CheckDeniedSession(login LoginAttempt, bearer string, wait time.Duration) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	e := p.byUID[login.UID]
 	if login.access == "" || (bearer != "" && bearer != "Bearer "+login.access) || !e.matchesLogin(login) ||
-		e.protected() || e.a.NeedsRefresh(auth.DefaultRefreshSkew) {
+		e.protected() {
 		return false
 	}
-	// Keep checks independent of transient account-directory scans. Only the
-	// previously rejected access credential is held, never a new one.
+	p.isolateLoginLocked(e, login, wait)
+	return true
+}
+
+// Keep the stop separate from a ban or revoked refresh credential. Persist
+// it before releasing queued requests so a restart cannot clear the stop.
+func (p *Pool) isolateLoginLocked(e *entry, login LoginAttempt, wait time.Duration) {
 	if p.stops == nil {
 		p.stops = make(map[string]accountStop)
 	}
@@ -96,6 +129,7 @@ func (p *Pool) CheckDeniedSession(login LoginAttempt, bearer string, wait time.D
 	}
 	key := stopKey(login.access)
 	changed := !stop.SessionChecks[key]
+	delete(stop.FirstDenials, key)
 	stop.SessionChecks[key] = true
 	p.stops[id] = stop
 	e.sessionChecks = stop.SessionChecks
@@ -105,10 +139,10 @@ func (p *Pool) CheckDeniedSession(login LoginAttempt, bearer string, wait time.D
 		changed = true
 	}
 	if changed {
+		p.stopQueuedLocked(e)
 		p.dirty.Store(true)
 		p.saveLocked()
 	}
-	return true
 }
 
 // StopRenewal consumes one physical result. A still-live access token is
@@ -122,6 +156,9 @@ func (p *Pool) StopRenewal(login LoginAttempt, kind string, accessRejected bool)
 		return
 	}
 	e.verifyLogin = true
+	if login.access != "" {
+		p.isolateLoginLocked(e, login, 0)
+	}
 	if kind != "unverified" {
 		e.renewDead, e.renewDeadKind = true, kind
 		if accessRejected || !e.a.ActiveLogin() || e.sessionDeadFails > 0 {

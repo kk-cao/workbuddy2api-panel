@@ -544,7 +544,7 @@ func (c *Client) DesktopChatWithExpert(a *auth.Auth, expertID string) (conversat
 		env, _, _ := decodeMaintenanceEnvelope(b)
 		return "", "", c.maintenanceError(a, attempt, req, resp, b, readErr, env)
 	}
-	id, err := c.CheckAuxiliaryStream(a, resp.Body)
+	id, err := c.CheckAuxiliaryStream(a, &guardedAuxiliaryStream{ReadCloser: resp.Body, guard: attempt.guard})
 	if err != nil {
 		return "", "", err
 	}

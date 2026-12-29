@@ -32,6 +32,9 @@ func TestAuthEvidenceTimeline(t *testing.T) {
 					calls := 0
 					tx := roundTripFunc(func(r *http.Request) (*http.Response, error) {
 						calls++
+						if calls == 2 && strings.HasSuffix(r.URL.Path, "/chat/completions") {
+							return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(sseOK))}, nil
+						}
 						body := "<html>Unauthorized SECRET</html>"
 						if strings.HasSuffix(r.URL.Path, "/token/refresh") {
 							body = tc.body
@@ -60,7 +63,15 @@ func TestAuthEvidenceTimeline(t *testing.T) {
 					if calls != 1 {
 						t.Error("login hold ignored")
 					}
-					time.Sleep(18 * time.Minute)
+					time.Sleep(2 * time.Minute)
+					s.RunBalanceRefreshNow()
+					if calls != 1 {
+						t.Fatal("unproven login reached background")
+					}
+					if w := protectedChat(h, realm+":glm-5.2", "fresh-user-call", false, ""); w.Code != 200 || calls != 2 {
+						t.Fatal("failed to re-establish the login")
+					}
+					time.Sleep(16 * time.Minute)
 					s.RunBalanceRefreshNow()
 					time.Sleep(2 * time.Hour)
 					s.RunBalanceRefreshNow()
@@ -70,11 +81,11 @@ func TestAuthEvidenceTimeline(t *testing.T) {
 					if strings.Contains(string(raw), "SECRET") || strings.Contains(string(raw), "Unauthorized") || strings.Contains(string(raw), "refresh token") {
 						t.Fatal("unredacted diagnostic")
 					}
-					if calls != 3 || len(events) != 3 || events[0].Operation != "chat" || events[1].Operation != "balance" || events[2].Operation != "refresh" || events[2].Source != "balance" || events[2].Result != tc.result {
+					if calls != 4 || len(events) != 3 || events[0].Operation != "chat" || events[1].Operation != "balance" || events[2].Operation != "refresh" || events[2].Source != "balance" || events[2].Result != tc.result {
 						t.Fatalf("unexpected timeline: calls=%d events=%s", calls, raw)
 					}
 					for i, event := range events {
-						if event.Region != realm || event.HTTP != 401 || event.Sequence != uint64(i+1) || event.Attempt != uint64(i+1) || event.Account == "" || event.Account != events[0].Account || event.InFlight != 1 || event.Observed.Before(event.Started) {
+						if event.Region != realm || event.HTTP != 401 || event.Sequence != uint64(i+1) || event.Attempt != []uint64{1, 3, 4}[i] || event.Account == "" || event.Account != events[0].Account || event.InFlight != 1 || event.Observed.Before(event.Started) {
 							t.Fatalf("bad evidence: %s", raw)
 						}
 					}

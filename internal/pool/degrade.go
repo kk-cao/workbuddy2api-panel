@@ -52,13 +52,55 @@ func (p *Pool) DisableSession(login LoginAttempt) {
 	}
 }
 
-// A rolling stream of 401s must not keep sending while we merge strikes.
-// Store the local pause with the other short, persisted operation holds.
+// Keep the local 60-second hold separate from an explicit server deadline.
+// A first rejection is also recorded by access digest until real recovery.
 const loginHoldKey = "login_denied"
 const renewalProbeKey = "renewal_probe"
 const loginHold = time.Minute
 
-func (e *entry) loginUntil() time.Time { return e.operationHolds[loginHoldKey] }
+// Responses already in flight before the first rejection cannot begin
+// another wave or prove recovery, even if they arrive much later.
+func (e *entry) lateAuthResult(login LoginAttempt) bool {
+	return login.started.Before(e.gateway401Until) && e.gateway401Access == stopKey(login.access)
+}
+
+// A past deadline still limits this credential to a single foreground
+// request until a genuine success. It follows the credential across reloads.
+func (e *entry) firstDenialDeadline() time.Time {
+	if len(e.firstDenials) == 0 {
+		return time.Time{}
+	}
+	return e.firstDenials[stopKey(e.a.AccessTokenValue())]
+}
+
+func (e *entry) loginUntil() time.Time {
+	if len(e.firstDenials) != 0 {
+		key := stopKey(e.a.AccessTokenValue())
+		if !e.sessionChecks[key] {
+			return e.firstDenials[key]
+		}
+	}
+	return e.operationHolds[loginHoldKey]
+}
+
+func (p *Pool) firstDenialLocked(e *entry, login LoginAttempt, deadline time.Time) {
+	if login.access == "" {
+		return
+	}
+	if p.stops == nil {
+		p.stops = make(map[string]accountStop)
+	}
+	id := stopKey(login.UID)
+	stop := p.stops[id]
+	if stop.FirstDenials == nil {
+		stop.FirstDenials = make(map[string]time.Time)
+	}
+	stop.FirstDenials[stopKey(login.access)] = deadline
+	p.stops[id] = stop
+	e.firstDenials = stop.FirstDenials
+	p.dirty.Store(true)
+	p.saveLocked()
+}
 
 func (p *Pool) NoteGateway401(login LoginAttempt) {
 	p.HoldUnauthorized(login, 0)
@@ -107,17 +149,25 @@ func (p *Pool) HoldUnauthorized(login LoginAttempt, wait time.Duration) time.Dur
 	// Compare when the attempt began with the first observed denial. An
 	// already-running request can finish long after both clocks expire.
 	// Its server-specified deadline above remains authoritative.
-	p.stopQueuedLocked(e)
-	if !e.disabled && !e.paused && !login.started.Before(e.gateway401Until) {
-		if !now.Before(e.loginUntil()) {
+	first := e.firstDenialDeadline()
+	if !e.disabled && !e.lateAuthResult(login) && !login.started.Before(first) && (e.verifyLogin || !e.credentialPaused()) {
+		e.gateway401Until = now.Add(5 * time.Second)
+		e.gateway401Access = stopKey(login.access)
+		p.noteFailureLocked(e, now)
+		// A shared failed refresh may already be isolated. Count its single
+		// physical result without downgrading the existing stop to a first hold.
+		if !e.verifyLogin {
 			if e.operationHolds == nil {
-				e.operationHolds = map[string]time.Time{}
+				e.operationHolds = make(map[string]time.Time)
 			}
 			e.operationHolds[loginHoldKey] = now.Add(loginHold)
-			p.dirty.Store(true)
+			if first.IsZero() {
+				p.stopQueuedLocked(e)
+				p.firstDenialLocked(e, login, e.operationHolds[loginHoldKey])
+			} else {
+				p.isolateLoginLocked(e, login, wait)
+			}
 		}
-		e.gateway401Until = now.Add(5 * time.Second)
-		p.noteFailureLocked(e, now)
 	}
 	return max(0, e.loginUntil().Sub(now), e.upstreamUntil.Sub(now), e.degradeUntil.Sub(now))
 }

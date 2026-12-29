@@ -284,14 +284,58 @@ func (p *Pool) NoteSuccess(uid string) {
 // A successful request started before an auth failure is not proof that
 // the current login has recovered. Never clear a newer failure or stop.
 func (p *Pool) NoteLoginSuccess(login LoginAttempt) bool {
+	return p.NoteLoginResult(login, true)
+}
+
+// An interrupted stream may retain the normal usage accounting, but
+// cannot clear evidence that a login needs a successful foreground call.
+func (p *Pool) NoteLoginResult(login LoginAttempt, complete bool) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	e := p.byUID[login.UID]
-	if !e.matchesLogin(login) || login.started.Before(e.gateway401Until) || e.disabled || e.credentialPaused() {
+	if !e.matchesLogin(login) || e.lateAuthResult(login) || e.disabled || e.credentialPaused() {
+		return false
+	}
+	if first := e.firstDenialDeadline(); !first.IsZero() && (!complete || login.started.Before(first)) {
 		return false
 	}
 	p.noteSuccessLocked(e)
+	p.clearFirstDenialLocked(e, login)
 	return true
+}
+
+func (p *Pool) clearFirstDenialLocked(e *entry, login LoginAttempt) {
+	if len(e.firstDenials) == 0 {
+		return
+	}
+	key := stopKey(login.access)
+	if _, ok := e.firstDenials[key]; !ok {
+		return
+	}
+	delete(e.firstDenials, key)
+	id := stopKey(login.UID)
+	if stop := p.stops[id]; len(stop.FirstDenials) == 0 && len(stop.SessionChecks) == 0 && len(stop.Revoked) == 0 && !stop.Restricted && !stop.UpstreamUntil.After(time.Now()) {
+		delete(p.stops, id)
+	}
+	delete(e.operationHolds, loginHoldKey)
+	delete(e.operationHolds, renewalProbeKey)
+	// Persist only the recovery transition immediately. Normal successful
+	// requests still share the regular pooled flush.
+	p.saveLocked()
+}
+
+// A complete search is authenticated foreground traffic but not a chat.
+func (p *Pool) NoteSearchSuccess(login LoginAttempt) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e := p.byUID[login.UID]
+	if !e.matchesLogin(login) || e.disabled || e.credentialPaused() || e.lateAuthResult(login) || login.started.Before(e.firstDenialDeadline()) {
+		return
+	}
+	if !e.firstDenialDeadline().IsZero() {
+		e.consecutiveFails = 0
+		p.clearFirstDenialLocked(e, login)
+	}
 }
 
 func (p *Pool) noteSuccessLocked(e *entry) {

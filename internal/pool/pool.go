@@ -331,8 +331,11 @@ func (p *Pool) SetMaxInFlightGlobal(n int) {
 }
 
 // inFlightLimit 报告账号的生效在途上限（global 分档优先，回落 maxInFlight）；
-// 0 = 不限。调用方需已持 p.mu（或快照过 limit，见 Acquire）。
+// 0 = 不限。首次鉴权拒绝后的登录临时限为单并发。调用方持 p.mu。
 func (p *Pool) inFlightLimit(e *entry) int {
+	if !e.firstDenialDeadline().IsZero() {
+		return 1
+	}
 	if p.maxInFlightGlobal > 0 && e.a.Realm() == "global" {
 		return p.maxInFlightGlobal
 	}
@@ -420,6 +423,7 @@ func (p *Pool) SyncToDir(auths []*auth.Auth) {
 	changed := false
 	for uid := range p.byUID {
 		if !seen[uid] {
+			p.rememberWaitLocked(p.byUID[uid])
 			delete(p.byUID, uid)
 			changed = true
 		}
@@ -440,6 +444,7 @@ func (p *Pool) Remove(uid string) *auth.Auth {
 		return nil
 	}
 	p.stopQueuedLocked(e)
+	p.rememberWaitLocked(e)
 	delete(p.byUID, uid)
 	p.dirty.Store(true)
 	p.saveLocked()

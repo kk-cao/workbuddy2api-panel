@@ -56,7 +56,8 @@ func (p *Pool) NeedsBalancePoll(a *auth.Auth, freshness time.Duration) bool {
 
 // CanMaintain checks live state, not the snapshot captured when work was queued.
 // A credit deficit alone is recoverable by check-in and balance reconciliation.
-// No maintenance request may use a removed or replaced credential.
+// No maintenance request may use a removed or replaced credential, or
+// start another probe while a foreground recovery is outstanding.
 func (p *Pool) CanMaintain(a *auth.Auth) bool {
 	if a == nil {
 		return false
@@ -65,7 +66,7 @@ func (p *Pool) CanMaintain(a *auth.Auth) bool {
 	defer p.mu.RUnlock()
 	e := p.byUID[a.UID]
 	now := time.Now()
-	if e == nil || e.a != a || e.disabled || e.paused || e.regionDisabled() || e.credentialPaused() || e.renewDead || now.Before(e.loginUntil()) || now.Before(e.maintenanceUntil) || now.Before(e.upstreamUntil) ||
+	if e == nil || e.a != a || e.disabled || e.paused || e.regionDisabled() || e.credentialPaused() || e.renewDead || !e.firstDenialDeadline().IsZero() || now.Before(e.loginUntil()) || now.Before(e.maintenanceUntil) || now.Before(e.upstreamUntil) ||
 		now.Before(e.breakerUntil) || now.Before(e.degradeUntil) ||
 		(e.coolKind != CoolHard && now.Before(e.until)) {
 		return false
@@ -115,6 +116,9 @@ func (p *Pool) OperationWait(a *auth.Auth, op string) time.Duration {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	if e := p.byUID[a.UID]; e != nil && e.a == a {
+		if op == loginHoldKey {
+			return max(0, time.Until(e.loginUntil()))
+		}
 		return max(0, time.Until(e.operationHolds[op]))
 	}
 	return 0

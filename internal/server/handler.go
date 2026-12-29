@@ -1495,7 +1495,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					// 客户端主动断连：上游帧无恙，账号健康——账号侧照常记成功，
 					// 请求日志归为 Interrupted（人已走，未完成）。
 					st.outcome = reqlog.OutcomeInterrupted
-					if h.cfg.Pool.NoteLoginSuccess(login) {
+					if h.cfg.Pool.NoteLoginResult(login, st.outcome == reqlog.OutcomeSuccess) {
 						h.cfg.Pool.BlockModelClear(acct.UID, bareModel)
 						if sessKey != "" && h.cfg.Session != nil {
 							h.cfg.Session.Bind(sessKey, acct.UID)
@@ -1543,7 +1543,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				} else {
 					st.outcome = reqlog.OutcomeSuccess
 				}
-				if h.cfg.Pool.NoteLoginSuccess(login) {
+				if h.cfg.Pool.NoteLoginResult(login, st.outcome == reqlog.OutcomeSuccess) {
 					// 11102 负缓存清命：该账号该模型实测成功，立即解除避让（不必等 TTL 到期）。
 					// BlockModelClear 按 "11102" reason 前缀识别，只清 11102 条目、不碰 6004 独立冷却。
 					h.cfg.Pool.BlockModelClear(acct.UID, bareModel)
@@ -1704,7 +1704,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			sigTap.Finish()
 		}
 		// 非流式同理：聚合成功（无 error 帧、非空流）才算这一跳成功，事后才记成功/绑粘性。
-		if h.cfg.Pool.NoteLoginSuccess(login) {
+		if h.cfg.Pool.NoteLoginResult(login, st.outcome == reqlog.OutcomeSuccess) {
 			h.cfg.Pool.BlockModelClear(acct.UID, bareModel)
 			if sessKey != "" && h.cfg.Session != nil {
 				h.cfg.Session.Bind(sessKey, acct.UID)
