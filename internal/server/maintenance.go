@@ -21,7 +21,7 @@ func (h *Handler) AllowMaintenance(a *auth.Auth) bool {
 		return false
 	}
 	_, paused := h.restrict.paused(a.Realm())
-	return !paused
+	return !paused && h.cfg.Pool.SessionLossWait(a.Realm()) == 0
 }
 
 // Realm() falls back to CN when Global is off. Never send a stored Global
@@ -54,6 +54,14 @@ func (h *Handler) MaintenanceAuthGuard(a *auth.Auth, op string) func(*upstream.E
 	return func(e *upstream.Error) bool {
 		if !h.cfg.Pool.LoginCurrent(login) {
 			return true
+		}
+		if op == upstream.OpRefresh {
+			// The exchange leader owns revocation and persistence. Count the
+			// actual denial here, before waiting callers see the shared error.
+			if e.Code == 12153 {
+				h.cfg.Pool.NoteSessionLoss(login)
+			}
+			return false
 		}
 		if op == upstream.OpBalance && a.NeedsRefresh(auth.DefaultRefreshSkew) && !e.UnverifiedSession() && e.Kind != upstream.ErrSessionDead && e.Code != 12153 && !upstream.MaintenanceStopped(e) {
 			return false
@@ -214,6 +222,9 @@ func (h *Handler) stopAuth(login pool.LoginAttempt, ue *upstream.Error) *upstrea
 	stop.NoRetry = true
 	stop.Status = http.StatusServiceUnavailable
 	if ue.Kind == upstream.ErrSessionDead || ue.Code == 12153 {
+		if ue.Code == 12153 && ue.Operation != upstream.OpRefresh && upstream.IsAuthRejected(ue) {
+			h.cfg.Pool.NoteSessionLoss(login)
+		}
 		h.cfg.Pool.DisableSession(login)
 		stop.Kind = upstream.ErrSessionDead
 		stop.Msg = "upstream session is no longer valid; check account status"
@@ -269,12 +280,10 @@ func (h *Handler) BeforeSend(a *auth.Auth, op string) *upstream.Error {
 	if h.globalCredentialBlocked(a) {
 		return &upstream.Error{Status: 403, Kind: upstream.ErrClient, Msg: "global access is disabled", NoRetry: true, LocalStop: true}
 	}
-	wait := h.wafIP.remaining()
-	if wait == 0 {
-		wait, _ = h.restrict.paused(a.Realm())
-	}
-	if wait == 0 && op != "" {
-		wait = h.OperationWait(a, op)
+	wait, _ := h.restrict.paused(a.Realm())
+	wait = max(wait, h.wafIP.remaining(), h.cfg.Pool.SessionLossWait(a.Realm()))
+	if op != "" {
+		wait = max(wait, h.OperationWait(a, op))
 	}
 	if wait > 0 {
 		return &upstream.Error{Status: 503, Kind: upstream.ErrClient, Msg: "dispatch temporarily paused", NoRetry: true, LocalStop: true, RetryAfter: wait}

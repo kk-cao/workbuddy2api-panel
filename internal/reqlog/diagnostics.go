@@ -58,7 +58,7 @@ func Problem(e Event, code string) string {
 		return "model"
 	case "bad_params", "empty_content", "tool_mismatch", "model_param_invalid", "prompt_too_long", "image_invalid", "invalid_request", "content_blocked", "client":
 		return "request"
-	case "pool_busy", "no_healthy_account", "invalid_api_key", "upstream_restriction_hold", "request_in_progress", "tool_replay_blocked", "tool_result_unknown", "tool_review_limit", "request_history_busy", "retry_budget_exhausted", "upstream_cooldown", "upstream_retry_forbidden":
+	case "session_dead_circuit_open", "pool_busy", "no_healthy_account", "invalid_api_key", "upstream_restriction_hold", "request_in_progress", "tool_replay_blocked", "tool_result_unknown", "tool_review_limit", "request_history_busy", "retry_budget_exhausted", "upstream_cooldown", "upstream_retry_forbidden":
 		return "gateway"
 	case "upstream_timeout", "upstream_stream_interrupted", "upstream_busy", "upstream_parse", "server", "waf_block", "channel_refused":
 		return "upstream"

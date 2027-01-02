@@ -280,7 +280,7 @@ func validAuthEvent(e AuthEvent) bool {
 		return false
 	}
 	switch e.Code {
-	case 0, 401, 403, 429, 6004, 10001, 11128, 11140, 11158, 12153, 14024:
+	case 0, 401, 403, 429, 6004, 6023, 10001, 11128, 11140, 11158, 12153, 14024:
 	default:
 		return false
 	}

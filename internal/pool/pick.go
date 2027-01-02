@@ -60,6 +60,11 @@ func (p *Pool) pickLocked(tried map[string]bool, reqModel, realm string) *auth.A
 	floorBlocked := func(e *entry) bool { return p.floorBlockedForRealmModel(e, reqModel, realm, now) }
 	var cands, exclusiveHeld []*entry
 	for uid, e := range p.byUID {
+		// Search has no explicit region. Filter held regions before drawing
+		// an account, without spending a retry or issuing a probe.
+		if now.Before(p.lossLocked(e.a.Realm()).until) {
+			continue
+		}
 		if tried != nil && tried[uid] {
 			continue
 		}

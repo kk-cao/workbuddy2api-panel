@@ -958,6 +958,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 			}
+			if wait := h.cfg.Pool.SessionLossWait(pickRealm); wait > 0 {
+				dispatchRefusal{503, "session_dead_circuit_open", "Dispatch paused after multiple session losses.", wait}.reply(w, st)
+				return
+			}
 			if rem, paused := h.restrict.paused(pickRealm); paused {
 				writeRestrictionHoldError(w, rem)
 				st.status = http.StatusServiceUnavailable
@@ -1967,23 +1971,39 @@ func (h *Handler) applyErrorPolicy(login pool.LoginAttempt, kind upstream.ErrKin
 	case upstream.ErrSoftRate:
 		d := h.softCooldown()
 		resetAt, hasReset := upstream.ParseRateReset(body)
+		if hasReset && !resetAt.After(time.Now()) {
+			resetAt, hasReset = time.Time{}, false
+		}
 		if uerr != nil && uerr.RetryAfter > 0 && hasReset {
 			if deadline := time.Now().Add(uerr.RetryAfter); deadline.After(resetAt) {
 				resetAt = deadline
 			}
 		}
-		if upstream.IsModelPoolLimit(body) && model != "" {
-			// 14024 模型池限流：无论有无重置时间均走模型级冷却，避免误伤该账号其他模型。
+		// The incident recorder has already processed gateway-wide headers.
+		// A body deadline additionally informs this caller and this account.
+		if hasReset && uerr != nil {
+			// Adding a deadline must not turn a terminal 429 into a retry.
+			if uerr.RetryAfter == 0 {
+				uerr.NoRetry = true
+			}
+			uerr.RetryAfter = max(uerr.RetryAfter, time.Until(resetAt))
+		}
+		merged := upstream.IsMergedModelLimit(body)
+		if model != "" && (merged || upstream.IsModelPoolLimit(body)) {
+			reason := "14024 model pool limit"
+			if merged {
+				reason = "6023 model rate limit"
+			}
 			until := resetAt
 			if !hasReset {
 				if uerr != nil && uerr.RetryAfter > 0 {
 					until = time.Now().Add(uerr.RetryAfter)
 				} else {
-					h.cfg.Pool.ModelBackoff(uid, model, d, "14024 model pool limit")
+					h.cfg.Pool.ModelBackoff(uid, model, d, reason)
 					return
 				}
 			}
-			h.cfg.Pool.CooldownSoftForModel(uid, d, until, model, "14024 model pool limit")
+			h.cfg.Pool.CooldownSoftForModel(uid, d, until, model, reason)
 			return
 		}
 		// 统一对齐上游重置时间：只要 body 带「将在 … 重置」，无论业务 code 是

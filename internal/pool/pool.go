@@ -13,6 +13,7 @@ import (
 
 type Pool struct {
 	cnWaiters, globalWaiters chatWaiters
+	cnLoss, globalLoss       sessionLoss
 
 	stops       map[string]accountStop
 	routeHolds  map[string]RouteHold

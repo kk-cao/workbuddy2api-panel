@@ -200,7 +200,7 @@ func FrameError(payload string) *Error {
 			ue.Status, ue.Kind, ue.NoRetry = http.StatusUnauthorized, ErrSessionDead, true
 		case 403:
 			ue.Status, ue.NoRetry = http.StatusForbidden, true
-		case 429:
+		case 429, 6023:
 			ue.Status, ue.Kind, ue.NoRetry = http.StatusTooManyRequests, ErrSoftRate, true
 		}
 	}

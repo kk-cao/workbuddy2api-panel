@@ -296,11 +296,11 @@ func IsModelPoolLimit(body string) bool {
 	return hasBusinessCode(body, codeUsageLimitModelPool)
 }
 
-// IsModelRateLimit 报告 body 是否明确指向模型级限流（业务 code 6004 或模型池限额 14024）。
+// IsModelRateLimit 报告 body 是否明确指向模型级限流（6004、6023 或 14024）。
 // 用于区分"账号级软限流"（按账号冷却）与"模型级用量限流"（切模型即可用）。
 func IsModelRateLimit(body string) bool {
 	// `"code":6004` / `"code": 6004` / `"code":"6004"` 均可命中（JSON 空格容差）。
-	return reModelRateLimit.MatchString(body) || IsModelPoolLimit(body)
+	return reModelRateLimit.MatchString(body) || IsModelPoolLimit(body) || IsMergedModelLimit(body)
 }
 
 // modelBlockCode 明确指向「该后端无此模型」的业务 code。
@@ -612,31 +612,23 @@ func parseQueueRetryAfter(body []byte) (time.Duration, bool) {
 	return time.Duration(secs) * time.Second, true
 }
 
-// ParseRateReset 从任何限流响应 body 里统一解析「将在 … 重置」时间（上游 UTC+8 文案）。
-// 成功返回解析出的**墙钟时刻**（按 UTC+8 解释），失败返回零值 + false。
+// ParseRateReset 取有效结构化截止时间与 UTC+8 文案中较晚的一项。
+// 结构化时间按 Unix 秒、毫秒或带时区的 RFC3339 读取。
 //
 // 是否走模型级豁免、时日对齐到 until 还是 modelCooldowns，由冷却决策侧（pool）按
 // IsModelRateLimit 判定，本函数只负责「把上游明说的恢复时刻抽出来」。没有时间文案
 // 的限流也照常由调用方退回有界退避（绝不臆造时间）。
 func ParseRateReset(body string) (time.Time, bool) {
-	// CN 文案优先；global 域 429 body 是英文形态（"will reset at YYYY-MM-DD HH:MM:SS
-	// UTC+8"），此前只认中文 → global 限流解析不到恢复时刻，退回有界退避基数反复
-	// 翻倍（修「global 域冷却指数翻倍」）。英文正则锚定固定格式时间，自然语言
-	// （"reset at the end of the day"）不匹配。
-	m := reSoftRateResetCN.FindStringSubmatch(body)
-	if len(m) < 2 {
-		m = reSoftRateResetEN.FindStringSubmatch(body)
+	latest := structuredReset(body)
+	for _, pattern := range []*regexp.Regexp{reSoftRateResetCN, reSoftRateResetEN} {
+		for _, match := range pattern.FindAllStringSubmatch(body, -1) {
+			ts := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(match[1]), " UTC+8"))
+			if t, err := time.ParseInLocation(softRateTimeLayout, ts, softRateResetLoc); err == nil && t.After(latest) {
+				latest = t
+			}
+		}
 	}
-	if len(m) < 2 {
-		return time.Time{}, false
-	}
-	ts := strings.TrimSpace(m[1])
-	ts = strings.TrimSuffix(ts, " UTC+8") // 去掉后缀，固定按 softRateResetLoc 解释
-	t, err := time.ParseInLocation(softRateTimeLayout, ts, softRateResetLoc)
-	if err != nil {
-		return time.Time{}, false
-	}
-	return t, true
+	return latest, !latest.IsZero()
 }
 
 // Classify 按 HTTP 状态码 + body 判定错误类别。
@@ -716,6 +708,10 @@ func Classify(status int, body string) ErrKind {
 	// 判定；无该 code 的 "credits exhausted" 文案仍保持普通 429 的软限流语义。
 	if status == http.StatusTooManyRequests && hasBusinessCode(body, "14018") {
 		return ErrHardCredit
+	}
+	// A declared merged limit is final even if extra data mentions a queue.
+	if IsMergedModelLimit(body) {
+		return ErrSoftRate
 	}
 	// 6020「queue.waiting.title」/ 6021「queue.full.title」渠道级排队/队列满：
 	// 不是账号问题——同一时刻换任何账号都撞同一堵墙，按 ErrSoftRate 逐号软冷却会在
@@ -1775,6 +1771,7 @@ func (c *Client) refreshTokenOnce(parent context.Context, a *auth.Auth, expected
 		return err
 	}
 	reusable = false
+	guard := c.maintenanceGuard(a, OpRefresh)
 	attempt = c.beginAttempt()
 	data, err := c.doJSONAttempt(req, &status)
 	c.endAttempt()
@@ -1794,6 +1791,10 @@ func (c *Client) refreshTokenOnce(parent context.Context, a *auth.Auth, expected
 			if waitErr := lease.SaveWait(until); waitErr != nil {
 				reusable = false
 			}
+		}
+		if errors.As(err, &limit) && limit.Code == 12153 && IsAuthRejected(limit) && currentTokens(a) == *expected {
+			limit.Operation = OpRefresh
+			guard.handle(err)
 		}
 		if IsRevokedRefresh(err) && currentTokens(a) == *expected {
 			if guard, ok := c.Maintenance.(dispatchPolicy); ok {

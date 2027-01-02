@@ -69,6 +69,9 @@ func (h *Handler) runSearch(ctx context.Context, query string, maxResults int, m
 			break
 		}
 		tried[acct.UID] = true
+		if wait := h.cfg.Pool.SessionLossWait(acct.Realm()); wait > 0 {
+			return nil, &searchFailure{status: 503, msg: "search paused after multiple session losses", stop: &upstream.Error{LocalStop: true, NoRetry: true, RetryAfter: wait}}
+		}
 		if wait, paused := h.restrict.paused(acct.Realm()); paused {
 			return nil, &searchFailure{status: 503, msg: "search temporarily paused for this region", stop: &upstream.Error{RetryAfter: wait}}
 		}
@@ -155,7 +158,7 @@ func (h *Handler) runSearch(ctx context.Context, query string, maxResults int, m
 	hint := upstream.NoHealthyAccountHint()
 	if lastErr == nil {
 		var stop *upstream.Error
-		if wait := h.cfg.Pool.RetryAfter("", ""); wait > 0 {
+		if wait := max(h.cfg.Pool.RetryAfter("", ""), h.cfg.Pool.SessionLossWait("cn"), h.cfg.Pool.SessionLossWait("global")); wait > 0 {
 			stop = &upstream.Error{RetryAfter: wait}
 		}
 		return nil, &searchFailure{

@@ -249,7 +249,12 @@ func decodeMaintenanceEnvelope(raw []byte) (apiEnvelope, bool, error) {
 			// Prefer explicit authentication errors over generic failures.
 			authCode := detail.Code == "401" || detail.Code == "12153" || detail.Code == "403" || detail.Code == "429" || detail.Code == "11140" || detail.Code == "11128"
 			protected := wire.Code == "403" || wire.Code == "429" || wire.Code == "11140" || wire.Code == "11128" || wire.Code == "12153"
-			if detail.Code != "" && (wire.Code == "" || wire.Code == "0" || authCode && !protected) {
+			// A numeric 429 wrapper may carry the specific model quota in error.code.
+			modelLimit := wire.Code == "429" && detail.Code == "6023"
+			if wire.Code == "6023" && detail.Code == "429" {
+				authCode = false
+			}
+			if detail.Code != "" && (wire.Code == "" || wire.Code == "0" || authCode && !protected || modelLimit) {
 				wire.Code = detail.Code
 			}
 			if env.Msg == "" {
@@ -264,7 +269,34 @@ func decodeMaintenanceEnvelope(raw []byte) (apiEnvelope, bool, error) {
 			return env, nested, err
 		}
 	}
+	if (env.Code == 12153 || env.Code == 6023) && !uniqueDecisionFields(raw) {
+		return apiEnvelope{}, true, errors.New("ambiguous upstream error fields")
+	}
 	return env, nested || env.Code != 0, nil
+}
+
+// A single duplicate code must not let the JSON decoder's last value
+// quarantine a region or turn a quota into a retry. Validate only the
+// protocol objects read by decodeMaintenanceEnvelope.
+func uniqueDecisionFields(raw []byte) bool {
+	root, ok := loginsite.ProtocolObject(raw)
+	if !ok {
+		return false
+	}
+	detail := root["error"]
+	if !hasErrorField(detail) {
+		if data := root["data"]; len(data) > 0 && data[0] == '{' {
+			nested, ok := loginsite.ProtocolObject(data)
+			if !ok {
+				return false
+			}
+			detail = nested["error"]
+		}
+	}
+	if len(detail) > 0 && detail[0] == '{' {
+		_, ok = loginsite.ProtocolObject(detail)
+	}
+	return ok
 }
 
 func hasErrorField(raw json.RawMessage) bool {
@@ -416,6 +448,9 @@ func rpcFailure(resp *http.Response, raw []byte, readErr error, env apiEnvelope)
 		ue.Kind, ue.NoRetry, ue.Msg = ErrClient, true, "incomplete upstream error response"
 	} else {
 		ue.Kind = Classify(status, body)
+		if env.Code == 6023 {
+			ue.NoRetry = true
+		}
 		if status >= 500 && (ue.Kind == ErrSessionDead || ue.Kind == ErrAccountFault || env.Code == 12153 || env.Code == 401 || env.Code == 403 || env.Code == 11140) {
 			// A failed gateway is not evidence against this account. Stop
 			// before any failover and suppress the contradictory body.

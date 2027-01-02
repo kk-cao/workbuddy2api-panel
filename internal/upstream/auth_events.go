@@ -86,7 +86,7 @@ func (c *Client) recordAuth(a *auth.Auth, attempt authAttempt, op, source string
 	}
 	identityConflict := errors.Is(err, errProfileIdentity)
 	if !identityConflict && op != OpRefresh && (ue == nil || ue.LocalStop ||
-		!IsAuthRejected(ue) && ue.Status != 401 && ue.Status != 403 && ue.Status != 429 && ue.Code != 403 && ue.Code != 429 && !ue.AccountRestricted() && !ue.NoRetry && ue.RetryAfter <= 0) {
+		!IsAuthRejected(ue) && ue.Status != 401 && ue.Status != 403 && ue.Status != 429 && ue.Code != 403 && ue.Code != 429 && ue.Code != 6023 && !ue.AccountRestricted() && !ue.NoRetry && ue.RetryAfter <= 0) {
 		return
 	}
 	event := AuthEvent{Started: attempt.started, Observed: time.Now().UTC(), Operation: op, Source: source, Attempt: attempt.number, InFlight: attempt.inFlight, HTTP: status}
@@ -108,7 +108,7 @@ func (c *Client) recordAuth(a *auth.Auth, attempt authAttempt, op, source string
 			event.HTTP = ue.Status
 		}
 		switch ue.Code {
-		case 401, 403, 429, 6004, 10001, 11128, 11140, 11158, 12153, 14024:
+		case 401, 403, 429, 6004, 6023, 10001, 11128, 11140, 11158, 12153, 14024:
 			event.Code = ue.Code
 		}
 	}

@@ -94,7 +94,7 @@ func partialReplyError(payload string) bool {
 
 func protectedReplyCode(code int) bool {
 	switch code {
-	case 401, 403, 429, 12153, 11140:
+	case 401, 403, 429, 6023, 12153, 11140:
 		return true
 	}
 	return false
